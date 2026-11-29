@@ -508,6 +508,154 @@
       "type": "object",
       "x-component-index": 3,
       "x-method-index": 21
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.process_only"
+        },
+        "pid": {
+          "type": "integer",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "u32"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 22
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.cgroup_procs"
+        },
+        "path": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 23
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.clear_refs"
+        },
+        "pid": {
+          "type": "integer",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "u32"
+        },
+        "value": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 24
+    },
+    {
+      "properties": {
+        "freeze": {
+          "type": "boolean",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "bool"
+        },
+        "method": {
+          "const": "mesh-init.freeze_process"
+        },
+        "pid": {
+          "type": "integer",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "u32"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 25
+    },
+    {
+      "properties": {
+        "freeze": {
+          "type": "boolean",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "bool"
+        },
+        "method": {
+          "const": "mesh-init.freeze_cgroup"
+        },
+        "path": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 26
+    },
+    {
+      "properties": {
+        "action": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "dir": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        },
+        "gid": {
+          "type": "integer",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "u32"
+        },
+        "method": {
+          "const": "mesh-init.config_dir"
+        },
+        "root_dir": {
+          "type": "string",
+          "x-protobuf-index": 5,
+          "x-protobuf-type": "string"
+        },
+        "uid": {
+          "type": "integer",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "u32"
+        },
+        "workdir": {
+          "type": "string",
+          "x-protobuf-index": 6,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 27
     }
   ]
 }

@@ -78,6 +78,28 @@ whether `/` is an initramfs (`switch_root` via `MS_MOVE` + safe initramfs
 cleanup) or a real root (`pivot_root`), unless overridden with `root_mode=`.
 Use `stop_services=false` to keep running children alive across a self-upgrade.
 
+## Runtime Configuration Directories (`config_dir`)
+
+Add or remove workload directories at runtime without restarting `mesh-init`
+(retained across `reload`):
+
+```bash
+# List active configuration directories
+mesh mesh-init mesh-init config_dir action=list
+
+# Enable an extra root-owned service directory
+mesh mesh-init mesh-init config_dir action=add dir=/etc/mesh-init.d/extra
+
+# Enable an unlocked user directory with enforced UID and default working dir
+mesh mesh-init mesh-init config_dir action=add dir=/home/alice/etc/mesh-init uid=1001 workdir=/home/alice
+
+# Enable a container-rooted service set (private mount namespace + chroot)
+mesh mesh-init mesh-init config_dir action=add dir=/var/lib/pods/web/etc root_dir=/var/lib/pods/web/rootfs workdir=/app
+
+# Disable a directory and stop all running services loaded from it
+mesh mesh-init mesh-init config_dir action=remove dir=/home/alice/etc/mesh-init
+```
+
 ## Socket Activation
 
 Sockets are declared in the same `name.toml` file as the service by adding an

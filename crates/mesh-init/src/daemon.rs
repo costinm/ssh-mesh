@@ -86,11 +86,12 @@ fn require_system_or_root(peer_uid: u32) -> Result<(), Response> {
     }
 }
 
-/// Require that the peer is authorized to replace the `mesh-init` process (`exec`).
+/// Require that the peer is authorized to perform daemon-level administrative
+/// mutations (`pivot`, runtime `config_dir` `add`/`remove`).
 ///
 /// When running as root (UID 0), requires root or the configured `system` UID.
 /// When running unprivileged, allows the daemon's own UID or root.
-fn require_exec_authorized(peer_uid: u32) -> Result<(), Response> {
+fn require_daemon_admin_authorized(peer_uid: u32, action: &str) -> Result<(), Response> {
     let current_uid = unsafe { libc::getuid() };
     let authorized = if current_uid == 0 {
         mesh::auth::is_system_or_root(peer_uid)
@@ -101,10 +102,50 @@ fn require_exec_authorized(peer_uid: u32) -> Result<(), Response> {
         Ok(())
     } else {
         Err(Response::err(format!(
-            "permission denied: pivot requires root or system UID (or daemon UID when unprivileged); peer UID {} is not authorized",
-            peer_uid
+            "permission denied: {action} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
         )))
     }
+}
+
+/// Require that the peer is authorized to replace the `mesh-init` process (`exec`).
+///
+/// When running as root (UID 0), requires root or the configured `system` UID.
+/// When running unprivileged, allows the daemon's own UID or root.
+fn require_exec_authorized(peer_uid: u32) -> Result<(), Response> {
+    require_daemon_admin_authorized(peer_uid, "pivot")
+}
+
+/// Require that the peer is authorized to add or remove runtime configuration
+/// directories (`config_dir`).
+fn require_config_dir_authorized(peer_uid: u32) -> Result<(), Response> {
+    require_daemon_admin_authorized(peer_uid, "config_dir")
+}
+
+struct ReconcileOutcome {
+    changed: Vec<String>,
+    removed: Vec<String>,
+    stopped: Vec<String>,
+}
+
+fn validate_absolute_dir_arg(raw: Option<&str>, field: &str) -> Result<String, Response> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Response::err(format!("config_dir requires {field}")))?;
+    if raw.contains('\0') {
+        return Err(Response::err(format!("{field} must not contain NUL bytes")));
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(Response::err(format!(
+            "{field} must be an absolute path without '..': {raw}"
+        )));
+    }
+    Ok(config::normalize_dir_path(raw))
 }
 
 /// Check whether `peer_uid` is permitted to act as `target_uid`/`target_gid`.
@@ -192,6 +233,8 @@ pub struct DaemonConfig {
 /// Holds the registry of managed services and handles control requests.
 pub struct Daemon {
     pub config: DaemonConfig,
+    /// Active runtime configuration directories (startup directories plus dynamic `config_dir` additions).
+    pub config_dirs: Mutex<Vec<config::ConfigDirEntry>>,
     pub services: Arc<Mutex<HashMap<String, ManagedProcess>>>,
     /// All loaded configs, including those not yet started.
     pub configs: Arc<Mutex<HashMap<String, AppConfig>>>,
@@ -480,9 +523,15 @@ impl Daemon {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (service_exit_tx, _) = tokio::sync::broadcast::channel(128);
         let (scheduler_tx, _) = tokio::sync::watch::channel(0_u64);
+        let config_dirs = config
+            .config_dirs
+            .iter()
+            .map(config::ConfigDirEntry::plain)
+            .collect();
 
         Arc::new(Self {
             config,
+            config_dirs: Mutex::new(config_dirs),
             services,
             configs: Arc::new(Mutex::new(HashMap::new())),
             pending_activation_contexts: Arc::new(Mutex::new(HashMap::new())),
@@ -593,8 +642,8 @@ impl Daemon {
     /// Start resource manager and background monitoring tasks.
     pub fn start_background_tasks(self: &Arc<Self>) {
         // 1. Load configs
-        let dirs: Vec<&str> = self.config.config_dirs.iter().map(|s| s.as_str()).collect();
-        let loaded_configs = config::load_system_configs(&dirs);
+        let entries = self.config_dirs.lock().clone();
+        let loaded_configs = config::load_startup_configs_from_entries(&entries);
         info!(count = loaded_configs.len(), "service_configs_loaded");
 
         {
@@ -816,6 +865,17 @@ impl Daemon {
             Request::Status { name } => self.handle_status(name.as_deref()),
             Request::Shutdown => self.handle_shutdown().await,
             Request::Reload => self.handle_reload().await,
+            Request::ConfigDir {
+                action,
+                dir,
+                uid,
+                gid,
+                root_dir,
+                workdir,
+            } => {
+                self.handle_config_dir(action, dir, uid, gid, root_dir, workdir, peer_uid)
+                    .await
+            }
             Request::Processes => self.handle_observer_processes(),
             Request::Process { pid } => self.handle_observer_process(pid),
             Request::ProcessOnly { pid } => self.handle_observer_process_only(pid),
@@ -1083,6 +1143,21 @@ impl Daemon {
                                 }
                                 new_cfg.user = None;
                                 new_cfg.group = None;
+                            } else if !is_on_demand {
+                                let matching_entry = self
+                                    .config_dirs
+                                    .lock()
+                                    .iter()
+                                    .find(|entry| {
+                                        config::dir_matches_source(
+                                            &entry.dir,
+                                            &reload_path.to_string_lossy(),
+                                        )
+                                    })
+                                    .cloned();
+                                if let Some(entry) = matching_entry {
+                                    config::apply_config_dir_policy(&mut new_cfg, &entry);
+                                }
                             }
                             debug!(
                                 service = %name,
@@ -2236,27 +2311,207 @@ impl Daemon {
     async fn handle_reload(self: &Arc<Self>) -> Response {
         let _reload = self.reload_lock.lock().await;
         info!("reloading_configurations");
-        let dirs: Vec<&str> = self.config.config_dirs.iter().map(|s| s.as_str()).collect();
-        // A malformed or unreadable file must not look like a removed service.
-        let loaded = match config::load_system_configs_for_reload(&dirs) {
-            Ok(configs) => configs,
-            Err(e) => return Response::err(format!("reload config: {e}")),
-        };
+        let dirs = self.config_dirs.lock().clone();
+        match self.reconcile_config_dirs(&dirs, &dirs, None, true).await {
+            Ok(outcome) => Response::ok_with_data(
+                serde_json::json!({"reloaded": true, "changed": outcome.changed.len()}),
+            ),
+            Err(error) => Response::err(error),
+        }
+    }
+
+    async fn handle_config_dir(
+        self: &Arc<Self>,
+        action: Option<String>,
+        dir: Option<String>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        root_dir: Option<String>,
+        workdir: Option<String>,
+        peer_uid: u32,
+    ) -> Response {
+        let action = action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("list")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "list" => {
+                let dirs = self.config_dirs.lock().clone();
+                Response::ok_with_data(serde_json::json!({ "dirs": dirs }))
+            }
+            "add" => {
+                if let Err(resp) = require_config_dir_authorized(peer_uid) {
+                    return resp;
+                }
+                let norm_dir = match validate_absolute_dir_arg(dir.as_deref(), "dir") {
+                    Ok(dir) => dir,
+                    Err(resp) => return resp,
+                };
+                if !std::path::Path::new(&norm_dir).is_dir() {
+                    return Response::err(format!(
+                        "config_dir '{norm_dir}' does not exist or is not a directory"
+                    ));
+                }
+                let root_dir = match root_dir {
+                    Some(raw) => {
+                        let norm_root = match validate_absolute_dir_arg(Some(&raw), "root_dir") {
+                            Ok(root) => root,
+                            Err(resp) => return resp,
+                        };
+                        let canonical = match std::fs::canonicalize(&norm_root) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                return Response::err(format!(
+                                    "root_dir '{norm_root}' is invalid: {error}"
+                                ));
+                            }
+                        };
+                        if canonical == std::path::Path::new("/") || !canonical.is_dir() {
+                            return Response::err(
+                                "root_dir must be an existing directory other than /",
+                            );
+                        }
+                        Some(norm_root)
+                    }
+                    None => None,
+                };
+                let workdir = match workdir {
+                    Some(raw) => match validate_absolute_dir_arg(Some(&raw), "workdir") {
+                        Ok(wd) => Some(wd),
+                        Err(resp) => return resp,
+                    },
+                    None => None,
+                };
+
+                let entry = config::ConfigDirEntry {
+                    dir: norm_dir,
+                    uid,
+                    gid,
+                    root_dir,
+                    workdir,
+                };
+
+                let _reload = self.reload_lock.lock().await;
+                let old_dirs = self.config_dirs.lock().clone();
+                let mut new_dirs = old_dirs.clone();
+                if let Some(existing) = new_dirs
+                    .iter_mut()
+                    .find(|existing| config::same_dir_path(&existing.dir, &entry.dir))
+                {
+                    *existing = entry.clone();
+                } else {
+                    new_dirs.push(entry.clone());
+                }
+
+                let outcome = match self
+                    .reconcile_config_dirs(&old_dirs, &new_dirs, Some(&entry.dir), false)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Response::err(error),
+                };
+
+                let mut services: Vec<String> = self
+                    .configs
+                    .lock()
+                    .values()
+                    .filter(|cfg| {
+                        cfg.source_path
+                            .as_deref()
+                            .is_some_and(|src| config::dir_matches_source(&entry.dir, src))
+                    })
+                    .map(|cfg| cfg.name.clone())
+                    .collect();
+                services.sort();
+                let dirs = self.config_dirs.lock().clone();
+                Response::ok_with_data(serde_json::json!({
+                    "action": "add",
+                    "dir": entry.dir,
+                    "changed": outcome.changed.len(),
+                    "services": services,
+                    "dirs": dirs,
+                }))
+            }
+            "remove" => {
+                if let Err(resp) = require_config_dir_authorized(peer_uid) {
+                    return resp;
+                }
+                let raw_dir = match dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(dir) => dir,
+                    None => return Response::err("config_dir requires dir"),
+                };
+                if raw_dir.contains('\0') {
+                    return Response::err("dir must not contain NUL bytes");
+                }
+                let norm_dir = config::normalize_dir_path(raw_dir);
+
+                let _reload = self.reload_lock.lock().await;
+                let old_dirs = self.config_dirs.lock().clone();
+                let Some(idx) = old_dirs
+                    .iter()
+                    .position(|existing| config::same_dir_path(&existing.dir, &norm_dir))
+                else {
+                    return Response::err(format!("config_dir '{norm_dir}' is not registered"));
+                };
+                let mut new_dirs = old_dirs.clone();
+                let removed_entry = new_dirs.remove(idx);
+
+                let outcome = match self
+                    .reconcile_config_dirs(&old_dirs, &new_dirs, None, false)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Response::err(error),
+                };
+                let dirs = self.config_dirs.lock().clone();
+                Response::ok_with_data(serde_json::json!({
+                    "action": "remove",
+                    "dir": removed_entry.dir,
+                    "stopped": outcome.stopped,
+                    "removed": outcome.removed,
+                    "changed": outcome.changed.len(),
+                    "dirs": dirs,
+                }))
+            }
+            other => Response::err(format!(
+                "unsupported config_dir action '{other}'; use add, remove, or list"
+            )),
+        }
+    }
+
+    async fn reconcile_config_dirs(
+        self: &Arc<Self>,
+        old_dirs: &[config::ConfigDirEntry],
+        new_dirs: &[config::ConfigDirEntry],
+        strict_uid_dir: Option<&str>,
+        run_exec_reload: bool,
+    ) -> std::result::Result<ReconcileOutcome, String> {
         let previous = self.configs.lock().clone();
+        // A malformed or unreadable file must not look like a removed service.
+        let loaded = config::load_configs_from_entries(new_dirs, strict_uid_dir, Some(&previous))
+            .map_err(|e| format!("reload config: {e}"))?;
         let mut replacement = previous.clone();
         let loaded: HashMap<_, _> = loaded.into_iter().map(|c| (c.name.clone(), c)).collect();
-        let removed: Vec<_> = previous
+        let mut removed: Vec<_> = previous
             .iter()
             .filter(|(name, cfg)| {
                 !loaded.contains_key(*name)
                     && cfg.source_path.as_ref().is_some_and(|source| {
-                        std::path::Path::new(source).parent().is_some_and(|parent| {
-                            dirs.iter().any(|dir| parent == std::path::Path::new(dir))
-                        })
+                        old_dirs
+                            .iter()
+                            .chain(new_dirs.iter())
+                            .any(|entry| config::dir_matches_source(&entry.dir, source))
                     })
             })
             .map(|(name, _)| name.clone())
             .collect();
+        removed.sort();
         let mut changed = removed.clone();
         for (name, cfg) in &loaded {
             if previous.get(name) != Some(cfg) {
@@ -2283,7 +2538,7 @@ impl Daemon {
                 if proc.config.kill_mode == crate::config::KillMode::None
                     || !proc.config.send_sigkill
                 {
-                    return Response::err(format!(
+                    return Err(format!(
                         "reload cannot replace running service '{name}' with KillMode=none or SendSIGKILL=false; stop it first"
                     ));
                 }
@@ -2296,7 +2551,7 @@ impl Daemon {
                         stopping.insert(name.clone(), (pid, fd));
                     }
                     Err(e) => {
-                        return Response::err(format!("reload cannot track process '{name}': {e}"));
+                        return Err(format!("reload cannot track process '{name}': {e}"));
                     }
                 }
             }
@@ -2305,14 +2560,19 @@ impl Daemon {
         self.activation_listeners.lock().await.pause(&changed).await;
 
         let mut restart = Vec::new();
+        let mut stopped = Vec::new();
         for name in &changed {
-            let active = self
+            let active_state = self
                 .services
                 .lock()
                 .get(name)
-                .is_some_and(|p| p.pid.is_some());
-            if active {
-                let mut reply = self.handle_stop(name, None, 0, 0).await;
+                .and_then(|p| p.pid.map(|_| p.protocol_state()));
+            if let Some(state) = active_state {
+                let mut reply = if matches!(state, ServiceState::Stopping) {
+                    Response::ok()
+                } else {
+                    self.handle_stop(name, None, 0, 0).await
+                };
                 if reply.success {
                     if let Some((_, fd)) = stopping.get(name) {
                         let deadline = Instant::now() + Duration::from_secs(1);
@@ -2336,8 +2596,13 @@ impl Daemon {
                                     if let Some(proc) = self.services.lock().get_mut(name) {
                                         proc.pid = Some(pid);
                                         proc.pidfd = Some(fd);
-                                        proc.state = states::ServiceState::Running;
-                                        proc.target_state = states::ServiceState::Running;
+                                        if matches!(
+                                            state,
+                                            ServiceState::Running | ServiceState::Frozen
+                                        ) {
+                                            proc.state = states::ServiceState::Running;
+                                            proc.target_state = states::ServiceState::Running;
+                                        }
                                     }
                                 }
                                 break;
@@ -2354,13 +2619,28 @@ impl Daemon {
                         .await
                         .reconcile(self.clone(), &configs)
                         .await;
-                    return Response::err(format!("reload stop {name}: {:?}", reply.error));
+                    return Err(format!("reload stop {name}: {:?}", reply.error));
                 }
+                stopped.push(name.clone());
                 if replacement.contains_key(name) {
                     restart.push(name.clone());
                 }
             }
         }
+        for name in &removed {
+            if previous
+                .get(name)
+                .is_some_and(|cfg| cfg.kill_mode != crate::config::KillMode::None)
+                && let Err(error) = crate::cgroup::terminate_stale_service_scope(name)
+            {
+                warn!(
+                    service = %name,
+                    error = %error,
+                    "removed_service_cgroup_cleanup_failed"
+                );
+            }
+        }
+        *self.config_dirs.lock() = new_dirs.to_vec();
         *self.configs.lock() = replacement.clone();
         {
             let mut services = self.services.lock();
@@ -2392,50 +2672,67 @@ impl Daemon {
             .await
             .reconcile(self.clone(), &configs)
             .await;
-        for name in &changed {
-            let Some(cfg) = replacement.get(name) else {
-                continue;
-            };
-            let autostart = cfg.activation.is_empty()
-                && cfg
-                    .service_type
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty());
-            if restart.contains(name) || autostart || is_exec_service(cfg) {
-                // A service that failed to bind must not start with an incomplete
-                // LISTEN_FDS set. A later reload retries the missing binding.
-                if !errors
-                    .iter()
-                    .any(|error| error.starts_with(&format!("{name}:")))
+
+        let mut to_start: Vec<AppConfig> = changed
+            .iter()
+            .filter_map(|name| replacement.get(name).cloned())
+            .filter(|cfg| {
+                if cfg.name == "default" {
+                    return false;
+                }
+                let autostart = cfg.activation.is_empty()
+                    && cfg
+                        .service_type
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty());
+                restart.contains(&cfg.name) || autostart || is_exec_service(cfg)
+            })
+            .collect();
+        to_start.sort_by_key(|cfg| (!cfg.name.starts_with("init-"), cfg.priority));
+        for cfg in to_start {
+            let name = cfg.name.clone();
+            // A service that failed to bind must not start with an incomplete
+            // LISTEN_FDS set. A later reload retries the missing binding.
+            if !errors
+                .iter()
+                .any(|error| error.starts_with(&format!("{name}:")))
+            {
+                let fds = crate::activation::service_listener_fds(&name);
+                let activation =
+                    (!fds.is_empty()).then_some(crate::process::ActivationFd::Listen(fds));
+                if let Err(e) = self.start_service_with_config(cfg, activation) {
+                    errors.push(format!("{name}: start: {e}"));
+                }
+            }
+        }
+        if run_exec_reload {
+            for (name, cfg) in &loaded {
+                if !changed.contains(name)
+                    && self
+                        .services
+                        .lock()
+                        .get(name)
+                        .is_some_and(|p| p.protocol_state() == ServiceState::Running)
                 {
-                    let fds = crate::activation::service_listener_fds(name);
-                    let activation =
-                        (!fds.is_empty()).then_some(crate::process::ActivationFd::Listen(fds));
-                    if let Err(e) = self.start_service_with_config(cfg.clone(), activation) {
-                        errors.push(format!("{name}: start: {e}"));
+                    if let Err(e) = run_service_commands(
+                        cfg,
+                        &cfg.exec_reload,
+                        "ExecReload",
+                        cfg.timeout_start_sec,
+                    ) {
+                        errors.push(format!("{name}: ExecReload: {e}"));
                     }
                 }
             }
         }
-        for (name, cfg) in &loaded {
-            if !changed.contains(name)
-                && self
-                    .services
-                    .lock()
-                    .get(name)
-                    .is_some_and(|p| p.protocol_state() == ServiceState::Running)
-            {
-                if let Err(e) =
-                    run_service_commands(cfg, &cfg.exec_reload, "ExecReload", cfg.timeout_start_sec)
-                {
-                    errors.push(format!("{name}: ExecReload: {e}"));
-                }
-            }
-        }
         if errors.is_empty() {
-            Response::ok_with_data(serde_json::json!({"reloaded": true, "changed": changed.len()}))
+            Ok(ReconcileOutcome {
+                changed,
+                removed,
+                stopped,
+            })
         } else {
-            Response::err(format!("reload incomplete: {}", errors.join("; ")))
+            Err(format!("reload incomplete: {}", errors.join("; ")))
         }
     }
 
@@ -5876,5 +6173,633 @@ mod reload_tests {
         );
         assert!(second.is_err());
         assert!(daemon.take_exec_target().is_some());
+    }
+
+    #[tokio::test]
+    async fn config_dir_add_list_reload_and_remove_stops_running_services() {
+        let _net = NETWORK_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core_dir = tmp.path().join("core");
+        let extra_dir = tmp.path().join("extra");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(
+            core_dir.join("core-svc.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n",
+        )
+        .unwrap();
+
+        let daemon = daemon(&core_dir);
+        assert!(daemon.handle_reload().await.success);
+
+        let p = port();
+        std::fs::write(
+            extra_dir.join("dyn-runner.toml"),
+            format!(
+                "[Service]\nType = \"exec\"\nExecStart = \"/bin/sleep 60\"\n[Environment]\nHOME = {:?}\n",
+                extra_dir.display().to_string()
+            ),
+        )
+        .unwrap();
+        write_service(&extra_dir, "dyn-sock", &[(p, "http")]);
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let add_resp = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(extra_dir.display().to_string()),
+                    uid: None,
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(add_resp.success, "{add_resp:?}");
+        let add_data = add_resp.data.unwrap();
+        assert_eq!(add_data["action"], "add");
+        assert_eq!(add_data["services"], serde_json::json!(["dyn-runner", "dyn-sock"]));
+
+        let pid = daemon
+            .services
+            .lock()
+            .get("dyn-runner")
+            .and_then(|proc| proc.pid)
+            .expect("dyn-runner should autostart with a live PID");
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).is_err(),
+            "dyn-sock listener port should be bound"
+        );
+
+        let list_resp = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("list".into()),
+                    dir: None,
+                    uid: None,
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(list_resp.success, "{list_resp:?}");
+        let listed_dirs: Vec<String> = list_resp.data.unwrap()["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["dir"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            listed_dirs,
+            vec![core_dir.display().to_string(), extra_dir.display().to_string()]
+        );
+
+        std::fs::write(
+            extra_dir.join("dyn-added.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n",
+        )
+        .unwrap();
+        assert!(daemon.handle_reload().await.success);
+        assert!(daemon.configs.lock().contains_key("dyn-added"));
+
+        let remove_resp = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("remove".into()),
+                    dir: Some(extra_dir.display().to_string()),
+                    uid: None,
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(remove_resp.success, "{remove_resp:?}");
+        let remove_data = remove_resp.data.unwrap();
+        assert_eq!(remove_data["action"], "remove");
+        assert_eq!(remove_data["stopped"], serde_json::json!(["dyn-runner"]));
+        assert_eq!(
+            remove_data["removed"],
+            serde_json::json!(["dyn-added", "dyn-runner", "dyn-sock"])
+        );
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).is_ok());
+        assert!(!daemon.configs.lock().contains_key("dyn-runner"));
+        assert!(!daemon.services.lock().contains_key("dyn-runner"));
+        assert!(daemon.configs.lock().contains_key("core-svc"));
+
+        close(&daemon).await;
+    }
+
+    #[tokio::test]
+    async fn config_dir_applies_uid_gid_root_dir_and_workdir_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir1 = tmp.path().join("restricted");
+        let dir2 = tmp.path().join("local-wd");
+        let root_dir = tmp.path().join("rootfs");
+        let work_dir = tmp.path().join("workdir");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        std::fs::write(
+            dir1.join("unit-default.toml"),
+            r#"
+[Service]
+ExecStart = "/bin/true"
+User = "0"
+Group = "0"
+SupplementaryGroups = ["0"]
+AmbientCapabilities = ["CAP_NET_BIND_SERVICE"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir1.join("unit-custom.toml"),
+            r#"
+[Service]
+ExecStart = "/bin/true"
+WorkingDirectory = "/explicit"
+"#,
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: tmp.path().join("control.sock").display().to_string(),
+        });
+        let current_uid = unsafe { libc::getuid() };
+        let current_gid = unsafe { libc::getgid() };
+
+        let add1 = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(dir1.display().to_string()),
+                    uid: Some(2345),
+                    gid: None,
+                    root_dir: Some(root_dir.display().to_string()),
+                    workdir: Some("/app".into()),
+                },
+                current_uid,
+                current_gid,
+            )
+            .await;
+        assert!(add1.success, "{add1:?}");
+
+        {
+            let configs = daemon.configs.lock();
+            let u1 = configs.get("unit-default").unwrap();
+            assert_eq!(u1.uid, Some(2345));
+            assert_eq!(
+                u1.gid,
+                Some(config::resolve_primary_gid(2345).unwrap_or(2345))
+            );
+            assert!(u1.user.is_none());
+            assert!(u1.group.is_none());
+            assert!(u1.supplementary_groups.is_empty());
+            assert!(u1.ambient_capabilities.is_empty());
+            assert_eq!(
+                u1.root_directory.as_deref(),
+                Some(root_dir.to_string_lossy().as_ref())
+            );
+            assert_eq!(u1.working_directory.as_deref(), Some("/app"));
+
+            let u2 = configs.get("unit-custom").unwrap();
+            assert_eq!(u2.uid, Some(2345));
+            assert_eq!(
+                u2.root_directory.as_deref(),
+                Some(root_dir.to_string_lossy().as_ref())
+            );
+            assert_eq!(u2.working_directory.as_deref(), Some("/explicit"));
+        }
+
+        // Re-adding the same directory updates options in place.
+        let update1 = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(dir1.display().to_string()),
+                    uid: Some(2345),
+                    gid: Some(3456),
+                    root_dir: Some(root_dir.display().to_string()),
+                    workdir: Some("/app".into()),
+                },
+                current_uid,
+                current_gid,
+            )
+            .await;
+        assert!(update1.success, "{update1:?}");
+        assert_eq!(daemon.config_dirs.lock().len(), 1);
+        assert_eq!(daemon.configs.lock().get("unit-default").unwrap().gid, Some(3456));
+
+        // Verify handle_start preserves directory policy when reloading source_path.
+        std::fs::write(
+            dir2.join("start-svc.toml"),
+            format!(
+                "[Service]\nExecStart = \"/bin/true\"\n[Environment]\nHOME = {:?}\n",
+                tmp.path().display().to_string()
+            ),
+        )
+        .unwrap();
+        let add2 = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(dir2.display().to_string()),
+                    uid: Some(current_uid),
+                    gid: Some(current_gid),
+                    root_dir: None,
+                    workdir: Some(work_dir.display().to_string()),
+                },
+                current_uid,
+                current_gid,
+            )
+            .await;
+        assert!(add2.success, "{add2:?}");
+
+        std::fs::write(
+            dir2.join("start-svc.toml"),
+            format!(
+                "[Service]\nExecStart = \"/bin/sh -c 'pwd > started.txt'\"\n[Environment]\nHOME = {:?}\n",
+                tmp.path().display().to_string()
+            ),
+        )
+        .unwrap();
+        let start_resp = daemon
+            .handle_request(
+                Request::Start {
+                    name: "start-svc".into(),
+                    args: vec![],
+                    env: HashMap::new(),
+                    context: None,
+                },
+                current_uid,
+                current_gid,
+            )
+            .await;
+        assert!(start_resp.success, "{start_resp:?}");
+        {
+            let configs = daemon.configs.lock();
+            let reloaded = configs.get("start-svc").unwrap();
+            assert_eq!(reloaded.uid, Some(current_uid));
+            assert_eq!(reloaded.gid, Some(current_gid));
+            assert_eq!(
+                reloaded.working_directory.as_deref(),
+                Some(work_dir.to_string_lossy().as_ref())
+            );
+        }
+        let out_file = work_dir.join("started.txt");
+        for _ in 0..80 {
+            if std::fs::read_to_string(&out_file).is_ok_and(|s| !s.trim().is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let recorded = std::fs::read_to_string(&out_file).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(recorded.trim()).unwrap(),
+            std::fs::canonicalize(&work_dir).unwrap()
+        );
+
+        close(&daemon).await;
+    }
+
+    #[tokio::test]
+    async fn config_dir_uid_scoped_cannot_hijack_core_or_other_uid_services() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core_dir = tmp.path().join("core");
+        let uid_dir_1 = tmp.path().join("uid1");
+        let uid_dir_2 = tmp.path().join("uid2");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&uid_dir_1).unwrap();
+        std::fs::create_dir_all(&uid_dir_2).unwrap();
+
+        std::fs::write(
+            core_dir.join("core-svc.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n",
+        )
+        .unwrap();
+
+        let daemon = daemon(&core_dir);
+        assert!(daemon.handle_reload().await.success);
+
+        std::fs::write(
+            uid_dir_1.join("shared.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            uid_dir_1.join("core-svc.toml"),
+            "[Service]\nExecStart = \"/bin/false\"\n",
+        )
+        .unwrap();
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let conflict_core = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(uid_dir_1.display().to_string()),
+                    uid: Some(2001),
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(!conflict_core.success);
+        assert!(
+            conflict_core
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("conflicts"),
+            "{conflict_core:?}"
+        );
+        assert_eq!(daemon.config_dirs.lock().len(), 1);
+
+        std::fs::remove_file(uid_dir_1.join("core-svc.toml")).unwrap();
+        let add_u1 = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(uid_dir_1.display().to_string()),
+                    uid: Some(2001),
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(add_u1.success, "{add_u1:?}");
+        assert_eq!(add_u1.data.unwrap()["services"], serde_json::json!(["shared"]));
+
+        std::fs::write(
+            uid_dir_2.join("shared.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n",
+        )
+        .unwrap();
+        let conflict_uid = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(uid_dir_2.display().to_string()),
+                    uid: Some(2002),
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(!conflict_uid.success);
+        assert_eq!(daemon.config_dirs.lock().len(), 2);
+
+        // Subsequent core reload skips colliding or malformed user units cleanly.
+        std::fs::write(
+            uid_dir_1.join("core-svc.toml"),
+            "[Service]\nExecStart = \"/bin/false\"\n",
+        )
+        .unwrap();
+        std::fs::write(uid_dir_1.join("broken.toml"), "[Service\n").unwrap();
+        let reload = daemon.handle_reload().await;
+        assert!(reload.success, "{reload:?}");
+        {
+            let configs = daemon.configs.lock();
+            let core_svc = configs.get("core-svc").unwrap();
+            assert_eq!(core_svc.command, "/bin/true");
+            assert!(core_svc.uid.is_none());
+            assert!(configs.contains_key("shared"));
+        }
+
+        close(&daemon).await;
+    }
+
+    #[tokio::test]
+    async fn config_dir_validates_auth_and_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_dir = tmp.path().join("existing");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: tmp.path().join("control.sock").display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let list_unauth = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("list".into()),
+                    dir: None,
+                    uid: None,
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                65534,
+                65534,
+            )
+            .await;
+        assert!(list_unauth.success, "{list_unauth:?}");
+
+        for action in ["add", "remove"] {
+            let denied = daemon
+                .handle_request(
+                    Request::ConfigDir {
+                        action: Some(action.into()),
+                        dir: Some(existing_dir.display().to_string()),
+                        uid: None,
+                        gid: None,
+                        root_dir: None,
+                        workdir: None,
+                    },
+                    65534,
+                    65534,
+                )
+                .await;
+            assert!(!denied.success);
+            assert!(
+                denied
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("permission denied"),
+                "{denied:?}"
+            );
+        }
+
+        let cases = [
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: None,
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some("rel/path".into()),
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some("/nonexistent/mesh-init-config-dir".into()),
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some("/tmp/../tmp".into()),
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some(existing_dir.display().to_string()),
+                uid: None,
+                gid: None,
+                root_dir: Some("/".into()),
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some(existing_dir.display().to_string()),
+                uid: None,
+                gid: None,
+                root_dir: Some("/tmp/../etc".into()),
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some(existing_dir.display().to_string()),
+                uid: None,
+                gid: None,
+                root_dir: Some("/nonexistent/mesh-init-root".into()),
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("add".into()),
+                dir: Some(existing_dir.display().to_string()),
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: Some("relative".into()),
+            },
+            Request::ConfigDir {
+                action: Some("remove".into()),
+                dir: None,
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("remove".into()),
+                dir: Some("/tmp/unregistered-dir".into()),
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+            Request::ConfigDir {
+                action: Some("frobnicate".into()),
+                dir: None,
+                uid: None,
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+        ];
+
+        for req in cases {
+            let resp = daemon.handle_request(req, uid, gid).await;
+            assert!(!resp.success, "expected validation failure, got {resp:?}");
+        }
+
+        close(&daemon).await;
+    }
+
+    #[tokio::test]
+    async fn config_dir_add_runs_with_applied_workdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        std::fs::write(
+            cfg_dir.join("wd-probe.toml"),
+            format!(
+                "[Service]\nType = \"oneshot\"\nExecStart = \"/bin/sh -c 'pwd > out.txt'\"\n[Environment]\nHOME = {:?}\n",
+                tmp.path().display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: tmp.path().join("control.sock").display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let resp = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("add".into()),
+                    dir: Some(cfg_dir.display().to_string()),
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    root_dir: None,
+                    workdir: Some(work_dir.display().to_string()),
+                },
+                uid,
+                gid,
+            )
+            .await;
+        assert!(resp.success, "{resp:?}");
+
+        let out_file = work_dir.join("out.txt");
+        for _ in 0..120 {
+            if std::fs::read_to_string(&out_file).is_ok_and(|s| !s.trim().is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let content = std::fs::read_to_string(&out_file)
+            .expect("wd-probe should write out.txt inside applied workdir");
+        assert_eq!(
+            std::fs::canonicalize(content.trim()).unwrap(),
+            std::fs::canonicalize(&work_dir).unwrap()
+        );
+
+        close(&daemon).await;
     }
 }

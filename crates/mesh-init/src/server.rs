@@ -19,8 +19,8 @@ use tracing::{debug, error, info, warn};
 use crate::daemon::Daemon;
 use crate::protocol::{Request, Response};
 
-use mesh::tagged::{TaggedCatalog, TaggedRecord};
-use mesh::wire::response_ok;
+use mesh::tagged::{NameOrTag, TaggedCatalog, TaggedRecord};
+use mesh::wire::{response_error, response_ok};
 
 // ============================================================================
 // Control Server
@@ -36,16 +36,25 @@ pub fn seqpacket_socket_path(socket_path: &str) -> String {
     std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{socket_path}.cbor"))
 }
 
+/// Parsed generated `tools.json` embedded with `mesh-init` so both the
+/// tagged-CBOR catalog and `mesh.tools` common RPC share one immutable copy.
+static CONTROL_TOOLS_JSON: LazyLock<serde_json::Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../resources/tools.json"))
+        .expect("mesh-init generated tools.json must be valid JSON")
+});
+
 /// Public, generated schema used to translate tagged-CBOR identities back into
 /// the existing serde `Request` enum. The schema is embedded with the daemon
 /// so a client and server cannot silently disagree because a runtime file
 /// changed.
 static CONTROL_CATALOG: LazyLock<TaggedCatalog> = LazyLock::new(|| {
-    TaggedCatalog::from_tools_json(
-        &serde_json::from_str(include_str!("../resources/tools.json"))
-            .expect("mesh-init generated tools.json must be valid JSON"),
-    )
-    .expect("mesh-init generated tools.json must be a valid tagged catalog")
+    TaggedCatalog::from_tools_json(&CONTROL_TOOLS_JSON)
+        .expect("mesh-init generated tools.json must be a valid tagged catalog")
+});
+
+/// Common `mesh.*` and `trace.*` RPC registry backed by the embedded catalog.
+static CONTROL_REGISTRY: LazyLock<mesh::registry::ServiceRegistry> = LazyLock::new(|| {
+    mesh::registry::ServiceRegistry::new("mesh-init").with_tools_json(CONTROL_TOOLS_JSON.clone())
 });
 
 /// Resolve the configured maximum number of concurrent control-socket
@@ -306,6 +315,39 @@ async fn handle_seqpacket_connection(
             .id
             .clone()
             .context("tagged-CBOR request missing id")?;
+        if let Some(method) = common_method_from_tagged(&record) {
+            if !fds.is_empty() {
+                stream
+                    .send_cbor_record(
+                        &response_error(
+                            id,
+                            "common method does not accept passed file descriptors".into(),
+                        ),
+                        &[],
+                    )
+                    .await?;
+                continue;
+            }
+            if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
+                stream
+                    .send_cbor_record(
+                        &response_error(
+                            id,
+                            format!(
+                                "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                            )
+                            .into(),
+                        ),
+                        &[],
+                    )
+                    .await?;
+                continue;
+            }
+            if let Some(response) = CONTROL_REGISTRY.dispatch_tagged(&record).await? {
+                stream.send_cbor_record(&response, &[]).await?;
+                continue;
+            }
+        }
         let request = match decode_tagged_request(&record) {
             Ok(request) => request,
             Err(error) => {
@@ -356,6 +398,23 @@ async fn handle_seqpacket_connection(
                     Response::err("request does not accept passed file descriptors")
                 } else {
                     daemon.handle_request(request, peer_uid, peer_gid).await
+                }
+            }
+            ControlRequest::Common { method, params } => {
+                if !fds.is_empty() {
+                    Response::err("common method does not accept passed file descriptors")
+                } else if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid)
+                {
+                    Response::err(format!(
+                        "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                    ))
+                } else {
+                    match CONTROL_REGISTRY.dispatch(&method, &params).await {
+                        mesh::registry::CommonDispatch::Response(response) => response,
+                        mesh::registry::CommonDispatch::NotHandled => {
+                            Response::err(format!("unsupported common method: {method}"))
+                        }
+                    }
                 }
             }
         };
@@ -441,6 +500,20 @@ async fn handle_connection(
                 }
                 response
             }
+            Ok(ControlRequest::Common { method, params }) => {
+                if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
+                    Response::err(format!(
+                        "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                    ))
+                } else {
+                    match CONTROL_REGISTRY.dispatch(&method, &params).await {
+                        mesh::registry::CommonDispatch::Response(response) => response,
+                        mesh::registry::CommonDispatch::NotHandled => {
+                            Response::err(format!("unsupported common method: {method}"))
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 warn!(error = %e, "invalid_request");
                 Response::err(format!("invalid request: {}", e))
@@ -461,6 +534,73 @@ async fn handle_connection(
 enum ControlRequest {
     Core(Request),
     Pivot(crate::exec::ExecRequest),
+    Common {
+        method: String,
+        params: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+fn is_common_method_name(method: &str) -> bool {
+    matches!(
+        method,
+        "mesh.initialize"
+            | "initialize"
+            | "mesh.tools"
+            | "tools"
+            | "mesh.lifecycle"
+            | "lifecycle"
+            | "trace.subscribe"
+            | "subscribe"
+            | "trace.set_level"
+            | "set_level"
+            | "set_trace_level"
+            | "set_source_level"
+            | "trace.get_level"
+            | "get_level"
+            | "get_trace_level"
+    )
+}
+
+fn is_mutating_common_method(method: &str) -> bool {
+    matches!(
+        method,
+        "mesh.lifecycle"
+            | "lifecycle"
+            | "trace.set_level"
+            | "set_level"
+            | "set_trace_level"
+            | "set_source_level"
+    )
+}
+
+fn is_admin_peer_authorized_for(peer_uid: u32, current_uid: u32) -> bool {
+    if current_uid == 0 {
+        mesh::auth::is_system_or_root(peer_uid)
+    } else {
+        peer_uid == 0 || peer_uid == current_uid
+    }
+}
+
+fn is_admin_peer_authorized(peer_uid: u32) -> bool {
+    is_admin_peer_authorized_for(peer_uid, unsafe { libc::getuid() })
+}
+
+fn common_method_from_tagged(record: &TaggedRecord) -> Option<String> {
+    match (&record.component, &record.method) {
+        (NameOrTag::Tag(component), NameOrTag::Tag(method)) => {
+            mesh::registry::common_method_name(u64::from(*component), u64::from(*method))
+                .map(str::to_owned)
+        }
+        (NameOrTag::Name(component), NameOrTag::Name(method)) => {
+            let full = if component.is_empty() {
+                method.clone()
+            } else {
+                format!("{component}.{method}")
+            };
+            is_common_method_name(&full).then_some(full)
+        }
+        _ => None,
+    }
 }
 
 fn schedule_and_spawn_pivot(
@@ -504,6 +644,15 @@ fn parse_jsonrpc_control_line(
         .strip_prefix("mesh-init.")
         .unwrap_or(&raw.method)
         .to_owned();
+    if is_common_method_name(&method) {
+        return (
+            format,
+            Ok(ControlRequest::Common {
+                method,
+                params: raw.params,
+            }),
+        );
+    }
     if method == "pivot" {
         let parsed =
             crate::exec::ExecRequest::from_json_value(&serde_json::Value::Object(raw.params))
@@ -704,7 +853,6 @@ pub async fn send_request(socket_path: &str, request: &Request) -> Result<Respon
 
 #[cfg(test)]
 mod tests {
-    use mesh::tagged::NameOrTag;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1230,6 +1378,472 @@ mod tests {
             .expect("prepare_activation should queue context");
         assert_eq!(queued.kind, "route-stream");
         assert_eq!(queued.user, "alice");
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn tagged_cbor_decodes_observer_and_cgroup_controls() {
+        let process_only = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(22),
+            id: Some(json!(51)),
+            env: [(NameOrTag::Tag(1), json!(4242))].into_iter().collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            process_only,
+            ControlRequest::Core(Request::ProcessOnly { pid: 4242 })
+        ));
+
+        let cgroup_procs = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(23),
+            id: Some(json!(52)),
+            env: [(NameOrTag::Tag(1), json!("mesh/demo"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            cgroup_procs,
+            ControlRequest::Core(Request::CgroupProcs { path }) if path == "mesh/demo"
+        ));
+
+        let clear_refs = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(24),
+            id: Some(json!(53)),
+            env: [
+                (NameOrTag::Tag(1), json!(4242)),
+                (NameOrTag::Tag(2), json!("1")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            clear_refs,
+            ControlRequest::Core(Request::ClearRefs { pid: 4242, value }) if value == "1"
+        ));
+
+        let freeze_process = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(25),
+            id: Some(json!(54)),
+            env: [
+                (NameOrTag::Tag(1), json!(4242)),
+                (NameOrTag::Tag(2), json!(true)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            freeze_process,
+            ControlRequest::Core(Request::FreezeProcess {
+                pid: 4242,
+                freeze: true
+            })
+        ));
+
+        let freeze_cgroup = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(26),
+            id: Some(json!(55)),
+            env: [
+                (NameOrTag::Tag(1), json!("mesh/demo")),
+                (NameOrTag::Tag(2), json!(false)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            freeze_cgroup,
+            ControlRequest::Core(Request::FreezeCgroup {
+                path,
+                freeze: false
+            }) if path == "mesh/demo"
+        ));
+    }
+
+    #[test]
+    fn common_mutating_admin_auth_follows_root_and_daemon_uid_policy() {
+        assert!(is_admin_peer_authorized_for(0, 0));
+        if let Some(sys_uid) = mesh::auth::system_uid() {
+            assert!(is_admin_peer_authorized_for(sys_uid, 0));
+        }
+        assert!(!is_admin_peer_authorized_for(150, 0));
+        assert!(!is_admin_peer_authorized_for(65534, 0));
+        assert!(is_admin_peer_authorized_for(0, 1000));
+        assert!(is_admin_peer_authorized_for(1000, 1000));
+        assert!(!is_admin_peer_authorized_for(65534, 1000));
+    }
+
+    #[tokio::test]
+    async fn seqpacket_control_dispatches_common_mesh_and_trace_rpcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let server_daemon = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, server_daemon.clone(), uid, gid)
+                .await
+                .unwrap();
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, server_daemon, 65534, 65534)
+                .await
+                .unwrap();
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(2000),
+                    method: NameOrTag::Tag(1),
+                    id: Some(json!(61)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (init_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(init_resp.id, Some(json!(61)));
+        assert_eq!(init_resp.result.unwrap()["1"], "mesh-init");
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(2000),
+                    method: NameOrTag::Tag(2),
+                    id: Some(json!(62)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (tools_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(tools_resp.id, Some(json!(62)));
+        let tools = tools_resp.result.unwrap()["1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(tools.iter().any(|name| name == "mesh-init.status"));
+        assert!(tools.iter().any(|name| name == "mesh-init.freeze_cgroup"));
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(2001),
+                    method: NameOrTag::Tag(3),
+                    id: Some(json!(63)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (get_level_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(get_level_resp.id, Some(json!(63)));
+        assert!(get_level_resp.result.unwrap()["1"].is_string());
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(2001),
+                    method: NameOrTag::Tag(2),
+                    id: Some(json!(64)),
+                    env: [(NameOrTag::Tag(1), json!("debug"))].into_iter().collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (set_level_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(set_level_resp.id, Some(json!(64)));
+        if let Some(err) = set_level_resp.error {
+            let msg = err.as_str().unwrap_or("");
+            assert!(!msg.contains("permission denied"), "unexpected auth error: {msg}");
+            assert!(!msg.contains("outside"), "unexpected method error: {msg}");
+        }
+        drop(client);
+
+        let unauth_client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        unauth_client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(2001),
+                    method: NameOrTag::Tag(2),
+                    id: Some(json!(65)),
+                    env: [(NameOrTag::Tag(1), json!("debug"))].into_iter().collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (unauth_resp, _) = unauth_client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(unauth_resp.id, Some(json!(65)));
+        let err = unauth_resp.error.unwrap();
+        assert!(
+            err.as_str().unwrap_or("").contains("permission denied"),
+            "expected permission denied error, got {err}"
+        );
+        drop(unauth_client);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_control_dispatches_common_mesh_and_trace_rpcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: dir.path().join("mesh.sock").display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(handle_connection(server, daemon.clone(), uid, gid));
+
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+
+        for (id, method) in [
+            (71, "mesh.initialize"),
+            (72, "mesh.tools"),
+            (73, "trace.get_level"),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {}
+            });
+            writer
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(resp["jsonrpc"], "2.0");
+            assert_eq!(resp["id"], id);
+            assert!(resp.get("result").is_some(), "{resp:?}");
+            if method == "mesh.tools" {
+                let names = resp["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>();
+                assert!(names.contains(&"mesh-init.status"));
+                assert!(names.contains(&"mesh-init.freeze_cgroup"));
+            } else if method == "mesh.initialize" {
+                assert_eq!(resp["result"]["name"], "mesh-init");
+            } else if method == "trace.get_level" {
+                assert!(resp["result"]["level"].is_string());
+            }
+        }
+        drop(writer);
+        server_task.await.unwrap().unwrap();
+
+        let (unauth_client, unauth_server) = tokio::net::UnixStream::pair().unwrap();
+        let unauth_task = tokio::spawn(handle_connection(unauth_server, daemon, 65534, 65534));
+        let (unauth_reader, mut unauth_writer) = unauth_client.into_split();
+        let mut unauth_reader = BufReader::new(unauth_reader);
+        unauth_writer
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":74,"method":"trace.set_level","params":{"level":"debug"}}"#,
+            )
+            .await
+            .unwrap();
+        unauth_writer.write_all(b"\n").await.unwrap();
+        unauth_writer.flush().await.unwrap();
+        line.clear();
+        unauth_reader.read_line(&mut line).await.unwrap();
+        let err_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(err_resp["id"], 74);
+        assert!(
+            err_resp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("permission denied"),
+            "{err_resp:?}"
+        );
+        drop(unauth_writer);
+        unauth_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn tagged_cbor_decodes_config_dir_request() {
+        let req = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(27),
+            id: Some(json!(81)),
+            env: [
+                (NameOrTag::Tag(1), json!("add")),
+                (NameOrTag::Tag(2), json!("/var/lib/pods/web/etc")),
+                (NameOrTag::Tag(3), json!(2001)),
+                (NameOrTag::Tag(4), json!(2002)),
+                (NameOrTag::Tag(5), json!("/var/lib/pods/web/rootfs")),
+                (NameOrTag::Tag(6), json!("/app")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match req {
+            ControlRequest::Core(Request::ConfigDir {
+                action,
+                dir,
+                uid,
+                gid,
+                root_dir,
+                workdir,
+            }) => {
+                assert_eq!(action.as_deref(), Some("add"));
+                assert_eq!(dir.as_deref(), Some("/var/lib/pods/web/etc"));
+                assert_eq!(uid, Some(2001));
+                assert_eq!(gid, Some(2002));
+                assert_eq!(root_dir.as_deref(), Some("/var/lib/pods/web/rootfs"));
+                assert_eq!(workdir.as_deref(), Some("/app"));
+            }
+            other => panic!("expected ConfigDir, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn seqpacket_control_dispatches_config_dir_add_list_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(
+            extra_dir.join("unit-a.toml"),
+            "[Service]\nExecStart = '/bin/true'\n",
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let server_daemon = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, server_daemon, uid, gid).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(27),
+                    id: Some(json!(82)),
+                    env: [
+                        (NameOrTag::Tag(1), json!("add")),
+                        (NameOrTag::Tag(2), json!(extra_dir.display().to_string())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (add_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(add_resp.id, Some(json!(82)));
+        let add_result = add_resp.result.unwrap();
+        assert_eq!(add_result["success"], true, "{add_result:?}");
+        assert_eq!(add_result["data"]["services"], json!(["unit-a"]));
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(27),
+                    id: Some(json!(83)),
+                    env: [(NameOrTag::Tag(1), json!("list"))].into_iter().collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (list_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(list_resp.id, Some(json!(83)));
+        let list_result = list_resp.result.unwrap();
+        assert_eq!(list_result["success"], true, "{list_result:?}");
+        assert_eq!(
+            list_result["data"]["dirs"][0]["dir"],
+            extra_dir.display().to_string()
+        );
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(27),
+                    id: Some(json!(84)),
+                    env: [
+                        (NameOrTag::Tag(1), json!("remove")),
+                        (NameOrTag::Tag(2), json!(extra_dir.display().to_string())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (remove_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(remove_resp.id, Some(json!(84)));
+        let remove_result = remove_resp.result.unwrap();
+        assert_eq!(remove_result["success"], true, "{remove_result:?}");
+        assert_eq!(remove_result["data"]["removed"], json!(["unit-a"]));
+        assert_eq!(remove_result["data"]["dirs"], json!([]));
 
         drop(client);
         server_task.await.unwrap().unwrap();

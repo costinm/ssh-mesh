@@ -335,3 +335,99 @@ pub struct MeshInitTerminalCommandRequest {
 /// Send a control command to an active terminal session
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitTerminalCommandResponse;
+
+/// Return a single process record without cgroup expansion
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitProcessOnlyRequest {
+    /// API field `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// Return a single process record without cgroup expansion
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitProcessOnlyResponse;
+
+/// List process records for PIDs in a cgroup directory
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitCgroupProcsRequest {
+    /// API field `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// List process records for PIDs in a cgroup directory
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitCgroupProcsResponse;
+
+/// Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitClearRefsRequest {
+    /// API field `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// API field `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitClearRefsResponse;
+
+/// Freeze or thaw a process's cgroup (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitFreezeProcessRequest {
+    /// API field `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// API field `freeze`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<bool>,
+}
+
+/// Freeze or thaw a process's cgroup (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitFreezeProcessResponse;
+
+/// Freeze or thaw a cgroup directory (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitFreezeCgroupRequest {
+    /// API field `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// API field `freeze`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<bool>,
+}
+
+/// Freeze or thaw a cgroup directory (requires root or system UID)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitFreezeCgroupResponse;
+
+/// Add, remove, or list runtime configuration directories
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitConfigDirRequest {
+    /// API field `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// API field `dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// API field `uid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// API field `gid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// API field `root_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_dir: Option<String>,
+    /// API field `workdir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+/// Add, remove, or list runtime configuration directories
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitConfigDirResponse;

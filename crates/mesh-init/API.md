@@ -4,7 +4,11 @@ Transport, framing, JSON-RPC, tagged-CBOR, and descriptor-passing rules are
 shared in [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init
 exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
 `/run/mesh/mesh-init/mesh.sock.cbor` and a JSON-RPC 2.0 stream compatibility
-endpoint at `/run/mesh/mesh-init/mesh.sock`.
+endpoint at `/run/mesh/mesh-init/mesh.sock`. Common `mesh.*` (component `2000`)
+and `trace.*` (component `2001`) methods from `mesh::registry::ServiceRegistry`
+are also served on both sockets, with mutating methods (`trace.set_level`,
+`mesh.lifecycle`) requiring root/system UID (or the daemon's own UID when
+unprivileged).
 
 Field tags are stable wire identities. The generated public catalog is
 `resources/tools.json`; regenerate it and `src/api.rs` after changing this
@@ -258,3 +262,91 @@ When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
 | 1 | `terminal_id` | `string` | Terminal session identifier returned by `start_terminal`. |
 | 2 | `command` | `string` | Control command (`close`, `hup`, or `signal`). |
 | 3 | `data` | `object` | Optional command payload (for example `{"signal": 15}`). |
+
+## 22. `process_only` — Return a single process record without cgroup expansion
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `pid` | `u32` | Target PID to inspect. |
+
+## 23. `cgroup_procs` — List process records for PIDs in a cgroup directory
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `path` | `string` | Relative cgroup path under `/sys/fs/cgroup`. |
+
+## 24. `clear_refs` — Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `pid` | `u32` | Target PID. |
+| 2 | `value` | `string` | Value written to `clear_refs` (for example `"1"`). |
+
+## 25. `freeze_process` — Freeze or thaw a process's cgroup (requires root or system UID)
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `pid` | `u32` | Target PID. |
+| 2 | `freeze` | `bool` | `true` to freeze, `false` to thaw. |
+
+## 26. `freeze_cgroup` — Freeze or thaw a cgroup directory (requires root or system UID)
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `path` | `string` | Relative cgroup path under `/sys/fs/cgroup`. |
+| 2 | `freeze` | `bool` | `true` to freeze, `false` to thaw. |
+
+## 27. `config_dir` — Add, remove, or list runtime configuration directories
+
+`action` selects `"add"`, `"remove"`, or `"list"` (defaulting to `"list"` when
+omitted). `"list"` is read-only; `"add"` and `"remove"` require root (`0`) or
+`system` UID (`MESH_SYSTEM_UID`, default `1000`) when `mesh-init` runs as root,
+or root / the daemon's own UID when unprivileged.
+
+When `uid` is set on a directory entry, every workload loaded from `dir` runs
+with that `uid` and resolved `gid` (explicit `gid`, else primary GID from
+`getpwuid_r`, else `uid`), clearing `User`/`Group` (and clearing
+`SupplementaryGroups` and `AmbientCapabilities` for non-zero UIDs); units in
+UID-scoped directories cannot override services from core/non-UID directories or
+other UID-scoped directories. When `root_dir` is set, `RootDirectory` is
+enforced on every workload in `dir` (private mount namespace via `CLONE_NEWNS`
+plus `chroot`). When `workdir` is set, it supplies the default
+`WorkingDirectory` for units that omit one (resolved inside `root_dir` when
+`root_dir` is set).
+
+`"remove"` stops all active (running, frozen, or stopping) services defined in
+`dir`, waits for exit via `pidfd`, drains removed cgroup scopes where
+applicable, releases activation listeners and notify sockets, and removes the
+directory from active tracking so later `reload` calls do not re-enable it and
+encrypted homes/mounts can be locked or unmounted safely.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `action` | `string` | Operation: `add`, `remove`, or `list` (default `list`). |
+| 2 | `dir` | `string` | Absolute path to the configuration directory (required for `add` and `remove`). |
+| 3 | `uid` | `u32` | Optional UID enforced on every workload loaded from this directory. |
+| 4 | `gid` | `u32` | Optional GID enforced on every workload loaded from this directory (defaults to primary GID for `uid`, or `uid` if absent from passwd). |
+| 5 | `root_dir` | `string` | Optional absolute root directory enforced as `RootDirectory` (mount namespace root) on every workload in this directory. |
+| 6 | `workdir` | `string` | Optional absolute working directory applied when a unit omits `WorkingDirectory` (resolved inside `root_dir` when `root_dir` is set). |
+
+### Response (JSON object; untagged)
+
+- `list`: returns `dirs`, an array of active directory entries (`dir` plus
+  optional `uid`, `gid`, `root_dir`, `workdir`).
+- `add`: returns `action` (`"add"`), `dir`, `changed`, `services` (sorted names
+  loaded from `dir`), and `dirs`.
+- `remove`: returns `action` (`"remove"`), `dir`, `stopped` (services stopped
+  during removal), `removed` (all service definitions removed), `changed`, and
+  `dirs`.

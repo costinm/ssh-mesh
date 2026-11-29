@@ -6,7 +6,8 @@
 //! - `[Socket]` configs define FDs to listen on; accept triggers service start.
 //! - Resource limits map to cgroup v2 knobs (memory.low/high/max, cpu.weight).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -116,6 +117,7 @@ pub fn load_system_configs(dirs: &[&str]) -> Vec<AppConfig> {
 /// Read a complete reload snapshot, failing before live state changes if any
 /// selected configuration file cannot be read or parsed. Shadowed files are
 /// not parsed, matching startup's whole-unit precedence.
+#[cfg(test)]
 pub(crate) fn load_system_configs_for_reload(dirs: &[&str]) -> Result<Vec<AppConfig>, ConfigError> {
     let mut configs = Vec::new();
     let mut seen = HashSet::new();
@@ -135,6 +137,261 @@ pub(crate) fn load_system_configs_for_reload(dirs: &[&str]) -> Result<Vec<AppCon
             }
         }
     }
+    Ok(configs)
+}
+
+/// Runtime configuration directory entry with optional workload policy overrides.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConfigDirEntry {
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+impl ConfigDirEntry {
+    /// Create an unconstrained directory entry matching startup `config_dirs`.
+    pub fn plain(dir: impl AsRef<str>) -> Self {
+        Self {
+            dir: normalize_dir_path(dir.as_ref()),
+            uid: None,
+            gid: None,
+            root_dir: None,
+            workdir: None,
+        }
+    }
+}
+
+/// Normalize redundant trailing slashes while preserving `"/"`.
+pub fn normalize_dir_path(dir: &str) -> String {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() && dir.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn same_dir_path(a: &str, b: &str) -> bool {
+    if normalize_dir_path(a) == normalize_dir_path(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub(crate) fn dir_matches_source(dir: &str, source_path: &str) -> bool {
+    Path::new(source_path)
+        .parent()
+        .is_some_and(|parent| same_dir_path(dir, &parent.to_string_lossy()))
+}
+
+pub(crate) fn resolve_primary_gid(uid: u32) -> Option<u32> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 16 * 1024];
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    (rc == 0 && !result.is_null()).then_some(entry.pw_gid)
+}
+
+/// Enforce directory-level identity and sandbox policy overrides on a parsed unit.
+pub fn apply_config_dir_policy(cfg: &mut AppConfig, entry: &ConfigDirEntry) {
+    if let Some(uid) = entry.uid {
+        let gid = entry
+            .gid
+            .unwrap_or_else(|| resolve_primary_gid(uid).unwrap_or(uid));
+        cfg.uid = Some(uid);
+        cfg.gid = Some(gid);
+        cfg.user = None;
+        cfg.group = None;
+        if uid != 0 {
+            cfg.supplementary_groups.clear();
+            cfg.ambient_capabilities.clear();
+        }
+    } else if let Some(gid) = entry.gid {
+        cfg.gid = Some(gid);
+        cfg.group = None;
+    }
+    if let Some(root_dir) = &entry.root_dir {
+        cfg.root_directory = Some(root_dir.clone());
+    }
+    if let Some(workdir) = &entry.workdir
+        && cfg.working_directory.is_none()
+    {
+        cfg.working_directory = Some(workdir.clone());
+    }
+}
+
+/// Load initial configs across registered directory entries without failing on
+/// missing or malformed individual files.
+pub fn load_startup_configs_from_entries(entries: &[ConfigDirEntry]) -> Vec<AppConfig> {
+    load_entries_inner(entries, false, None, None).unwrap_or_default()
+}
+
+/// Load a complete snapshot across registered directory entries for `reload` or
+/// `config_dir` reconciliation.
+pub(crate) fn load_configs_from_entries(
+    entries: &[ConfigDirEntry],
+    strict_uid_dir: Option<&str>,
+    previous: Option<&HashMap<String, AppConfig>>,
+) -> Result<Vec<AppConfig>, ConfigError> {
+    load_entries_inner(entries, true, strict_uid_dir, previous)
+}
+
+fn load_entries_inner(
+    entries: &[ConfigDirEntry],
+    strict_non_uid: bool,
+    strict_uid_dir: Option<&str>,
+    previous: Option<&HashMap<String, AppConfig>>,
+) -> Result<Vec<AppConfig>, ConfigError> {
+    let mut configs = Vec::new();
+    let mut seen: HashSet<OsString> = HashSet::new();
+    let mut claimed_names: HashMap<String, String> = HashMap::new();
+
+    for entry in entries.iter().rev().filter(|entry| entry.uid.is_none()) {
+        let read_dir = match std::fs::read_dir(&entry.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!(directory = %entry.dir, "config_directory_missing_skipping");
+                continue;
+            }
+            Err(e) if !strict_non_uid => {
+                warn!(directory = %entry.dir, error = %e, "read_config_directory_failed");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for dir_entry in read_dir {
+            let dir_entry = match dir_entry {
+                Ok(dir_entry) => dir_entry,
+                Err(e) if !strict_non_uid => {
+                    warn!(directory = %entry.dir, error = %e, "read_config_entry_failed");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let path = dir_entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("toml")
+                && seen.insert(dir_entry.file_name())
+            {
+                match load_app_config(&path) {
+                    Ok(mut cfg) => {
+                        apply_config_dir_policy(&mut cfg, entry);
+                        claimed_names.insert(cfg.name.clone(), entry.dir.clone());
+                        configs.push(cfg);
+                    }
+                    Err(e) if !strict_non_uid => {
+                        warn!(path = %path.display(), error = %e, "parse_config_failed");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    for entry in entries.iter().filter(|entry| entry.uid.is_some()) {
+        let is_strict = strict_uid_dir.is_some_and(|dir| same_dir_path(dir, &entry.dir));
+        let read_dir = match std::fs::read_dir(&entry.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_strict => {
+                debug!(directory = %entry.dir, "uid_config_directory_missing_skipping");
+                continue;
+            }
+            Err(e) if !is_strict => {
+                warn!(directory = %entry.dir, error = %e, "read_uid_config_directory_failed");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut paths = Vec::new();
+        for dir_entry in read_dir {
+            let dir_entry = match dir_entry {
+                Ok(dir_entry) => dir_entry,
+                Err(e) if !is_strict => {
+                    warn!(directory = %entry.dir, error = %e, "read_uid_config_entry_failed");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let path = dir_entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let service_name = path.file_stem().and_then(|s| s.to_str());
+            if let Some(name) = service_name
+                && let Some(owner) = claimed_names.get(name)
+            {
+                if is_strict {
+                    return Err(ConfigError::Invalid(format!(
+                        "service '{}' in '{}' conflicts with existing service from '{}'",
+                        name, entry.dir, owner
+                    )));
+                }
+                warn!(
+                    service = %name,
+                    directory = %entry.dir,
+                    owner = %owner,
+                    "uid_config_service_collision_skipped"
+                );
+                continue;
+            }
+            match load_app_config(&path) {
+                Ok(mut cfg) => {
+                    if let Some(owner) = claimed_names.get(&cfg.name) {
+                        if is_strict {
+                            return Err(ConfigError::Invalid(format!(
+                                "service '{}' in '{}' conflicts with existing service from '{}'",
+                                cfg.name, entry.dir, owner
+                            )));
+                        }
+                        warn!(
+                            service = %cfg.name,
+                            directory = %entry.dir,
+                            owner = %owner,
+                            "uid_config_service_collision_skipped"
+                        );
+                        continue;
+                    }
+                    apply_config_dir_policy(&mut cfg, entry);
+                    claimed_names.insert(cfg.name.clone(), entry.dir.clone());
+                    configs.push(cfg);
+                }
+                Err(e) if is_strict => return Err(e),
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "parse_uid_config_failed");
+                    if let Some(name) = service_name
+                        && let Some(prev) = previous.and_then(|map| map.get(name))
+                        && prev
+                            .source_path
+                            .as_deref()
+                            .is_some_and(|src| src == path.to_string_lossy())
+                    {
+                        claimed_names.insert(prev.name.clone(), entry.dir.clone());
+                        configs.push(prev.clone());
+                    }
+                }
+            }
+        }
+    }
+
     Ok(configs)
 }
 
@@ -1147,5 +1404,124 @@ ExecStart = "/bin/true"
     fn test_load_configs_nonexistent_dir() {
         let configs = load_system_configs(&["/nonexistent/mesh-init-test"]);
         assert!(configs.is_empty());
+    }
+
+    #[test]
+    fn normalize_dir_path_strips_trailing_slashes_only() {
+        assert_eq!(normalize_dir_path("/"), "/");
+        assert_eq!(normalize_dir_path("///"), "/");
+        assert_eq!(normalize_dir_path("/etc/mesh-init/"), "/etc/mesh-init");
+        assert_eq!(normalize_dir_path("/etc/mesh-init///"), "/etc/mesh-init");
+        assert_eq!(normalize_dir_path(""), "");
+    }
+
+    #[test]
+    fn apply_config_dir_policy_enforces_identity_root_and_default_workdir() {
+        let mut cfg = parse_service(
+            r#"
+[Service]
+ExecStart = "/bin/true"
+User = "0"
+Group = "0"
+SupplementaryGroups = ["0"]
+AmbientCapabilities = ["CAP_NET_BIND_SERVICE"]
+"#,
+            Some("app1"),
+        )
+        .unwrap();
+        let entry = ConfigDirEntry {
+            dir: "/home/app/etc".to_string(),
+            uid: Some(2345),
+            gid: None,
+            root_dir: Some("/srv/app-root".to_string()),
+            workdir: Some("/app".to_string()),
+        };
+        apply_config_dir_policy(&mut cfg, &entry);
+        assert_eq!(cfg.uid, Some(2345));
+        assert_eq!(cfg.gid, Some(resolve_primary_gid(2345).unwrap_or(2345)));
+        assert!(cfg.user.is_none());
+        assert!(cfg.group.is_none());
+        assert!(cfg.supplementary_groups.is_empty());
+        assert!(cfg.ambient_capabilities.is_empty());
+        assert_eq!(cfg.root_directory.as_deref(), Some("/srv/app-root"));
+        assert_eq!(cfg.working_directory.as_deref(), Some("/app"));
+
+        let mut explicit_wd = parse_service(
+            r#"
+[Service]
+ExecStart = "/bin/true"
+WorkingDirectory = "/custom"
+"#,
+            Some("app2"),
+        )
+        .unwrap();
+        apply_config_dir_policy(&mut explicit_wd, &entry);
+        assert_eq!(explicit_wd.working_directory.as_deref(), Some("/custom"));
+    }
+
+    #[test]
+    fn load_configs_from_entries_enforces_precedence_and_uid_collision_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fallback = tmp.path().join("fallback");
+        let core = tmp.path().join("core");
+        let user_dir = tmp.path().join("user");
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        std::fs::write(
+            fallback.join("shared.toml"),
+            "[Service]\nExecStart = '/bin/false'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.join("shared.toml"),
+            "[Service]\nExecStart = '/bin/true'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("user-svc.toml"),
+            "[Service]\nExecStart = '/bin/true'\nUser = 'root'\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            ConfigDirEntry::plain(fallback.to_string_lossy()),
+            ConfigDirEntry::plain(core.to_string_lossy()),
+            ConfigDirEntry {
+                dir: user_dir.to_string_lossy().into_owned(),
+                uid: Some(2345),
+                gid: Some(2345),
+                root_dir: None,
+                workdir: Some("/work".to_string()),
+            },
+        ];
+
+        let loaded = load_configs_from_entries(&entries, Some(&user_dir.to_string_lossy()), None)
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        let shared = loaded.iter().find(|c| c.name == "shared").unwrap();
+        assert_eq!(shared.command, "/bin/true");
+        assert_eq!(shared.uid, None);
+        let user_svc = loaded.iter().find(|c| c.name == "user-svc").unwrap();
+        assert_eq!(user_svc.uid, Some(2345));
+        assert_eq!(user_svc.gid, Some(2345));
+        assert_eq!(user_svc.working_directory.as_deref(), Some("/work"));
+
+        // Strict add of a UID-scoped dir that collides with `shared` must error.
+        std::fs::write(
+            user_dir.join("shared.toml"),
+            "[Service]\nExecStart = '/bin/sleep 5'\n",
+        )
+        .unwrap();
+        let err = load_configs_from_entries(&entries, Some(&user_dir.to_string_lossy()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+
+        // Non-strict reload skips the colliding UID unit without disrupting core.
+        let reloaded = load_configs_from_entries(&entries, None, None).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        let shared_after = reloaded.iter().find(|c| c.name == "shared").unwrap();
+        assert_eq!(shared_after.command, "/bin/true");
     }
 }
