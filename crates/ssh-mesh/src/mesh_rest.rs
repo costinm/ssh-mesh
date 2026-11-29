@@ -26,15 +26,11 @@ use mesh::{
     catalog::{ResolvedCatalog, service_catalog_resolver},
     cbor::{decode_record, encode_record},
     message::format_text_response,
-    tagged::{RecordKind, TaggedRecord, record_from_json, to_json},
-    wire::{TaggedRecordHandler, read_cbor_record, write_cbor_record},
+    tagged::{TaggedRecord, record_from_json, to_json},
+    wire::TaggedRecordHandler,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use serde_json::{Value, json};
 
 use crate::AppState;
 
@@ -45,12 +41,7 @@ pub enum MeshServiceBackend {
     UdsSeqpacket(PathBuf),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MeshServiceEncoding {
-    TaggedCbor,
-    JsonRpc,
-    Text,
-}
+pub use mesh::rpc::RpcEncoding as MeshServiceEncoding;
 
 #[derive(Clone)]
 pub struct MeshService {
@@ -474,132 +465,27 @@ async fn dispatch(service: &MeshService, record: TaggedRecord) -> Result<Option<
             }
         }
         MeshServiceBackend::UdsStream(path) => {
-            let mut stream = UnixStream::connect(path)
-                .await
-                .with_context(|| format!("connect UDS stream {}", path.display()))?;
-            let one_way = matches!(record.kind()?, RecordKind::Message);
-            match service.encoding {
-                MeshServiceEncoding::TaggedCbor => {
-                    write_cbor_record(&mut stream, &record).await?;
-                    if one_way {
-                        Ok(None)
-                    } else {
-                        read_cbor_record(&mut stream)
-                            .await?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("UDS closed before tagged-CBOR response")
-                            })
-                            .map(Some)
-                    }
-                }
-                MeshServiceEncoding::JsonRpc => {
-                    let catalog = service_catalog_resolver()
-                        .resolve(&service.component)
-                        .transpose()?;
-                    let request = json_rpc_request(
-                        &record,
-                        catalog.as_ref().map(|resolved| resolved.catalog.as_ref()),
-                    )?;
-                    stream
-                        .write_all(serde_json::to_string(&request)?.as_bytes())
-                        .await?;
-                    stream.write_all(b"\n").await?;
-                    stream.flush().await?;
-                    if one_way {
-                        return Ok(None);
-                    }
-                    let mut line = String::new();
-                    BufReader::new(stream).read_line(&mut line).await?;
-                    let response: Value = serde_json::from_str(line.trim())
-                        .context("decode JSON-RPC service response")?;
-                    json_rpc_response(response).map(Some)
-                }
-                MeshServiceEncoding::Text => {
-                    let catalog = service_catalog_resolver()
-                        .resolve(&service.component)
-                        .transpose()?;
-                    let line = mesh::wire::format_text_request_line(
-                        &record,
-                        catalog.as_ref().map(|resolved| resolved.catalog.as_ref()),
-                    );
-                    stream.write_all(line.as_bytes()).await?;
-                    stream.flush().await?;
-                    if one_way {
-                        return Ok(None);
-                    }
-                    let mut reply = String::new();
-                    BufReader::new(stream).read_line(&mut reply).await?;
-                    mesh::wire::parse_text_response_line(&reply, record.id.unwrap_or(Value::Null))
-                        .map(Some)
-                }
-            }
+            let catalog = service_catalog_resolver()
+                .resolve(&service.component)
+                .transpose()?;
+            let endpoint = mesh::rpc::RpcEndpoint {
+                transport: mesh::rpc::RpcTransport::UdsStream(path.clone()),
+                encoding: service.encoding,
+            };
+            mesh::rpc::call_endpoint(
+                &endpoint,
+                &record,
+                catalog.as_ref().map(|resolved| resolved.catalog.as_ref()),
+            )
+            .await
         }
         MeshServiceBackend::UdsSeqpacket(path) => {
-            if service.encoding != MeshServiceEncoding::TaggedCbor {
-                bail!("UDS seqpacket route requires tagged-CBOR encoding")
-            }
-            let socket = mesh::seqpacket::UnixSeqpacket::connect(path).await?;
-            let one_way = matches!(record.kind()?, RecordKind::Message);
-            socket.send_cbor_record(&record, &[]).await?;
-            if one_way {
-                Ok(None)
-            } else {
-                let (response, fds) = socket
-                    .recv_cbor_record()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("UDS closed before tagged-CBOR response"))?;
-                if !fds.is_empty() {
-                    bail!("gateway route received unexpected file descriptors")
-                }
-                Ok(Some(response))
-            }
+            let endpoint = mesh::rpc::RpcEndpoint {
+                transport: mesh::rpc::RpcTransport::UdsSeqpacket(path.clone()),
+                encoding: service.encoding,
+            };
+            mesh::rpc::call_endpoint(&endpoint, &record, None).await
         }
-    }
-}
-
-fn json_rpc_request(
-    record: &TaggedRecord,
-    catalog: Option<&mesh::tagged::TaggedCatalog>,
-) -> Result<Value> {
-    let mut value = to_json(record, catalog);
-    let object = value
-        .as_object_mut()
-        .context("tagged request did not project to a JSON object")?;
-    let method = object
-        .remove("method")
-        .context("tagged request lacks method")?;
-    let id = object.remove("id").unwrap_or(Value::Null);
-    let mut request = Map::new();
-    request.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
-    request.insert("id".to_owned(), id);
-    request.insert("method".to_owned(), method);
-    request.insert("params".to_owned(), Value::Object(std::mem::take(object)));
-    Ok(Value::Object(request))
-}
-
-fn json_rpc_response(value: Value) -> Result<TaggedRecord> {
-    let object = value
-        .as_object()
-        .context("JSON-RPC response must be an object")?;
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        bail!("JSON-RPC response lacks jsonrpc=2.0")
-    }
-    let id = object
-        .get("id")
-        .cloned()
-        .context("JSON-RPC response lacks id")?;
-    match (object.get("result"), object.get("error")) {
-        (Some(result), None) => Ok(TaggedRecord {
-            id: Some(id),
-            result: Some(result.clone()),
-            ..Default::default()
-        }),
-        (None, Some(error)) => Ok(TaggedRecord {
-            id: Some(id),
-            error: Some(error.clone()),
-            ..Default::default()
-        }),
-        _ => bail!("JSON-RPC response must contain exactly one of result or error"),
     }
 }
 
@@ -990,7 +876,7 @@ mod tests {
             }
         }]))
         .unwrap();
-        let request = json_rpc_request(
+        let request = mesh::rpc::json_rpc_request(
             &TaggedRecord {
                 component: NameOrTag::Tag(1),
                 method: NameOrTag::Tag(2),
@@ -1003,7 +889,7 @@ mod tests {
         .unwrap();
         assert_eq!(request["method"], "demo.ping");
         assert_eq!(request["params"]["value"], 4);
-        let response = json_rpc_response(json!({
+        let response = mesh::rpc::json_rpc_response(json!({
             "jsonrpc": "2.0",
             "id": 9,
             "result": {"ok": true}

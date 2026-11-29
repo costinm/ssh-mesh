@@ -28,6 +28,57 @@
       "type": "object",
       "x-component-index": 4,
       "x-method-index": 1
+    },
+    {
+      "properties": {
+        "certificates": {
+          "type": "array",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string[]"
+        },
+        "method": {
+          "const": "ssh-mesh.certs/reload"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 4,
+      "x-method-index": 2
+    },
+    {
+      "properties": {
+        "host": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "method": {
+          "const": "ssh-mesh.sshc/connect"
+        },
+        "port": {
+          "type": "integer",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "u16"
+        },
+        "server_key": {
+          "type": "string",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "string"
+        },
+        "user": {
+          "type": "string",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 4,
+      "x-method-index": 3
     }
   ]
 }

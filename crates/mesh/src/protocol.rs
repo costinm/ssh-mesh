@@ -220,6 +220,29 @@ pub enum Request {
     #[serde(rename = "reload")]
     Reload,
 
+    /// Dynamically add, remove, or list runtime configuration directories.
+    #[serde(rename = "config_dir")]
+    ConfigDir {
+        /// Action: `"add"`, `"remove"`, or `"list"` (default `"list"` when omitted).
+        #[serde(default)]
+        action: Option<String>,
+        /// Absolute path to the configuration directory (required for `"add"` and `"remove"`).
+        #[serde(default)]
+        dir: Option<String>,
+        /// Optional UID enforced on every workload loaded from this directory.
+        #[serde(default)]
+        uid: Option<u32>,
+        /// Optional GID enforced on every workload loaded from this directory.
+        #[serde(default)]
+        gid: Option<u32>,
+        /// Optional absolute root directory enforced as `RootDirectory` (mount namespace root).
+        #[serde(default)]
+        root_dir: Option<String>,
+        /// Optional absolute working directory applied when a unit omits `WorkingDirectory`.
+        #[serde(default)]
+        workdir: Option<String>,
+    },
+
     /// Schedule a new job.
     #[serde(rename = "schedule_job")]
     ScheduleJob { config: serde_json::Value },

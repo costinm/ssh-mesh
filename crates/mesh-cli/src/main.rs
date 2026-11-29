@@ -8,15 +8,18 @@
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use mesh::catalog::service_catalog_resolver;
 use mesh::mux_client::MuxClient;
+use mesh::rpc::{
+    RpcEncoding, RpcEndpoint, RpcTransport, call_seqpacket_record, catalog_components_for_target,
+    json_rpc_request, resolve_catalog_for_target,
+};
 use mesh::tagged::{TaggedCatalog, TaggedRecord, record_from_argv, to_json};
 use mesh::wire::{read_cbor_record, write_cbor_stream_frame};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, timeout};
 
@@ -54,47 +57,6 @@ struct Cli {
     /// an explicit RPC endpoint.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DestinationFormat {
-    Cbor,
-    JsonRpc,
-    Text,
-}
-
-impl DestinationFormat {
-    fn from_cli(value: Option<&str>, destination: &str, has_numeric_tags: bool) -> Result<Self> {
-        let value = value.map(str::to_owned).unwrap_or_else(|| {
-            std::env::var("MESH_DEST_FORMAT").unwrap_or_else(|_| "auto".to_owned())
-        });
-        Self::from_value(&value, destination, has_numeric_tags)
-    }
-
-    fn from_value(value: &str, destination: &str, has_numeric_tags: bool) -> Result<Self> {
-        let is_cbor_endpoint = destination.ends_with(".cbor")
-            || destination.starts_with("qmux://")
-            || destination.ends_with(".mux.sock");
-        match value {
-            "auto" if is_cbor_endpoint && has_numeric_tags => Ok(Self::Cbor),
-            "auto" if is_cbor_endpoint => {
-                anyhow::bail!("tagged-CBOR endpoint requires an installed schema with numeric tags")
-            }
-            "auto" => Ok(Self::JsonRpc),
-            "cbor" if has_numeric_tags => Ok(Self::Cbor),
-            "cbor" => anyhow::bail!(
-                "MESH_DEST_FORMAT=cbor requires a generated catalog with numeric tags"
-            ),
-            "json-rpc" | "jsonl" => Ok(Self::JsonRpc),
-            "text" => Ok(Self::Text),
-            "mux" => anyhow::bail!("MESH_DEST_FORMAT=mux selects a transport, not an RPC codec"),
-            value => {
-                anyhow::bail!(
-                    "unsupported MESH_DEST_FORMAT={value}; use auto, cbor, json-rpc, jsonl, or text"
-                )
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -139,64 +101,10 @@ fn parse_forward(value: &str, remote: bool) -> Result<ForwardSpec> {
     })
 }
 
-fn unix_path(destination: &str) -> Option<&str> {
-    destination
-        .strip_prefix("unix://")
-        .or_else(|| {
-            destination
-                .strip_prefix("qmux://")
-                .or_else(|| destination.strip_prefix("mux+unix://"))
-                .filter(|rest| rest.starts_with('/') || rest.starts_with("./"))
-        })
-        .or_else(|| {
-            (destination.starts_with('/') || destination.starts_with("./")).then_some(destination)
-        })
-}
-
-fn tcp_address(destination: &str) -> Option<&str> {
-    destination.strip_prefix("tcp://")
-}
-
-fn qmux_address(destination: &str) -> Option<&str> {
-    destination.strip_prefix("qmux://")
-}
-
-/// Resolve a destination to an endpoint URL the RPC code below can open, or `None` when it is an
-/// ssh destination (a host name, `user@host`, an IP with no scheme).
-///
-/// The resolvers are `mesh::resolve`'s: a local service name, then an explicit endpoint (a path or
-/// `scheme://...`). Saved discovery, bare IP defaults and DNS are available to an embedding
-/// application (see `Resolvers::standard`) but are not enabled here, so that `mesh HOST` keeps
-/// meaning ssh. An endpoint whose protocol this CLI cannot open (QUIC) is an error naming it.
-fn resolve_destination(destination: &str) -> Result<Option<String>> {
-    if destination.starts_with("qmux://") {
-        return Ok(Some(destination.to_owned()));
-    }
-    use mesh::resolve::{Address, ExplicitResolver, LocalServiceResolver, PortMap, Protocol, Resolvers};
-    let resolvers = Resolvers::new()
-        .push(LocalServiceResolver { ports: PortMap::default() })
-        .push(ExplicitResolver { ports: PortMap::default() });
-    let endpoints = resolvers.resolve(destination)?;
-    let Some(endpoint) = endpoints.first() else {
-        return Ok(None);
-    };
-    // Without a scheme or a path, a network-looking destination is still an ssh host.
-    if !matches!(endpoint.address(), Address::Unix(_)) && !destination.contains("://") {
-        return Ok(None);
-    }
-    match endpoint.protocol() {
-        Protocol::Jsonl | Protocol::Cbor | Protocol::Http | Protocol::Https => Ok(Some(endpoint.url())),
-        Protocol::Ssh => Ok(None),
-        Protocol::Quic => anyhow::bail!(
-            "{destination} is a QUIC endpoint; mesh has no QUIC opener (an embedding application registers one)"
-        ),
-    }
-}
-
 fn print_local_help(destination: &str, command: Option<&str>) -> Result<()> {
     let mut resolved = None;
     let mut lookup_error = None;
-    for component in catalog_components(destination) {
+    for component in catalog_components_for_target(destination, None) {
         match service_catalog_resolver().resolve(&component) {
             Some(Ok(candidate)) => {
                 resolved = Some(candidate);
@@ -249,81 +157,6 @@ fn print_local_help(destination: &str, command: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Logical component candidates for a destination's tools catalog.
-///
-/// Catalog lookup is tied to the logical service/component name, not the
-/// transport, so an installed catalog stays available after transport
-/// resolution. An explicit UDS endpoint maps back to its conventional service
-/// identity: a conventional `mesh.sock*` control socket names the service
-/// after its directory (`/run/mesh/lmesh/mesh.sock.cbor` -> `lmesh`), while a
-/// named endpoint socket `/run/mesh/<namespace>/<endpoint>.sock*` suggests
-/// `<endpoint>.<namespace>` and the method component `<namespace>`. A
-/// destination that is already a bare logical name is its own component; a
-/// raw path itself never is, so it contributes no candidate.
-fn catalog_components(destination: &str) -> Vec<String> {
-    let Some(path) = unix_path(destination) else {
-        return vec![destination.to_owned()];
-    };
-    let mut components = Vec::new();
-    let path = std::path::Path::new(path);
-    if let (Some(parent), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-        && let Some(service) = parent.file_name().and_then(|n| n.to_str())
-    {
-        if file == "mesh.sock" || file == "mesh.mux.sock" || file.starts_with("mesh.sock.") {
-            components.push(service.to_owned());
-        } else if let Some(endpoint) = file
-            .strip_suffix(".sock.cbor")
-            .or_else(|| file.strip_suffix(".mux.sock"))
-            .or_else(|| file.strip_suffix(".sock"))
-        {
-            components.push(format!("{endpoint}.{service}"));
-            components.push(service.to_owned());
-        }
-    }
-    components
-}
-
-/// Resolve the destination's optional tools catalog.
-///
-/// Derived conventional service names are tried in order; a resolver error is
-/// retained only when no candidate resolves, so an explicit UDS path that maps
-/// to no installed catalog keeps the documented name-based encoding.
-fn catalog(destination: &str) -> Result<Option<Arc<TaggedCatalog>>> {
-    let mut lookup_error = None;
-    for component in catalog_components(destination) {
-        match service_catalog_resolver().resolve(&component) {
-            Some(Ok(resolved)) => return Ok(Some(resolved.catalog.clone())),
-            Some(Err(error)) => lookup_error = Some(error),
-            None => {}
-        }
-    }
-    match lookup_error {
-        Some(error) => Err(error),
-        None => Ok(None),
-    }
-}
-
-async fn rpc_seqpacket(
-    path: &str,
-    record: TaggedRecord,
-    catalog: Option<&TaggedCatalog>,
-) -> Result<()> {
-    let socket = mesh::seqpacket::UnixSeqpacket::connect(path).await?;
-    socket.send_cbor_record(&record, &[]).await?;
-    let (response, fds) = socket
-        .recv_cbor_record()
-        .await?
-        .context("tagged-CBOR endpoint closed without a response")?;
-    if !fds.is_empty() {
-        anyhow::bail!("unexpected file descriptors in mesh CLI response")
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&to_json(&response, catalog))?
-    );
-    Ok(())
-}
-
 async fn rpc_http(
     destination: &str,
     record: &TaggedRecord,
@@ -331,7 +164,7 @@ async fn rpc_http(
 ) -> Result<()> {
     let response = reqwest::Client::new()
         .post(destination)
-        .json(&json_rpc_request(record, catalog))
+        .json(&json_rpc_request(record, catalog)?)
         .send()
         .await
         .with_context(|| format!("send JSON-RPC request to {destination}"))?;
@@ -352,26 +185,26 @@ async fn rpc<S>(
     stream: S,
     record: TaggedRecord,
     catalog: Option<&TaggedCatalog>,
-    format: DestinationFormat,
+    encoding: RpcEncoding,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (read, mut write) = tokio::io::split(stream);
-    match format {
-        DestinationFormat::JsonRpc => {
+    match encoding {
+        RpcEncoding::JsonRpc => {
             write
-                .write_all(serde_json::to_string(&json_rpc_request(&record, catalog))?.as_bytes())
+                .write_all(serde_json::to_string(&json_rpc_request(&record, catalog)?)?.as_bytes())
                 .await?;
             write.write_all(b"\n").await?;
             write.flush().await?;
         }
-        DestinationFormat::Text => {
+        RpcEncoding::Text => {
             let line = mesh::wire::format_text_request_line(&record, catalog);
             write.write_all(line.as_bytes()).await?;
             write.flush().await?;
         }
-        DestinationFormat::Cbor => {
+        RpcEncoding::TaggedCbor => {
             write_cbor_stream_frame(&mut write, &record, &[]).await?;
             write.shutdown().await?;
         }
@@ -381,7 +214,7 @@ where
     let mut reader = BufReader::new(read);
 
     if is_subscribe {
-        if format == DestinationFormat::Cbor {
+        if encoding == RpcEncoding::TaggedCbor {
             while let Some(response) = read_cbor_record(&mut reader).await? {
                 println!(
                     "{}",
@@ -447,26 +280,30 @@ where
     Ok(())
 }
 
-/// The explicit JSON gateway spelling is real JSON-RPC, not the older flat
-/// JSONL dialect. Its payload comes from the same tagged request as CBOR.
-fn json_rpc_request(record: &TaggedRecord, catalog: Option<&TaggedCatalog>) -> Value {
-    let mut flat = to_json(record, catalog);
-    let object = flat
-        .as_object_mut()
-        .expect("tagged record JSON adapter always returns an object");
-    let method = object
-        .remove("method")
-        .expect("tagged record JSON adapter always includes method");
-    let id = object.remove("id").unwrap_or(Value::Null);
-    let mut request = Map::new();
-    request.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
-    request.insert("id".to_owned(), id);
-    request.insert("method".to_owned(), method);
-    request.insert("params".to_owned(), Value::Object(std::mem::take(object)));
-    Value::Object(request)
+async fn run_stream_rpc<S>(
+    timeout_sec: u64,
+    stream: S,
+    record: TaggedRecord,
+    catalog: Option<&TaggedCatalog>,
+    encoding: RpcEncoding,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    timeout(
+        Duration::from_secs(timeout_sec),
+        rpc(stream, record, catalog, encoding),
+    )
+    .await
+    .context("mesh RPC timed out")??;
+    Ok(())
 }
 
-async fn rpc_destination(cli: &Cli, catalog_destination: &str) -> Result<()> {
+async fn rpc_destination(
+    cli: &Cli,
+    endpoint: &RpcEndpoint,
+    catalog_destination: &str,
+) -> Result<()> {
     if !cli.local_forward.is_empty()
         || !cli.remote_forward.is_empty()
         || cli.stdio_forward.is_some()
@@ -482,89 +319,82 @@ async fn rpc_destination(cli: &Cli, catalog_destination: &str) -> Result<()> {
     // Service-name resolution may already have replaced `cli.destination`
     // with a Unix address. Catalog lookup stays tied to the logical service
     // name so its installed catalog remains available after transport resolution.
-    let catalog = catalog(catalog_destination)?;
+    let catalog = resolve_catalog_for_target(catalog_destination, None)?;
     let mut record = record_from_argv(&cli.arguments, catalog.as_deref())?;
     // CLI invocations are request/reply exchanges. One-way events are emitted
     // by service code, not fabricated by a command-line client.
     record.id = Some(Value::from(1_u64));
-    let has_numeric_tags = matches!(
-        (&record.component, &record.method),
-        (
-            mesh::tagged::NameOrTag::Tag(_),
-            mesh::tagged::NameOrTag::Tag(_)
-        )
-    );
-    let mut destination = cli.destination.clone();
-    // When logical service resolution selected `.cbor` by default but no catalog
-    // with numeric tags is installed, fall back to a live stream `mesh.sock`
-    // beside it so JSON-RPC keeps working.
-    if catalog_destination != destination
-        && destination.ends_with(".cbor")
-        && cli.rpc_format.is_none()
-        && !has_numeric_tags
-        && let Some(stream_url) = destination.strip_suffix(".cbor")
-        && let Some(stream_path) = unix_path(stream_url)
-        && std::os::unix::net::UnixStream::connect(stream_path).is_ok()
-    {
-        destination = stream_url.to_owned();
-    }
-    let format =
-        DestinationFormat::from_cli(cli.rpc_format.as_deref(), &destination, has_numeric_tags)?;
-    if destination.starts_with("http://") || destination.starts_with("https://") {
-        if format != DestinationFormat::JsonRpc {
-            anyhow::bail!("HTTP RPC currently uses JSON-RPC encoding")
+    match &endpoint.transport {
+        RpcTransport::Http(url) => {
+            timeout(
+                Duration::from_secs(cli.timeout_sec),
+                rpc_http(url, &record, catalog.as_deref()),
+            )
+            .await
+            .context("mesh HTTP RPC timed out")??;
         }
-        timeout(
-            Duration::from_secs(cli.timeout_sec),
-            rpc_http(&destination, &record, catalog.as_deref()),
-        )
-        .await
-        .context("mesh HTTP RPC timed out")??;
-        return Ok(());
+        RpcTransport::UdsSeqpacket(path) => {
+            let response = timeout(
+                Duration::from_secs(cli.timeout_sec),
+                call_seqpacket_record(path, &record),
+            )
+            .await
+            .context("mesh RPC timed out")??
+            .context("tagged-CBOR endpoint closed without a response")?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&to_json(&response, catalog.as_deref()))?
+            );
+        }
+        RpcTransport::UdsStream(path) => {
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            run_stream_rpc(
+                cli.timeout_sec,
+                stream,
+                record,
+                catalog.as_deref(),
+                endpoint.encoding,
+            )
+            .await?;
+        }
+        RpcTransport::QuicMuxUds(path) => {
+            let (client, _acceptor) = mesh::client::QuicMuxClient::connect_uds(path).await?;
+            let stream = client.open_mux_stream().await?;
+            run_stream_rpc(
+                cli.timeout_sec,
+                stream,
+                record,
+                catalog.as_deref(),
+                endpoint.encoding,
+            )
+            .await?;
+        }
+        RpcTransport::QuicMuxTcp(addr) => {
+            let (client, _acceptor) = mesh::client::QuicMuxClient::connect_tcp(addr).await?;
+            let stream = client.open_mux_stream().await?;
+            run_stream_rpc(
+                cli.timeout_sec,
+                stream,
+                record,
+                catalog.as_deref(),
+                endpoint.encoding,
+            )
+            .await?;
+        }
+        RpcTransport::Tcp(addr) => {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            run_stream_rpc(
+                cli.timeout_sec,
+                stream,
+                record,
+                catalog.as_deref(),
+                endpoint.encoding,
+            )
+            .await?;
+        }
     }
-    if format == DestinationFormat::Cbor
-        && let Some(path) = unix_path(&destination)
-        && destination.ends_with(".cbor")
-    {
-        timeout(
-            Duration::from_secs(cli.timeout_sec),
-            rpc_seqpacket(path, record, catalog.as_deref()),
-        )
-        .await
-        .context("mesh RPC timed out")??;
-        return Ok(());
-    }
-    let stream = connect_rpc(&destination).await?;
-    timeout(
-        Duration::from_secs(cli.timeout_sec),
-        rpc(stream, record, catalog.as_deref(), format),
-    )
-    .await
-    .context("mesh RPC timed out")??;
     Ok(())
 }
-
-async fn connect_rpc(destination: &str) -> Result<Box<dyn AsyncReadWrite>> {
-    if let Some(target) = qmux_address(destination) {
-        let (client, _acceptor) = if target.starts_with('/') || target.starts_with("./") {
-            mesh::client::QuicMuxClient::connect_uds(target).await?
-        } else {
-            mesh::client::QuicMuxClient::connect_tcp(target).await?
-        };
-        let stream = client.open_mux_stream().await?;
-        return Ok(Box::new(stream));
-    }
-    if let Some(path) = unix_path(destination) {
-        return Ok(Box::new(tokio::net::UnixStream::connect(path).await?));
-    }
-    if let Some(address) = tcp_address(destination) {
-        return Ok(Box::new(tokio::net::TcpStream::connect(address).await?));
-    }
-    unreachable!()
-}
-
-trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 async fn mux_destination(cli: &Cli, path: PathBuf) -> Result<()> {
     let mut client = MuxClient::connect(&path).await?;
@@ -708,7 +538,7 @@ mod tests {
         let mut record = record_from_argv(&arguments, None).unwrap();
         record.id = Some(json!(12));
         assert_eq!(
-            json_rpc_request(&record, None),
+            json_rpc_request(&record, None).unwrap(),
             json!({
                 "jsonrpc": "2.0",
                 "id": 12,
@@ -721,25 +551,54 @@ mod tests {
     #[test]
     fn automatic_codec_follows_endpoint_instead_of_catalog_presence() {
         assert_eq!(
-            DestinationFormat::from_value("auto", "unix:///run/mesh/demo.sock.cbor", true).unwrap(),
-            DestinationFormat::Cbor
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", None).unwrap(),
+            RpcEndpoint {
+                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo.sock.cbor".into()),
+                encoding: RpcEncoding::TaggedCbor,
+            }
         );
         assert_eq!(
-            DestinationFormat::from_value("auto", "unix:///run/mesh/demo.sock", true).unwrap(),
-            DestinationFormat::JsonRpc
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock", None).unwrap(),
+            RpcEndpoint {
+                transport: RpcTransport::UdsStream("/run/mesh/demo.sock".into()),
+                encoding: RpcEncoding::JsonRpc,
+            }
+        );
+        assert_eq!(
+            RpcEndpoint::detect_destination("qmux:///run/mesh/lmesh/mesh.mux.sock", None).unwrap(),
+            RpcEndpoint {
+                transport: RpcTransport::QuicMuxUds("/run/mesh/lmesh/mesh.mux.sock".into()),
+                encoding: RpcEncoding::TaggedCbor,
+            }
+        );
+        assert_eq!(
+            RpcEndpoint::detect_destination("tcp://127.0.0.1:9000", Some("text"))
+                .unwrap()
+                .encoding,
+            RpcEncoding::Text
+        );
+        assert_eq!(
+            RpcEndpoint::detect_destination("tcp://127.0.0.1:9000", Some("jsonl"))
+                .unwrap()
+                .encoding,
+            RpcEncoding::JsonRpc
         );
         assert!(
-            DestinationFormat::from_value("auto", "unix:///run/mesh/demo.sock.cbor", false)
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", Some("json-rpc"))
                 .is_err()
         );
-        assert!(DestinationFormat::from_value("cbor", "unused", false).is_err());
+        assert!(
+            RpcEndpoint::detect_destination("http://127.0.0.1:8080", Some("cbor")).is_err()
+        );
     }
 
     #[test]
     fn explicit_cli_codec_overrides_environment_selection() {
         assert_eq!(
-            DestinationFormat::from_cli(Some("json-rpc"), "unused", true).unwrap(),
-            DestinationFormat::JsonRpc
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock", Some("json-rpc"))
+                .unwrap()
+                .encoding,
+            RpcEncoding::JsonRpc
         );
     }
 
@@ -771,7 +630,7 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        rpc(client, record, None, DestinationFormat::JsonRpc)
+        rpc(client, record, None, RpcEncoding::JsonRpc)
             .await
             .unwrap();
         server_task.await.unwrap();
@@ -813,7 +672,7 @@ mod tests {
             .await
             .unwrap();
         });
-        rpc(client, record, Some(&catalog), DestinationFormat::Cbor)
+        rpc(client, record, Some(&catalog), RpcEncoding::TaggedCbor)
             .await
             .unwrap();
         server_task.await.unwrap();
@@ -845,7 +704,7 @@ mod tests {
                 .unwrap();
             }
         });
-        rpc(client, record, None, DestinationFormat::Cbor)
+        rpc(client, record, None, RpcEncoding::TaggedCbor)
             .await
             .unwrap();
         server_task.await.unwrap();
@@ -854,12 +713,16 @@ mod tests {
     #[tokio::test]
     async fn rpc_uses_structured_text_lines_on_wire() {
         assert_eq!(
-            DestinationFormat::from_cli(Some("text"), "tcp://127.0.0.1:9000", false).unwrap(),
-            DestinationFormat::Text
+            RpcEndpoint::detect_destination("tcp://127.0.0.1:9000", Some("text"))
+                .unwrap()
+                .encoding,
+            RpcEncoding::Text
         );
         assert_eq!(
-            DestinationFormat::from_cli(Some("jsonl"), "tcp://127.0.0.1:9000", false).unwrap(),
-            DestinationFormat::JsonRpc
+            RpcEndpoint::detect_destination("tcp://127.0.0.1:9000", Some("jsonl"))
+                .unwrap()
+                .encoding,
+            RpcEncoding::JsonRpc
         );
 
         let (client, server) = tokio::io::duplex(4096);
@@ -887,7 +750,7 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        rpc(client, record, None, DestinationFormat::Text)
+        rpc(client, record, None, RpcEncoding::Text)
             .await
             .unwrap();
         server_task.await.unwrap();
@@ -897,37 +760,41 @@ mod tests {
     fn explicit_socket_destinations_map_to_conventional_components() {
         // Conventional control socket: the directory owns the component.
         assert_eq!(
-            catalog_components("/run/mesh/lmesh/mesh.sock.cbor"),
+            catalog_components_for_target("/run/mesh/lmesh/mesh.sock.cbor", None),
             ["lmesh"]
         );
         assert_eq!(
-            catalog_components("unix:///run/mesh/lmesh/mesh.sock"),
+            catalog_components_for_target("unix:///run/mesh/lmesh/mesh.sock", None),
             ["lmesh"]
         );
         assert_eq!(
-            catalog_components("qmux:///run/mesh/lmesh/mesh.mux.sock"),
+            catalog_components_for_target("qmux:///run/mesh/lmesh/mesh.mux.sock", None),
             ["lmesh"]
         );
         assert_eq!(
-            DestinationFormat::from_value("auto", "qmux:///run/mesh/lmesh/mesh.mux.sock", true)
-                .unwrap(),
-            DestinationFormat::Cbor
+            RpcEndpoint::detect_destination("qmux:///run/mesh/lmesh/mesh.mux.sock", None)
+                .unwrap()
+                .encoding,
+            RpcEncoding::TaggedCbor
         );
         // Named activation socket under a namespace directory.
         assert_eq!(
-            catalog_components("/run/mesh/example/demo.sock.cbor"),
+            catalog_components_for_target("/run/mesh/example/demo.sock.cbor", None),
             ["demo.example", "example"]
         );
         assert_eq!(
-            catalog_components("qmux:///run/mesh/example/demo.mux.sock"),
+            catalog_components_for_target("qmux:///run/mesh/example/demo.mux.sock", None),
             ["demo.example", "example"]
         );
         // A bare logical service name is its own component candidate.
-        assert_eq!(catalog_components("demo.example"), ["demo.example"]);
+        assert_eq!(
+            catalog_components_for_target("demo.example", None),
+            ["demo.example"]
+        );
         // Only conventional socket names map back to components; an arbitrary
         // UDS path contributes none and keeps the name-based encoding.
         assert_eq!(
-            catalog_components("/var/run/custom/gateway.socket"),
+            catalog_components_for_target("/var/run/custom/gateway.socket", None),
             Vec::<String>::new()
         );
     }
@@ -950,7 +817,7 @@ mod tests {
         // MESH_SCHEMA_DIR is checked before installed package locations.
         let previous = std::env::var_os("MESH_SCHEMA_DIR");
         unsafe { std::env::set_var("MESH_SCHEMA_DIR", dir.path()) };
-        let resolved = catalog("/run/mesh/lmesh/mesh.sock.cbor").unwrap();
+        let resolved = resolve_catalog_for_target("/run/mesh/lmesh/mesh.sock.cbor", None).unwrap();
         assert!(resolved.is_some());
         match previous {
             Some(previous) => unsafe { std::env::set_var("MESH_SCHEMA_DIR", previous) },
@@ -963,7 +830,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("MESH_SCHEMA_DIR");
         unsafe { std::env::set_var("MESH_SCHEMA_DIR", dir.path()) };
-        let resolved = catalog("/var/run/custom/gateway.socket").unwrap();
+        let resolved = resolve_catalog_for_target("/var/run/custom/gateway.socket", None).unwrap();
         assert!(resolved.is_none());
         match previous {
             Some(previous) => unsafe { std::env::set_var("MESH_SCHEMA_DIR", previous) },
@@ -974,7 +841,7 @@ mod tests {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut cli = Cli::parse();
+    let cli = Cli::parse();
     let catalog_destination = cli.destination.clone();
     // `help` for a logical name (not an explicit path or URL) prints its installed catalog.
     let explicit = cli.destination.contains("://")
@@ -983,17 +850,20 @@ async fn main() -> Result<()> {
     if !explicit && cli.arguments.first().map(String::as_str) == Some("help") {
         return print_local_help(&cli.destination, cli.arguments.get(1).map(String::as_str));
     }
+    let format_override = cli
+        .rpc_format
+        .clone()
+        .or_else(|| std::env::var("MESH_DEST_FORMAT").ok());
     let resolved = if cli.destination.starts_with("mux://") {
         None
     } else {
-        resolve_destination(&cli.destination)?
+        RpcEndpoint::resolve_destination(&cli.destination, format_override.as_deref())?
     };
-    if let Some(address) = resolved {
+    if let Some(endpoint) = resolved {
         // The logical destination selects a service endpoint.  RPC components
         // remain command arguments, so a catalog-backed call reads naturally
         // as `mesh lmesh esp serial.command ...`.
-        cli.destination = address;
-        return rpc_destination(&cli, &catalog_destination).await;
+        return rpc_destination(&cli, &endpoint, &catalog_destination).await;
     }
     if let Some(path) = cli.destination.strip_prefix("mux://") {
         return mux_destination(&cli, PathBuf::from(path)).await;

@@ -318,7 +318,7 @@ fn select_connectable_socket(candidates: Vec<PathBuf>, fallback: PathBuf) -> Pat
 }
 
 #[cfg(unix)]
-fn seqpacket_is_connectable(path: &std::path::Path) -> bool {
+pub fn seqpacket_is_connectable(path: &std::path::Path) -> bool {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -352,7 +352,19 @@ fn seqpacket_is_connectable(path: &std::path::Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn seqpacket_is_connectable(_path: &std::path::Path) -> bool {
+pub fn seqpacket_is_connectable(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// True when `path` is a stream Unix socket that accepts a connection.
+#[cfg(unix)]
+pub fn stream_is_connectable(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// True when `path` is a stream Unix socket that accepts a connection.
+#[cfg(not(unix))]
+pub fn stream_is_connectable(_path: &std::path::Path) -> bool {
     false
 }
 
@@ -361,7 +373,7 @@ fn socket_is_connectable(path: &std::path::Path) -> bool {
     if path.extension().and_then(|ext| ext.to_str()) == Some("cbor") {
         seqpacket_is_connectable(path)
     } else {
-        std::os::unix::net::UnixStream::connect(path).is_ok()
+        stream_is_connectable(path) || seqpacket_is_connectable(path)
     }
 }
 

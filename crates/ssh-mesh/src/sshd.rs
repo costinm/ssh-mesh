@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use hyper::body::Bytes;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
@@ -178,23 +178,6 @@ mod tests {
         assert!(jump_route_matches(&route, "bwrap-nonet.example.m", 22));
         assert!(!jump_route_matches(&route, "vm-nonet.example.m", 22));
         assert!(!jump_route_matches(&route, "bwrap-nonet.example.m", 2222));
-    }
-
-    #[test]
-    fn mesh_init_terminal_request_uses_json_rpc() {
-        let request = mesh::protocol::Request::TerminalCommand {
-            terminal_id: "term-7".to_string(),
-            command: "close".to_string(),
-            data: serde_json::json!({}),
-        };
-
-        let value: serde_json::Value =
-            serde_json::from_str(&serialize_mesh_init_request(&request).unwrap()).unwrap();
-        assert_eq!(value["jsonrpc"], "2.0");
-        assert_eq!(value["id"], 1);
-        assert_eq!(value["method"], "terminal_command");
-        assert_eq!(value["params"]["terminal_id"], "term-7");
-        assert!(value["params"].get("method").is_none());
     }
 
     #[test]
@@ -1362,8 +1345,8 @@ pub(crate) async fn prepare_activation(
     .await
 }
 
-/// Send one control request to mesh-init, preferring `mesh.sock.cbor`
-/// (`SOCK_SEQPACKET` Tagged-CBOR) and falling back to JSON-RPC 2.0 on `mesh.sock`.
+/// Send one control request to mesh-init over `mesh.sock.cbor`
+/// (`SOCK_SEQPACKET` Tagged-CBOR).
 pub(crate) async fn mesh_init_request(
     request: &mesh::protocol::Request,
 ) -> Result<(), anyhow::Error> {
@@ -1375,65 +1358,14 @@ async fn mesh_init_request_on_socket(
     request: &mesh::protocol::Request,
 ) -> Result<(), anyhow::Error> {
     let seqpacket_path = mesh_init_seqpacket_socket_path(socket_path);
-    if std::path::Path::new(&seqpacket_path).exists() || socket_path.ends_with(".cbor") {
-        if let Some(record) = mesh_init_request_to_tagged_record(request)? {
-            let stream = mesh::seqpacket::UnixSeqpacket::connect(&seqpacket_path).await?;
-            stream.send_cbor_record(&record, &[]).await?;
-            let (reply, returned_fds) = stream
-                .recv_cbor_record()
-                .await?
-                .context("mesh-init closed seqpacket control socket")?;
-            anyhow::ensure!(
-                returned_fds.is_empty(),
-                "mesh-init returned unexpected file descriptors"
-            );
-            if let Some(error) = reply.error {
-                let message = error
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| error.to_string());
-                anyhow::bail!("mesh-init rejected request: {message}");
-            }
-            let result = reply
-                .result
-                .context("mesh-init seqpacket response omitted result")?;
-            let response: mesh::protocol::Response = serde_json::from_value(result)?;
-            if response.success {
-                return Ok(());
-            }
-            anyhow::bail!(
-                "mesh-init rejected request: {}",
-                response
-                    .error
-                    .unwrap_or_else(|| "unknown error".to_string())
-            );
-        }
-        if socket_path.ends_with(".cbor") {
-            anyhow::bail!("mesh-init seqpacket socket requires a cataloged tagged-CBOR method");
-        }
-    }
-
-    let stream = UnixStream::connect(socket_path).await?;
-    let mut stream = BufReader::new(stream);
-    let mut line = serialize_mesh_init_request(request)?.into_bytes();
-    line.push(b'\n');
-    stream.get_mut().write_all(&line).await?;
-    stream.get_mut().flush().await?;
-
-    let mut response = String::new();
-    stream.read_line(&mut response).await?;
-    let response = parse_jsonrpc_response_line(&response)?;
-    if response.success {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "mesh-init rejected request: {}",
-            response
-                .error
-                .unwrap_or_else(|| "unknown error".to_string())
-        ))
-    }
+    let record = mesh_init_request_to_tagged_record(request)?
+        .ok_or_else(|| anyhow::anyhow!("unsupported mesh-init control request"))?;
+    let reply = mesh::rpc::call_seqpacket_record(&seqpacket_path, &record)
+        .await?
+        .context("mesh-init closed seqpacket control socket")?;
+    mesh::rpc::unwrap_rpc_result(&reply)
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("mesh-init rejected request: {err}"))
 }
 
 fn mesh_init_request_to_tagged_record(
@@ -1861,15 +1793,13 @@ fn send_start_terminal_to_mesh_init_blocking(
         ..Default::default()
     };
     let response = tokio::runtime::Handle::current().block_on(async {
-        let stream = mesh::seqpacket::UnixSeqpacket::connect(mesh_init_seqpacket_socket_path(
-            &terminal.socket_path,
-        ))
-        .await?;
-        stream.send_cbor_record(&record, fds).await?;
-        let (response, returned_fds) = stream
-            .recv_cbor_record()
-            .await?
-            .context("mesh-init closed seqpacket control socket")?;
+        let (response, returned_fds) = mesh::rpc::call_seqpacket(
+            mesh_init_seqpacket_socket_path(&terminal.socket_path),
+            &record,
+            fds,
+        )
+        .await?
+        .context("mesh-init closed seqpacket control socket")?;
         anyhow::ensure!(
             returned_fds.is_empty(),
             "mesh-init returned unexpected file descriptors"
@@ -1909,46 +1839,6 @@ pub(crate) fn mesh_init_seqpacket_socket_path(stream_path: &str) -> String {
             format!("{stream_path}.cbor")
         }
     })
-}
-
-fn parse_jsonrpc_response_line(line: &str) -> Result<mesh::protocol::Response, anyhow::Error> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("empty response from mesh-init");
-    }
-    let response: serde_json::Value = serde_json::from_str(trimmed)?;
-    if response.get("jsonrpc") != Some(&serde_json::json!("2.0")) {
-        anyhow::bail!("mesh-init response is not JSON-RPC 2.0");
-    }
-    if let Some(result) = response.get("result") {
-        return Ok(mesh::protocol::Response::ok_with_data(result.clone()));
-    }
-    let error = response
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown error")
-        .to_string();
-    Ok(mesh::protocol::Response::err(error))
-}
-
-/// Terminal requests use JSON-RPC so mesh-init can keep the request and
-/// response format stable; the SCM_RIGHTS payload follows this line separately.
-pub(crate) fn serialize_mesh_init_request(
-    request: &mesh::protocol::Request,
-) -> Result<String, anyhow::Error> {
-    let mut params = serde_json::to_value(request)?;
-    let method = params
-        .as_object_mut()
-        .and_then(|params| params.remove("method"))
-        .and_then(|method| method.as_str().map(str::to_owned))
-        .ok_or_else(|| anyhow::anyhow!("mesh-init request omitted method"))?;
-    Ok(serde_json::to_string(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    }))?)
 }
 
 /// Handler deals with one SSH connection, after crypto and

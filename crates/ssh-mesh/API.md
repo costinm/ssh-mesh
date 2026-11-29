@@ -6,6 +6,9 @@ HTTP route descriptions, proxy behavior, and operational guidance live in
 
 ## 1. `jsonl_call` — Send a JSON-RPC request to a component Unix socket and return the unwrapped result
 
+Served on the authenticated HTTP MCP endpoint (`POST /_m/mcp`), not on the
+activated `jsonl` Unix socket.
+
 ### Request
 
 | Tag | Field | Type | Description |
@@ -16,7 +19,7 @@ HTTP route descriptions, proxy behavior, and operational guidance live in
 
 ## 2. `certs/reload` — Reload the HTTPS certificate files without restarting
 
-Local admin JSONL command, available through the activated `jsonl` Unix socket.
+Local admin JSON-RPC 2.0 command, available through the activated `jsonl` Unix socket.
 Omit `certificates` to reread the paths discovered at startup or installed by the
 last successful reload. Supply explicit paths to replace that set, including
 newly issued domains. Reload never scans directories or runs periodically.
@@ -38,5 +41,24 @@ No notifications or traces are pushed by this command.
 |---:|---|---|---|
 | 1 | `loaded` | `u32` | Number of certificate files installed. |
 
-Example JSONL: `{"method":"certs/reload"}` or
-`{"method":"certs/reload","certificates":["/home/acme/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/example.org/example.org.crt"]}`.
+Example JSON-RPC 2.0: `{"jsonrpc":"2.0","id":1,"method":"certs/reload"}` or
+`{"jsonrpc":"2.0","id":2,"method":"certs/reload","params":{"certificates":["/home/acme/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/example.org/example.org.crt"]}}`.
+
+## 3. `sshc/connect` — Open an outbound SSH client connection
+
+Local admin JSON-RPC 2.0 command, available through the activated `jsonl` Unix socket.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `host` | `string` | Remote SSH host or IP. |
+| 2 | `port` | `u16` | Remote SSH port. |
+| 3 | `user` | `string` | Remote SSH username. |
+| 4 | `server_key` | `string` | Optional OpenSSH server public key; omit or pass empty string for TOFU. |
+
+### Response
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `id` | `u64` | Assigned client connection ID. |

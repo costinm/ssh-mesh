@@ -583,11 +583,19 @@ impl LocalServiceResolver {
             )
             .with_context(|| format!("parse service definition {}", path.display()))?;
             if let Some(section) = config.mesh {
-                return Ok(Some(vec![match section.address {
+                let mut trail = match section.address {
                     Some(address) => parse_trail(&address, &self.ports)
                         .with_context(|| format!("service {service} has address {address:?}"))?,
                     None => self.unix(service),
-                }]));
+                };
+                if let Some(format) = section
+                    .destination_format
+                    .as_deref()
+                    .filter(|f| !f.is_empty() && *f != "auto")
+                {
+                    trail = trail.with_metadata("format", format);
+                }
+                return Ok(Some(vec![trail]));
             }
         }
         // `endpoint.namespace` is a socket under /run/mesh.
@@ -595,6 +603,10 @@ impl LocalServiceResolver {
             && simple_label(endpoint)
             && simple_label(namespace)
         {
+            let cbor = PathBuf::from(format!("/run/mesh/{namespace}/{endpoint}.sock.cbor"));
+            if crate::paths::seqpacket_is_connectable(&cbor) {
+                return Ok(Some(vec![Trail::new(Address::Unix(cbor), Protocol::Cbor)]));
+            }
             return Ok(Some(vec![Trail::new(
                 Address::Unix(format!("/run/mesh/{namespace}/{endpoint}.sock").into()),
                 Protocol::Jsonl,

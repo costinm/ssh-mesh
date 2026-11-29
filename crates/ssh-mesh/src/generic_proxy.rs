@@ -44,82 +44,52 @@ struct ProxyQuery {
     tools: Option<String>,
 }
 
-fn app_socket_path(app: &str, explicit: Option<&str>) -> String {
-    if let Some(socket) = explicit
-        && !socket.is_empty()
-    {
-        return socket.to_string();
+fn resolve_app_endpoint(
+    app: &str,
+    explicit: Option<&str>,
+) -> Result<mesh::rpc::RpcEndpoint, anyhow::Error> {
+    if let Some(socket) = explicit.filter(|s| !s.is_empty()) {
+        if socket.contains("://") {
+            return mesh::rpc::RpcEndpoint::detect_destination(socket, None);
+        }
+        return Ok(mesh::rpc::RpcEndpoint::detect_unix(socket));
     }
 
     let env_name = format!("{}_UDS", app.to_uppercase().replace('-', "_"));
     if let Ok(socket) = std::env::var(env_name) {
-        return socket;
+        return Ok(mesh::rpc::RpcEndpoint::detect_unix(&socket));
     }
 
-    if app == "mesh-init" {
-        return mesh::paths::AppPaths::for_app("mesh-init")
-            .mesh_socket()
-            .to_string_lossy()
-            .into_owned();
-    }
-
-    mesh::paths::AppPaths::for_app(app)
-        .mesh_socket()
-        .to_string_lossy()
-        .into_owned()
+    Ok(mesh::rpc::RpcEndpoint::detect_service(app))
 }
 
-async fn send_seqpacket_cbor_rpc(
-    cbor_socket: &str,
-    record: &mesh::tagged::TaggedRecord,
-) -> Result<Value, anyhow::Error> {
-    let stream = mesh::seqpacket::UnixSeqpacket::connect(cbor_socket).await?;
-    stream.send_cbor_record(record, &[]).await?;
-    let (reply, fds) = stream
-        .recv_cbor_record()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("seqpacket service closed without a response"))?;
-    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in RPC reply");
-    if let Some(error) = reply.error {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("CBOR RPC failed")
-            .to_string();
-        anyhow::bail!("{}", message);
-    }
-    let result = reply.result.unwrap_or(Value::Null);
-    if let Some(success) = result.get("success").and_then(Value::as_bool) {
-        if success {
-            return Ok(result.get("data").cloned().unwrap_or_else(|| json!({})));
+fn build_record(
+    endpoint: &mesh::rpc::RpcEndpoint,
+    app: &str,
+    method: &str,
+    params: Value,
+    catalog: Option<&mesh::tagged::TaggedCatalog>,
+) -> Result<mesh::tagged::TaggedRecord, anyhow::Error> {
+    let params_obj = if params.is_null() { json!({}) } else { params };
+    let mut record = if let Some(catalog) = catalog {
+        if catalog.method(method).is_some() {
+            catalog.record_from_value(method, &params_obj)?
+        } else if !app.is_empty() && catalog.method(&format!("{app}.{method}")).is_some() {
+            catalog.record_from_value(&format!("{app}.{method}"), &params_obj)?
+        } else {
+            mesh::tagged::TaggedCatalog::default().record_from_value(method, &params_obj)?
         }
-        let message = result
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("CBOR RPC failed")
-            .to_string();
-        anyhow::bail!("{}", message);
-    }
-    Ok(result)
-}
-
-fn infer_app_candidates(socket: &str, method: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some((prefix, _)) = method.split_once('.')
-        && !prefix.is_empty()
+    } else if endpoint.encoding == mesh::rpc::RpcEncoding::TaggedCbor
+        && !method.contains('.')
+        && !app.is_empty()
     {
-        candidates.push(prefix.to_owned());
-    }
-    if let Some(parent) = std::path::Path::new(socket)
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        && !parent.is_empty()
-        && !candidates.iter().any(|existing| existing == parent)
-    {
-        candidates.push(parent.to_owned());
-    }
-    candidates
+        mesh::tagged::TaggedCatalog::default()
+            .record_from_value(&format!("{app}.{method}"), &params_obj)?
+    } else {
+        mesh::tagged::TaggedCatalog::default().record_from_value(method, &params_obj)?
+    };
+    record.id = Some(json!(1));
+    Ok(record)
 }
 
 pub(crate) async fn call_socket_rpc(
@@ -127,61 +97,37 @@ pub(crate) async fn call_socket_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value, anyhow::Error> {
-    let candidates = infer_app_candidates(socket, method);
-    let resolver = mesh::catalog::service_catalog_resolver();
-    let app = candidates
-        .iter()
-        .find(|candidate| matches!(resolver.resolve(candidate), Some(Ok(_))))
-        .or_else(|| candidates.first())
-        .map(String::as_str)
-        .unwrap_or("");
-    call_app_rpc(app, socket, method, params).await
+    let endpoint = if socket.contains("://") {
+        mesh::rpc::RpcEndpoint::detect_destination(socket, None)?
+    } else {
+        mesh::rpc::RpcEndpoint::detect_unix(socket)
+    };
+    let catalog = mesh::rpc::resolve_catalog_for_target(socket, Some(method))?;
+    let candidates = mesh::rpc::catalog_components_for_target(socket, Some(method));
+    let app = candidates.first().map(String::as_str).unwrap_or("");
+    let record = build_record(&endpoint, app, method, params, catalog.as_deref())?;
+    let reply = mesh::rpc::call_endpoint(&endpoint, &record, catalog.as_deref())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("service closed without a response"))?;
+    mesh::rpc::unwrap_rpc_result(&reply)
 }
 
-pub(crate) async fn call_app_rpc(
+async fn call_app_rpc(
     app: &str,
-    socket: &str,
+    explicit_socket: Option<&str>,
     method: &str,
     params: Value,
 ) -> Result<Value, anyhow::Error> {
-    let cbor_socket = if socket.ends_with(".cbor") {
-        socket.to_owned()
-    } else {
-        format!("{socket}.cbor")
-    };
-    if std::path::Path::new(&cbor_socket).exists() {
-        if !app.is_empty()
-            && let Some(Ok(resolved)) = mesh::catalog::service_catalog_resolver().resolve(app)
-        {
-            let qualified = if resolved.catalog.method(method).is_some() {
-                Some(method.to_owned())
-            } else {
-                let dot = format!("{app}.{method}");
-                resolved.catalog.method(&dot).is_some().then_some(dot)
-            };
-            if let Some(qualified) = qualified {
-                let params_obj = if params.is_null() { json!({}) } else { params };
-                let mut record = resolved.catalog.record_from_value(&qualified, &params_obj)?;
-                record.id = Some(json!(1));
-                return send_seqpacket_cbor_rpc(&cbor_socket, &record).await;
-            }
-        }
-        if socket.ends_with(".cbor") {
-            let qualified = if method.contains('.') || app.is_empty() {
-                method.to_owned()
-            } else {
-                format!("{app}.{method}")
-            };
-            let params_obj = if params.is_null() { json!({}) } else { params };
-            let mut record =
-                mesh::tagged::TaggedCatalog::default().record_from_value(&qualified, &params_obj)?;
-            record.id = Some(json!(1));
-            return send_seqpacket_cbor_rpc(&cbor_socket, &record).await;
-        }
-    }
-    crate::jsonl_proxy::call_json_rpc(socket, method, params)
-        .await
-        .and_then(crate::jsonl_proxy::jsonl_response_payload)
+    let endpoint = resolve_app_endpoint(app, explicit_socket)?;
+    let resolved = mesh::catalog::service_catalog_resolver()
+        .resolve(app)
+        .transpose()?;
+    let catalog = resolved.as_ref().map(|resolved| resolved.catalog.as_ref());
+    let record = build_record(&endpoint, app, method, params, catalog)?;
+    let reply = mesh::rpc::call_endpoint(&endpoint, &record, catalog)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("service closed without a response"))?;
+    mesh::rpc::unwrap_rpc_result(&reply)
 }
 
 async fn proxy_json_rpc(
@@ -217,8 +163,7 @@ async fn proxy_json_rpc(
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
         };
     }
-    let socket = app_socket_path(&app, query.socket.as_deref());
-    match call_app_rpc(&app, &socket, method, params).await {
+    match call_app_rpc(&app, query.socket.as_deref(), method, params).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -252,7 +197,7 @@ async fn proxy_mcp(
         registry = registry.with_tools_json(tools);
     }
 
-    let socket = app_socket_path(&app, query.socket.as_deref());
+    let explicit_socket = query.socket.clone();
     if payload
         .get("method")
         .and_then(Value::as_str)
@@ -302,7 +247,7 @@ async fn proxy_mcp(
                     .into_response(),
             };
         }
-        return match call_app_rpc(&app, &socket, &name, arguments).await {
+        return match call_app_rpc(&app, explicit_socket.as_deref(), &name, arguments).await {
             Ok(value) => (
                 StatusCode::OK,
                 Json(json!({
@@ -334,7 +279,7 @@ async fn proxy_mcp(
     let (format, response) =
         mesh_mcp::dispatch_request::<GenericMcpRequest, _, _>(&line, &registry, move |request| {
             let app = app.clone();
-            let socket = socket.clone();
+            let explicit_socket = explicit_socket.clone();
             async move {
                 match request {
                     GenericMcpRequest::JsonlCall {
@@ -349,7 +294,9 @@ async fn proxy_mcp(
                                 Err(e) => mesh::protocol::Response::err(e),
                             };
                         }
-                        match call_app_rpc(&app, &socket, &method_name, params).await {
+                        match call_app_rpc(&app, explicit_socket.as_deref(), &method_name, params)
+                            .await
+                        {
                             Ok(value) => mesh::protocol::Response::ok_with_data(value),
                             Err(e) => mesh::protocol::Response::err(e.to_string()),
                         }
@@ -396,33 +343,40 @@ pub fn routes() -> Router<AppState> {
 mod tests {
     use super::*;
     use mesh::tagged::{NameOrTag, TaggedRecord};
+    use mesh::wire::{TaggedRecordHandler, response_ok, serve_line_session};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    #[test]
-    fn infer_app_candidates_extracts_method_prefix_and_parent_dir() {
-        assert_eq!(
-            infer_app_candidates("/run/mesh/lmesh/mesh.sock", "mesh-init.status"),
-            vec!["mesh-init".to_string(), "lmesh".to_string()]
-        );
-        assert_eq!(
-            infer_app_candidates("/run/mesh/mesh-init/mesh.sock.cbor", "mesh-init.status"),
-            vec!["mesh-init".to_string()]
-        );
-        assert_eq!(
-            infer_app_candidates("/run/mesh/lmesh/mesh.sock", "nodes"),
-            vec!["lmesh".to_string()]
-        );
+    struct CustomPingTextHandler(Value);
+
+    #[async_trait::async_trait]
+    impl TaggedRecordHandler for CustomPingTextHandler {
+        async fn handle_record(
+            &self,
+            record: TaggedRecord,
+        ) -> Result<Option<TaggedRecord>, anyhow::Error> {
+            assert_eq!(record.component, NameOrTag::Name("custom".to_string()));
+            assert_eq!(record.method, NameOrTag::Name("ping".to_string()));
+            assert_eq!(
+                record.env.get(&NameOrTag::Name("name".to_string())),
+                Some(&json!("x"))
+            );
+            Ok(Some(response_ok(
+                record.id.expect("request id"),
+                self.0.clone(),
+            )))
+        }
     }
 
     #[tokio::test]
-    async fn call_socket_rpc_uses_seqpacket_cbor_when_explicit_cbor_socket() {
+    async fn call_socket_rpc_detects_seqpacket_cbor_by_suffix_and_probe() {
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("svc").join("mesh.sock.cbor");
-        std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
-        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&sock_path).unwrap();
+        std::fs::create_dir_all(dir.path().join("svc")).unwrap();
 
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
+        // 1. Explicit `.cbor` socket
+        let cbor_path = dir.path().join("svc").join("mesh.sock.cbor");
+        let cbor_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&cbor_path).unwrap();
+        let cbor_server = tokio::spawn(async move {
+            let stream = cbor_listener.accept().await.unwrap();
             let (record, fds) = stream.recv_cbor_record().await.unwrap().unwrap();
             assert!(fds.is_empty());
             assert_eq!(record.component, NameOrTag::Name("custom".to_string()));
@@ -438,25 +392,56 @@ mod tests {
             };
             stream.send_cbor_record(&reply, &[]).await.unwrap();
         });
-
         let result = call_socket_rpc(
-            sock_path.to_str().unwrap(),
+            cbor_path.to_str().unwrap(),
             "custom.ping",
             json!({"name": "x"}),
         )
         .await
         .unwrap();
         assert_eq!(result, json!({"ok": 1}));
-        server.await.unwrap();
+        cbor_server.await.unwrap();
+
+        // 2. Non-`.cbor` live `SOCK_SEQPACKET` socket (detected by socket probe)
+        let probed_path = dir.path().join("svc").join("custom.sock");
+        let probed_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&probed_path).unwrap();
+        let probed_server = tokio::spawn(async move {
+            loop {
+                let stream = probed_listener.accept().await.unwrap();
+                let Some((record, fds)) = stream.recv_cbor_record().await.unwrap() else {
+                    continue;
+                };
+                assert!(fds.is_empty());
+                assert_eq!(record.component, NameOrTag::Name("custom".to_string()));
+                assert_eq!(record.method, NameOrTag::Name("ping".to_string()));
+                let reply = TaggedRecord {
+                    id: record.id,
+                    result: Some(json!({"success": true, "data": {"ok": 2}})),
+                    ..Default::default()
+                };
+                stream.send_cbor_record(&reply, &[]).await.unwrap();
+                break;
+            }
+        });
+        let result = call_socket_rpc(
+            probed_path.to_str().unwrap(),
+            "custom.ping",
+            json!({"name": "x"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"ok": 2}));
+        probed_server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn call_socket_rpc_falls_back_to_jsonrpc_stream_without_cbor() {
+    async fn call_socket_rpc_detects_jsonrpc_and_text_streams() {
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("svc").join("mesh.sock");
-        std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::create_dir_all(dir.path().join("svc")).unwrap();
 
+        // 1. JSON-RPC 2.0 stream on `.sock`
+        let sock_path = dir.path().join("svc").join("mesh.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
@@ -470,15 +455,14 @@ mod tests {
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": req["id"],
-                "result": {"ok": 2}
+                "result": {"ok": 3}
             });
             writer
-                .write_all(format!("{}\n", resp).as_bytes())
+                .write_all(format!("{resp}\n").as_bytes())
                 .await
                 .unwrap();
             writer.flush().await.unwrap();
         });
-
         let result = call_socket_rpc(
             sock_path.to_str().unwrap(),
             "custom.ping",
@@ -486,7 +470,30 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, json!({"ok": 2}));
+        assert_eq!(result, json!({"ok": 3}));
         server.await.unwrap();
+
+        // 2. Structured text stream on `.text`
+        let text_path = dir.path().join("svc").join("mesh.text");
+        let text_listener = tokio::net::UnixListener::bind(&text_path).unwrap();
+        let text_server = tokio::spawn(async move {
+            let (mut stream, _) = text_listener.accept().await.unwrap();
+            serve_line_session(
+                &mut stream,
+                &CustomPingTextHandler(json!({"ok": 4})),
+                None,
+            )
+            .await
+            .unwrap();
+        });
+        let result = call_socket_rpc(
+            text_path.to_str().unwrap(),
+            "custom.ping",
+            json!({"name": "x"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"ok": 4}));
+        text_server.await.unwrap();
     }
 }

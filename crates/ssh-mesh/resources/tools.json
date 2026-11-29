@@ -80,5 +80,59 @@
       "unavailable",
       "internal"
     ]
+  },
+  {
+    "description": "Open an outbound SSH client connection",
+    "inputSchema": {
+      "properties": {
+        "host": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "u16"
+        },
+        "server_key": {
+          "type": "string",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "string"
+        },
+        "user": {
+          "type": "string",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "ssh-mesh.sshc/connect",
+    "outputSchema": {
+      "properties": {
+        "id": {
+          "type": "integer",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "u64"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "x-component-index": 4,
+    "x-method-index": 3,
+    "x-standard-errors": [
+      "unauthenticated",
+      "permission_denied",
+      "timeout",
+      "remote_exception",
+      "invalid_argument",
+      "not_found",
+      "conflict",
+      "unavailable",
+      "internal"
+    ]
   }
 ]

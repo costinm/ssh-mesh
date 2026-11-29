@@ -30,6 +30,7 @@ pub mod protocol;
 pub mod registry;
 pub mod resolve;
 pub mod route;
+pub mod rpc;
 pub mod schema;
 pub mod seqpacket;
 pub mod server;

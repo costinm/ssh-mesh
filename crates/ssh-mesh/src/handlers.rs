@@ -625,15 +625,13 @@ fn send_mesh_init_exec_fd_blocking(
         ..Default::default()
     };
     let response = tokio::runtime::Handle::current().block_on(async {
-        let stream = mesh::seqpacket::UnixSeqpacket::connect(
+        let (response, returned_fds) = mesh::rpc::call_seqpacket(
             crate::sshd::mesh_init_seqpacket_socket_path(&socket_path),
+            &record,
+            &fds,
         )
-        .await?;
-        stream.send_cbor_record(&record, &fds).await?;
-        let (response, returned_fds) = stream
-            .recv_cbor_record()
-            .await?
-            .context("mesh-init closed seqpacket control socket")?;
+        .await?
+        .context("mesh-init closed seqpacket control socket")?;
         anyhow::ensure!(
             returned_fds.is_empty(),
             "mesh-init returned unexpected file descriptors"

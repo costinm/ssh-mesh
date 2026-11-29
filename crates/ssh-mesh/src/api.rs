@@ -35,3 +35,28 @@ pub struct SshMeshCertsReloadResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded: Option<u32>,
 }
+
+/// Open an outbound SSH client connection
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcConnectRequest {
+    /// API field `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// API field `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// API field `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// API field `server_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+}
+
+/// Open an outbound SSH client connection
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcConnectResponse {
+    /// API field `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}

@@ -617,12 +617,33 @@ async fn run_jsonl_listener(
     }
 }
 
+fn is_jsonl_peer_authorized(peer_uid: u32, current_uid: u32) -> bool {
+    mesh::auth::AuthConfig::is_builtin_uid_authorized(peer_uid, current_uid)
+}
+
 async fn handle_jsonl_stream(
     stream: tokio::net::UnixStream,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> anyhow::Result<()> {
-    let registry = mesh::registry::ServiceRegistry::new("ssh-mesh");
+    let peer_uid = match stream.peer_cred() {
+        Ok(cred) => cred.uid(),
+        Err(e) => {
+            log::warn!("JSONL peer credential check failed: {e}");
+            return Ok(());
+        }
+    };
+    let current_uid = unsafe { libc::getuid() };
+    if !is_jsonl_peer_authorized(peer_uid, current_uid) {
+        log::warn!(
+            "rejected unauthorized JSONL UDS peer UID {} (daemon UID {})",
+            peer_uid,
+            current_uid
+        );
+        return Ok(());
+    }
+
+    let registry = ssh_mesh::mcp_proxy::service_registry();
     let (read, mut write) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(read);
     let mut line = String::new();
@@ -639,7 +660,7 @@ async fn handle_jsonl_stream(
         let manager = manager.clone();
         let (format, response) = mesh::jsonl::dispatch_request::<SshMeshJsonlRequest, _, _>(
             trimmed,
-            &registry,
+            registry,
             |request| handle_jsonl_request(manager.clone(), certificates.clone(), request),
         )
         .await;
@@ -1052,6 +1073,57 @@ mod tests {
         assert_eq!(response["id"], 7);
         assert_eq!(response["result"]["loaded"], 1, "{response}");
         assert!(!certs.is_empty());
+        drop(client);
+        service.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn jsonl_peer_auth_enforces_builtin_uids() {
+        assert!(is_jsonl_peer_authorized(0, 2000));
+        assert!(is_jsonl_peer_authorized(2000, 2000));
+        if let Some(sys_uid) = mesh::auth::system_uid() {
+            assert!(is_jsonl_peer_authorized(sys_uid, 2000));
+        }
+        if let Some(ssh_uid) = mesh::auth::ssh_mesh_uid() {
+            assert!(is_jsonl_peer_authorized(ssh_uid, 2000));
+        }
+        assert!(!is_jsonl_peer_authorized(65534, 2000));
+        assert!(!is_jsonl_peer_authorized(12345, 2000));
+    }
+
+    #[tokio::test]
+    async fn local_admin_serves_embedded_mesh_tools() {
+        let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
+            .await
+            .unwrap();
+        let manager = Arc::new(ssh_mesh::sshc::SshClientManager::new(
+            setup.mesh_node.private_key().clone(),
+            vec![],
+            None,
+            None,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let certs = Arc::new(ssh_mesh::certs::ReloadableCertificates::load(dir.path()));
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let service = tokio::spawn(handle_jsonl_stream(server, manager, certs));
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"mesh.tools\"}\n")
+            .await
+            .unwrap();
+        let mut client = tokio::io::BufReader::new(client);
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 8);
+        let tools = response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>();
+        assert!(tools.contains(&"ssh-mesh.jsonl_call"), "{response}");
+        assert!(tools.contains(&"ssh-mesh.certs/reload"), "{response}");
+        assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{response}");
         drop(client);
         service.await.unwrap().unwrap();
     }

@@ -1,12 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tracing::{debug, error, info};
 
 use super::config::{JobConfig, WorkItem};
-use crate::protocol::Response;
 
 /// Trait for executing scheduled jobs.
 #[async_trait]
@@ -84,94 +81,81 @@ impl JobExecutor for MeshInitExecutor {
             env.insert("MESH_JOB_WORK_ITEMS".to_string(), ids.join(","));
         }
 
-        let cbor_socket = format!("{}.cbor", self.socket_path);
-        if std::path::Path::new(&cbor_socket).exists() {
-            let record = crate::tagged::TaggedRecord {
-                component: crate::tagged::NameOrTag::Name("mesh-init".to_string()),
-                method: crate::tagged::NameOrTag::Name("start".to_string()),
-                id: Some(serde_json::json!(1)),
-                env: [
-                    (
-                        crate::tagged::NameOrTag::Name("name".to_string()),
-                        serde_json::json!(job.name),
-                    ),
-                    (
-                        crate::tagged::NameOrTag::Name("args".to_string()),
-                        serde_json::json!(job.args),
-                    ),
-                    (
-                        crate::tagged::NameOrTag::Name("env".to_string()),
-                        serde_json::json!(env),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                ..Default::default()
-            };
-            let stream = crate::seqpacket::UnixSeqpacket::connect(&cbor_socket)
-                .await
-                .context("failed to connect to mesh-init seqpacket socket")?;
-            stream.send_cbor_record(&record, &[]).await?;
-            let (reply, _) = stream
-                .recv_cbor_record()
-                .await?
-                .context("mesh-init closed seqpacket socket without a response")?;
-            if let Some(error) = reply.error {
-                anyhow::bail!("MeshInit daemon failed to start job: {}", error);
-            }
-            let result = reply
-                .result
-                .context("mesh-init seqpacket response missing result")?;
-            let response: Response =
-                serde_json::from_value(result).context("failed to parse daemon response")?;
-            if !response.success {
-                let err_msg = response
-                    .error
-                    .unwrap_or_else(|| "Unknown error".to_string());
-                anyhow::bail!("MeshInit daemon failed to start job: {}", err_msg);
-            }
-            return Ok(());
-        }
-
-        let envelope = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "start",
-            "params": {
-                "name": job.name,
-                "args": job.args,
-                "env": env,
+        let seqpacket_path = std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| {
+            if self.socket_path.ends_with(".cbor") {
+                self.socket_path.clone()
+            } else {
+                format!("{}.cbor", self.socket_path)
             }
         });
-
-        let stream = UnixStream::connect(&self.socket_path)
+        let record = crate::tagged::TaggedRecord {
+            component: crate::tagged::NameOrTag::Name("mesh-init".to_string()),
+            method: crate::tagged::NameOrTag::Name("start".to_string()),
+            id: Some(serde_json::json!(1)),
+            env: [
+                (
+                    crate::tagged::NameOrTag::Name("name".to_string()),
+                    serde_json::json!(job.name),
+                ),
+                (
+                    crate::tagged::NameOrTag::Name("args".to_string()),
+                    serde_json::json!(job.args),
+                ),
+                (
+                    crate::tagged::NameOrTag::Name("env".to_string()),
+                    serde_json::json!(env),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let reply = crate::rpc::call_seqpacket_record(&seqpacket_path, &record)
             .await
-            .context("failed to connect to mesh-init socket")?;
+            .context("failed to send start request to mesh-init seqpacket socket")?
+            .context("mesh-init closed seqpacket socket without a response")?;
+        crate::rpc::unwrap_rpc_result(&reply)
+            .map(|_| ())
+            .context("MeshInit daemon failed to start job")
+    }
+}
 
-        let (reader, mut writer) = stream.into_split();
-        let request_json = serde_json::to_vec(&envelope)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tagged::{NameOrTag, TaggedRecord};
 
-        writer.write_all(&request_json).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+    #[tokio::test]
+    async fn mesh_init_executor_sends_seqpacket_cbor_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let listener = crate::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
 
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
+        let server = tokio::spawn(async move {
+            let sock = listener.accept().await.unwrap();
+            let (record, fds) = sock.recv_cbor_record().await.unwrap().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(record.component, NameOrTag::Name("mesh-init".to_string()));
+            assert_eq!(record.method, NameOrTag::Name("start".to_string()));
+            assert_eq!(
+                record.env.get(&NameOrTag::Name("name".to_string())),
+                Some(&serde_json::json!("nightly-backup"))
+            );
+            let reply = TaggedRecord {
+                id: record.id,
+                result: Some(serde_json::json!({"success": true, "data": {}})),
+                ..Default::default()
+            };
+            sock.send_cbor_record(&reply, &[]).await.unwrap();
+        });
 
-        let val: serde_json::Value =
-            serde_json::from_str(line.trim()).context("failed to parse daemon response")?;
-        if val.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
-            anyhow::bail!("mesh-init response is not JSON-RPC 2.0");
-        }
-        if let Some(error) = val.get("error") {
-            let err_msg = error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Unknown error");
-            anyhow::bail!("MeshInit daemon failed to start job: {}", err_msg);
-        }
-
-        Ok(())
+        let executor = MeshInitExecutor::new(sock_path.to_string_lossy().into_owned());
+        let job = JobConfig {
+            name: "nightly-backup".to_string(),
+            ..Default::default()
+        };
+        executor.execute(&job, &[]).await.unwrap();
+        server.await.unwrap();
     }
 }
