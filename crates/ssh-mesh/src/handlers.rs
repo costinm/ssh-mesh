@@ -551,7 +551,7 @@ fn send_mesh_init_exec_fd_blocking(
     env: std::collections::HashMap<String, String>,
     fd: OwnedFd,
 ) -> Result<(), anyhow::Error> {
-    let socket_path = mesh_init_socket_path();
+    let socket_path = crate::sshd::mesh_init_socket_path();
     // TEMPORARY compatibility path. The final HTTP exec target is resolved
     // from the authenticated request, exactly like SSH exec: an ordinary
     // command uses that user's UID/GID/home; a registered service uses its
@@ -625,9 +625,10 @@ fn send_mesh_init_exec_fd_blocking(
         ..Default::default()
     };
     let response = tokio::runtime::Handle::current().block_on(async {
-        let stream =
-            mesh::seqpacket::UnixSeqpacket::connect(mesh_init_seqpacket_socket_path(&socket_path))
-                .await?;
+        let stream = mesh::seqpacket::UnixSeqpacket::connect(
+            crate::sshd::mesh_init_seqpacket_socket_path(&socket_path),
+        )
+        .await?;
         stream.send_cbor_record(&record, &fds).await?;
         let (response, returned_fds) = stream
             .recv_cbor_record()
@@ -650,24 +651,6 @@ fn send_mesh_init_exec_fd_blocking(
             response.error.as_deref().unwrap_or("unknown error")
         ))
     }
-}
-
-fn mesh_init_socket_path() -> String {
-    if let Ok(path) = std::env::var("MESH_INIT_SOCK") {
-        return path;
-    }
-    let root_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock");
-    if root_path.exists() {
-        return root_path.to_string_lossy().into_owned();
-    }
-    mesh::paths::AppPaths::for_app("mesh-init")
-        .mesh_socket()
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn mesh_init_seqpacket_socket_path(stream_path: &str) -> String {
-    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{stream_path}.cbor"))
 }
 
 // Deprecated: replaced by router::Router / http_ingress; kept until the new path is validated.

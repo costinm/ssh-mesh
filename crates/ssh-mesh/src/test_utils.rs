@@ -241,6 +241,39 @@ pub fn start_mock_mesh_init(
                     };
                     const METHOD_START_TERMINAL: u32 =
                         mesh_api::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL;
+                    let is_simple_control = matches!(
+                        &record.method,
+                        NameOrTag::Tag(method)
+                            if matches!(
+                                *method,
+                                mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE
+                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND
+                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION
+                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_START
+                            )
+                    ) || matches!(
+                        &record.method,
+                        NameOrTag::Name(method)
+                            if matches!(
+                                method.as_str(),
+                                "terminal_resize"
+                                    | "terminal_command"
+                                    | "prepare_activation"
+                                    | "start"
+                            )
+                    );
+                    if is_simple_control {
+                        let response = mesh::tagged::TaggedRecord {
+                            id: record.id,
+                            result: Some(serde_json::json!({
+                                "success": true,
+                                "data": {}
+                            })),
+                            ..Default::default()
+                        };
+                        let _ = stream.send_cbor_record(&response, &[]).await;
+                        return;
+                    }
                     match &record.method {
                         NameOrTag::Tag(method) if *method == METHOD_START_TERMINAL => {}
                         NameOrTag::Name(method) if method == "start_terminal" => {}

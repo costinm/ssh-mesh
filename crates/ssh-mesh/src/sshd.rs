@@ -8,7 +8,6 @@ use russh::keys::{Certificate, HashAlg, PublicKeyBase64};
 use russh::{ChannelId, MethodKind, server};
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::io::AsRawFd;
 use std::process::Stdio;
@@ -87,7 +86,7 @@ struct ChannelSession {
 #[derive(Clone)]
 struct MeshInitTerminalControl {
     terminal_id: String,
-    stream: Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+    socket_path: String,
 }
 
 impl MeshInitTerminalControl {
@@ -122,15 +121,7 @@ impl MeshInitTerminalControl {
     }
 
     async fn send_request(&self, request: mesh::protocol::Request) -> Result<(), anyhow::Error> {
-        let stream = self.stream.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut stream = stream
-                .lock()
-                .map_err(|_| anyhow::anyhow!("mesh-init terminal control lock poisoned"))?;
-            send_mesh_init_control_request_blocking(&mut stream, &request).map(|_| ())
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("mesh-init terminal control task failed: {}", e))?
+        mesh_init_request_on_socket(&self.socket_path, &request).await
     }
 }
 
@@ -204,6 +195,171 @@ mod tests {
         assert_eq!(value["method"], "terminal_command");
         assert_eq!(value["params"]["terminal_id"], "term-7");
         assert!(value["params"].get("method").is_none());
+    }
+
+    #[test]
+    fn mesh_init_requests_encode_tagged_cbor_records() {
+        use mesh::tagged::NameOrTag;
+
+        let ctx = mesh::protocol::ActivationContext {
+            kind: "route-stream".to_string(),
+            user: "alice".to_string(),
+            ..Default::default()
+        };
+
+        let start = mesh_init_request_to_tagged_record(&mesh::protocol::Request::Start {
+            name: "svc".to_string(),
+            args: vec!["--flag".to_string()],
+            env: [("K".to_string(), "V".to_string())].into_iter().collect(),
+            context: Some(ctx.clone()),
+        })
+        .unwrap()
+        .expect("start encodes as tagged record");
+        assert_eq!(
+            start.component,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+        );
+        assert_eq!(
+            start.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_START)
+        );
+        assert_eq!(
+            start.env.get(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_NAME
+            )),
+            Some(&serde_json::json!("svc"))
+        );
+        assert_eq!(
+            start
+                .env
+                .get(&NameOrTag::Tag(
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT
+                ))
+                .and_then(|v| v.get("user")),
+            Some(&serde_json::json!("alice"))
+        );
+
+        let prepare =
+            mesh_init_request_to_tagged_record(&mesh::protocol::Request::PrepareActivation {
+                name: "svc".to_string(),
+                context: ctx,
+            })
+            .unwrap()
+            .expect("prepare_activation encodes as tagged record");
+        assert_eq!(
+            prepare.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION)
+        );
+        assert_eq!(
+            prepare.env.get(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME
+            )),
+            Some(&serde_json::json!("svc"))
+        );
+
+        let resize = mesh_init_request_to_tagged_record(&mesh::protocol::Request::TerminalResize {
+            terminal_id: "term-1".to_string(),
+            col_width: 120,
+            row_height: 40,
+            pix_width: 960,
+            pix_height: 640,
+        })
+        .unwrap()
+        .expect("terminal_resize encodes as tagged record");
+        assert_eq!(
+            resize.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE)
+        );
+        assert_eq!(
+            resize.env.get(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH
+            )),
+            Some(&serde_json::json!(120))
+        );
+
+        let cmd = mesh_init_request_to_tagged_record(&mesh::protocol::Request::TerminalCommand {
+            terminal_id: "term-1".to_string(),
+            command: "signal".to_string(),
+            data: serde_json::json!({"signal": 15}),
+        })
+        .unwrap()
+        .expect("terminal_command encodes as tagged record");
+        assert_eq!(
+            cmd.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND)
+        );
+        assert_eq!(
+            cmd.env.get(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA
+            )),
+            Some(&serde_json::json!({"signal": 15}))
+        );
+    }
+
+    #[tokio::test]
+    async fn mesh_init_request_prefers_seqpacket_cbor() {
+        use mesh::tagged::NameOrTag;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for _ in 0..3 {
+                let stream = listener.accept().await.unwrap();
+                let (record, fds) = stream.recv_cbor_record().await.unwrap().unwrap();
+                assert!(fds.is_empty());
+                assert_eq!(
+                    record.component,
+                    NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+                );
+                methods.push(record.method.clone());
+                let reply = mesh::tagged::TaggedRecord {
+                    id: record.id,
+                    result: Some(serde_json::json!({"success": true})),
+                    ..Default::default()
+                };
+                stream.send_cbor_record(&reply, &[]).await.unwrap();
+            }
+            methods
+        });
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        mesh_init_request_on_socket(
+            &sock_str,
+            &mesh::protocol::Request::PrepareActivation {
+                name: "svc".to_string(),
+                context: mesh::protocol::ActivationContext {
+                    kind: "ssh".to_string(),
+                    user: "alice".to_string(),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let control = MeshInitTerminalControl {
+            terminal_id: "term-9".to_string(),
+            socket_path: sock_str,
+        };
+        control.resize(100, 30, 800, 600).await.unwrap();
+        control
+            .command("close", serde_json::json!({}))
+            .await
+            .unwrap();
+
+        let methods = server.await.unwrap();
+        assert_eq!(
+            methods,
+            vec![
+                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION),
+                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE),
+                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND),
+            ]
+        );
     }
 }
 
@@ -1206,20 +1362,68 @@ pub(crate) async fn prepare_activation(
     .await
 }
 
-/// Send one JSON-line request to mesh-init and check its response.
+/// Send one control request to mesh-init, preferring `mesh.sock.cbor`
+/// (`SOCK_SEQPACKET` Tagged-CBOR) and falling back to JSON-RPC 2.0 on `mesh.sock`.
 pub(crate) async fn mesh_init_request(
     request: &mesh::protocol::Request,
 ) -> Result<(), anyhow::Error> {
-    let stream = UnixStream::connect(mesh_init_socket_path()).await?;
+    mesh_init_request_on_socket(&mesh_init_socket_path(), request).await
+}
+
+async fn mesh_init_request_on_socket(
+    socket_path: &str,
+    request: &mesh::protocol::Request,
+) -> Result<(), anyhow::Error> {
+    let seqpacket_path = mesh_init_seqpacket_socket_path(socket_path);
+    if std::path::Path::new(&seqpacket_path).exists() || socket_path.ends_with(".cbor") {
+        if let Some(record) = mesh_init_request_to_tagged_record(request)? {
+            let stream = mesh::seqpacket::UnixSeqpacket::connect(&seqpacket_path).await?;
+            stream.send_cbor_record(&record, &[]).await?;
+            let (reply, returned_fds) = stream
+                .recv_cbor_record()
+                .await?
+                .context("mesh-init closed seqpacket control socket")?;
+            anyhow::ensure!(
+                returned_fds.is_empty(),
+                "mesh-init returned unexpected file descriptors"
+            );
+            if let Some(error) = reply.error {
+                let message = error
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| error.to_string());
+                anyhow::bail!("mesh-init rejected request: {message}");
+            }
+            let result = reply
+                .result
+                .context("mesh-init seqpacket response omitted result")?;
+            let response: mesh::protocol::Response = serde_json::from_value(result)?;
+            if response.success {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "mesh-init rejected request: {}",
+                response
+                    .error
+                    .unwrap_or_else(|| "unknown error".to_string())
+            );
+        }
+        if socket_path.ends_with(".cbor") {
+            anyhow::bail!("mesh-init seqpacket socket requires a cataloged tagged-CBOR method");
+        }
+    }
+
+    let stream = UnixStream::connect(socket_path).await?;
     let mut stream = BufReader::new(stream);
-    let mut line = serde_json::to_vec(request)?;
+    let mut line = serialize_mesh_init_request(request)?.into_bytes();
     line.push(b'\n');
     stream.get_mut().write_all(&line).await?;
     stream.get_mut().flush().await?;
 
     let mut response = String::new();
     stream.read_line(&mut response).await?;
-    let response: mesh::protocol::Response = serde_json::from_str(response.trim())?;
+    let response = parse_jsonrpc_response_line(&response)?;
     if response.success {
         Ok(())
     } else {
@@ -1232,12 +1436,134 @@ pub(crate) async fn mesh_init_request(
     }
 }
 
-fn mesh_init_socket_path() -> String {
+fn mesh_init_request_to_tagged_record(
+    request: &mesh::protocol::Request,
+) -> Result<Option<mesh::tagged::TaggedRecord>, anyhow::Error> {
+    use mesh::tagged::{NameOrTag, TaggedRecord};
+
+    let (method, fields): (u32, Vec<(u32, serde_json::Value)>) = match request {
+        mesh::protocol::Request::Start {
+            name,
+            args,
+            env,
+            context,
+        } => {
+            let mut fields = vec![(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_NAME,
+                serde_json::json!(name),
+            )];
+            if !args.is_empty() {
+                fields.push((
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_ARGS,
+                    serde_json::json!(args),
+                ));
+            }
+            if !env.is_empty() {
+                fields.push((
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_ENV,
+                    serde_json::json!(env),
+                ));
+            }
+            if let Some(context) = context {
+                fields.push((
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT,
+                    serde_json::to_value(context)?,
+                ));
+            }
+            (mesh_api::mesh_init_ids::METHOD_MESH_INIT_START, fields)
+        }
+        mesh::protocol::Request::PrepareActivation { name, context } => (
+            mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION,
+            vec![
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME,
+                    serde_json::json!(name),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_CONTEXT,
+                    serde_json::to_value(context)?,
+                ),
+            ],
+        ),
+        mesh::protocol::Request::TerminalResize {
+            terminal_id,
+            col_width,
+            row_height,
+            pix_width,
+            pix_height,
+        } => (
+            mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE,
+            vec![
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_TERMINAL_ID,
+                    serde_json::json!(terminal_id),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH,
+                    serde_json::json!(col_width),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_ROW_HEIGHT,
+                    serde_json::json!(row_height),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_WIDTH,
+                    serde_json::json!(pix_width),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_HEIGHT,
+                    serde_json::json!(pix_height),
+                ),
+            ],
+        ),
+        mesh::protocol::Request::TerminalCommand {
+            terminal_id,
+            command,
+            data,
+        } => {
+            let mut fields = vec![
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_TERMINAL_ID,
+                    serde_json::json!(terminal_id),
+                ),
+                (
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_COMMAND,
+                    serde_json::json!(command),
+                ),
+            ];
+            if !data.is_null() {
+                fields.push((
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA,
+                    data.clone(),
+                ));
+            }
+            (
+                mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND,
+                fields,
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    Ok(Some(TaggedRecord {
+        component: NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT),
+        method: NameOrTag::Tag(method),
+        id: Some(serde_json::json!(1)),
+        env: fields
+            .into_iter()
+            .map(|(tag, value)| (NameOrTag::Tag(tag), value))
+            .collect(),
+        ..Default::default()
+    }))
+}
+
+pub(crate) fn mesh_init_socket_path() -> String {
     if let Ok(path) = std::env::var("MESH_INIT_SOCK") {
         return path;
     }
     let root_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock");
-    if root_path.exists() {
+    let root_cbor_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock.cbor");
+    if root_path.exists() || root_cbor_path.exists() {
         return root_path.to_string_lossy().into_owned();
     }
     mesh::paths::AppPaths::for_app("mesh-init")
@@ -1570,61 +1896,27 @@ fn send_start_terminal_to_mesh_init_blocking(
             .to_string();
         Ok(MeshInitTerminalControl {
             terminal_id,
-            // Terminal resize/close traffic retains the old stream protocol
-            // until those calls migrate too; descriptor transfer itself is
-            // now atomically paired with CBOR on SOCK_SEQPACKET.
-            stream: Arc::new(std::sync::Mutex::new(
-                std::os::unix::net::UnixStream::connect(&terminal.socket_path)?,
-            )),
+            socket_path: terminal.socket_path,
         })
     }
 }
 
-fn mesh_init_seqpacket_socket_path(stream_path: &str) -> String {
-    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{stream_path}.cbor"))
+pub(crate) fn mesh_init_seqpacket_socket_path(stream_path: &str) -> String {
+    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| {
+        if stream_path.ends_with(".cbor") {
+            stream_path.to_owned()
+        } else {
+            format!("{stream_path}.cbor")
+        }
+    })
 }
 
-fn send_mesh_init_control_request_blocking(
-    stream: &mut std::os::unix::net::UnixStream,
-    request: &mesh::protocol::Request,
-) -> Result<mesh::protocol::Response, anyhow::Error> {
-    let line = serialize_mesh_init_request(request)?;
-    stream.write_all(line.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-
-    let response = read_mesh_init_response_blocking(stream)?;
-    if response.success {
-        Ok(response)
-    } else {
-        Err(anyhow::anyhow!(
-            "mesh-init control request failed: {}",
-            response
-                .error
-                .unwrap_or_else(|| "unknown error".to_string())
-        ))
-    }
-}
-
-fn read_mesh_init_response_blocking(
-    stream: &mut std::os::unix::net::UnixStream,
-) -> Result<mesh::protocol::Response, anyhow::Error> {
-    let mut response = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte)?;
-        if n == 0 {
-            break;
-        }
-        response.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-    }
-    if response.is_empty() {
+fn parse_jsonrpc_response_line(line: &str) -> Result<mesh::protocol::Response, anyhow::Error> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         anyhow::bail!("empty response from mesh-init");
     }
-    let response: serde_json::Value = serde_json::from_slice(&response)?;
+    let response: serde_json::Value = serde_json::from_str(trimmed)?;
     if response.get("jsonrpc") != Some(&serde_json::json!("2.0")) {
         anyhow::bail!("mesh-init response is not JSON-RPC 2.0");
     }

@@ -86,6 +86,27 @@ fn require_system_or_root(peer_uid: u32) -> Result<(), Response> {
     }
 }
 
+/// Require that the peer is authorized to replace the `mesh-init` process (`exec`).
+///
+/// When running as root (UID 0), requires root or the configured `system` UID.
+/// When running unprivileged, allows the daemon's own UID or root.
+fn require_exec_authorized(peer_uid: u32) -> Result<(), Response> {
+    let current_uid = unsafe { libc::getuid() };
+    let authorized = if current_uid == 0 {
+        mesh::auth::is_system_or_root(peer_uid)
+    } else {
+        peer_uid == 0 || peer_uid == current_uid
+    };
+    if authorized {
+        Ok(())
+    } else {
+        Err(Response::err(format!(
+            "permission denied: pivot requires root or system UID (or daemon UID when unprivileged); peer UID {} is not authorized",
+            peer_uid
+        )))
+    }
+}
+
 /// Check whether `peer_uid` is permitted to act as `target_uid`/`target_gid`.
 ///
 /// Privileged UIDs (see [`privileged_uids`]) may target any UID. A non-
@@ -190,6 +211,10 @@ pub struct Daemon {
     reloading_services: Mutex<Vec<String>>,
     /// Notify channels by service, bound before each spawn (phase 2b).
     notify_receivers: Arc<Mutex<HashMap<String, NotifyReceiverHandle>>>,
+    /// Scheduled in-place `execve` target to run on the main thread after shutdown.
+    exec_target: Mutex<Option<crate::exec::ExecPlan>>,
+    /// Original invocation arguments (used for self re-exec when `command` is omitted).
+    self_argv: Mutex<Vec<String>>,
 }
 
 /// Handle for one service's notify channel. `stop` ends the reader thread
@@ -473,6 +498,8 @@ impl Daemon {
             reload_lock: tokio::sync::Mutex::new(()),
             reloading_services: Mutex::new(Vec::new()),
             notify_receivers: Arc::new(Mutex::new(HashMap::new())),
+            exec_target: Mutex::new(None),
+            self_argv: Mutex::new(std::env::args().collect()),
         })
     }
 
@@ -3684,74 +3711,190 @@ impl Daemon {
         Ok(pid)
     }
 
-    /// Gracefully shut down all services.
-    pub async fn shutdown(&self) {
-        info!("shutting_down_all_services");
-        let names: Vec<_> = self.configs.lock().keys().cloned().collect();
-        self.activation_listeners.lock().await.pause(&names).await;
+    /// Set the original invocation argv used as the default for self re-exec.
+    pub fn set_self_argv(&self, argv: Vec<String>) {
+        *self.self_argv.lock() = argv;
+    }
 
-        let names: Vec<String> = self.services.lock().keys().cloned().collect();
+    /// Return whether an in-place `execve` has been scheduled.
+    pub fn has_exec_target(&self) -> bool {
+        self.exec_target.lock().is_some()
+    }
 
-        for name in names {
-            let pid = {
-                let services = self.services.lock();
-                services.get(&name).and_then(|p| {
-                    if matches!(
-                        p.protocol_state(),
-                        ServiceState::Running | ServiceState::Frozen
-                    ) {
-                        p.pid
-                    } else {
-                        None
-                    }
-                })
-            };
+    /// Take the scheduled in-place `execve` plan, if any.
+    pub fn take_exec_target(&self) -> Option<crate::exec::ExecPlan> {
+        self.exec_target.lock().take()
+    }
 
-            if let Some(pid) = pid {
-                debug!(service = %name, pid, "stopping_service");
-                let (kill_signal, timeout_stop, send_sigkill, pidfd) = {
-                    let mut services = self.services.lock();
-                    match services.get_mut(&name) {
-                        Some(p) => (
-                            p.config.kill_signal,
-                            p.config.timeout_stop_sec,
-                            p.config.send_sigkill,
-                            p.pidfd.take(),
-                        ),
-                        None => (libc::SIGTERM, None, true, None),
-                    }
-                };
-                let _ = process::stop_process(
-                    pid,
-                    pidfd.as_ref(),
-                    Some(kill_signal),
-                    timeout_stop,
-                    send_sigkill,
-                )
-                .await;
-            }
+    /// Validate and schedule an in-place `execve` (and optional root switch).
+    pub fn schedule_exec(
+        &self,
+        req: crate::exec::ExecRequest,
+        peer_uid: u32,
+    ) -> Result<(Response, bool), Response> {
+        require_exec_authorized(peer_uid)?;
+        if *self.shutdown_tx.borrow() || self.exec_target.lock().is_some() {
+            return Err(Response::err(
+                "daemon is already shutting down or pivoting",
+            ));
+        }
+        let self_argv = self.self_argv.lock().clone();
+        let plan = crate::exec::build_exec_plan(req, &self_argv)
+            .map_err(|err| Response::err(format!("pivot invalid: {err:#}")))?;
 
-            let network_pid = {
-                let services = self.services.lock();
-                services.get(&name).and_then(|p| p.network_pid)
-            };
-            if let Some(pid) = network_pid {
-                debug!(service = %name, pid, "stopping_network_sidecar");
-                let _ = process::send_signal(pid, libc::SIGTERM);
-            }
-
-            // Clean up cgroup
-            let cgroup_path = {
-                let services = self.services.lock();
-                services.get(&name).and_then(|p| p.cgroup_path.clone())
-            };
-            if let Some(ref cg) = cgroup_path {
-                let _ = crate::cgroup::remove_cgroup(cg);
+        let mut data = serde_json::json!({
+            "command": plan.command,
+            "args": plan.args,
+            "pid": std::process::id(),
+            "stop_services": plan.stop_services,
+        });
+        if let Some(root) = &plan.root
+            && let Some(obj) = data.as_object_mut()
+        {
+            obj.insert(
+                "root".to_string(),
+                serde_json::Value::String(root.new_root.to_string_lossy().into_owned()),
+            );
+            obj.insert(
+                "root_mode".to_string(),
+                serde_json::Value::String(root.mode.as_str().to_string()),
+            );
+            obj.insert(
+                "move_mounts".to_string(),
+                serde_json::Value::Bool(root.move_mounts),
+            );
+            if let Some(old_root) = &root.old_root_rel {
+                obj.insert(
+                    "old_root".to_string(),
+                    serde_json::Value::String(old_root.clone()),
+                );
             }
         }
+        let stop_services = plan.stop_services;
 
-        // Clean up socket
+        {
+            let mut slot = self.exec_target.lock();
+            if *self.shutdown_tx.borrow() || slot.is_some() {
+                return Err(Response::err(
+                    "daemon is already shutting down or pivoting",
+                ));
+            }
+            *slot = Some(plan);
+        }
+
+        info!(stop_services, "pivot_scheduled");
+        Ok((Response::ok_with_data(data), stop_services))
+    }
+
+    /// Gracefully shut down all services.
+    pub async fn shutdown(&self) {
+        self.shutdown_internal(true).await;
+    }
+
+    /// Tear down the control plane and optionally stop managed services before `execve`.
+    pub async fn prepare_for_exec(&self, stop_services: bool) {
+        self.shutdown_internal(stop_services).await;
+    }
+
+    async fn shutdown_internal(&self, stop_services: bool) {
+        info!(stop_services, "shutting_down_daemon");
+        if stop_services {
+            let names: Vec<_> = self.configs.lock().keys().cloned().collect();
+            self.activation_listeners.lock().await.pause(&names).await;
+
+            let names: Vec<String> = self.services.lock().keys().cloned().collect();
+
+            for name in names {
+                let (
+                    pid,
+                    network_pid,
+                    cgroup_path,
+                    kill_signal,
+                    timeout_stop,
+                    send_sigkill,
+                    pidfd,
+                    was_frozen,
+                ) = {
+                    let mut services = self.services.lock();
+                    match services.get_mut(&name) {
+                        Some(p) => {
+                            let was_frozen = matches!(
+                                p.state,
+                                states::ServiceState::Frozen { .. }
+                                    | states::ServiceState::Freezing { .. }
+                            );
+                            let live_pid = if p.state.is_alive() { p.pid } else { None };
+                            (
+                                live_pid,
+                                p.network_pid,
+                                p.cgroup_path.clone(),
+                                p.config.kill_signal,
+                                p.config.timeout_stop_sec,
+                                p.config.send_sigkill,
+                                p.pidfd.take(),
+                                was_frozen,
+                            )
+                        }
+                        None => continue,
+                    }
+                };
+
+                if was_frozen && let Some(ref cg) = cgroup_path {
+                    let _ = process::unfreeze_cgroup(cg);
+                }
+
+                if let Some(pid) = pid {
+                    debug!(service = %name, pid, "stopping_service");
+                    let _ = process::stop_process(
+                        pid,
+                        pidfd.as_ref(),
+                        Some(kill_signal),
+                        timeout_stop,
+                        send_sigkill,
+                    )
+                    .await;
+                    if send_sigkill && let Some(ref cg) = cgroup_path {
+                        let _ = crate::cgroup::kill_scope(cg);
+                    }
+                }
+
+                if let Some(pid) = network_pid {
+                    debug!(service = %name, pid, "stopping_network_sidecar");
+                    let _ = process::send_signal(pid, libc::SIGTERM);
+                }
+
+                // Clean up cgroup
+                if let Some(ref cg) = cgroup_path {
+                    let _ = crate::cgroup::remove_cgroup(cg);
+                }
+            }
+
+            let _ = crate::cgroup::remove_cgroup("/sys/fs/cgroup/mesh.slice");
+        }
+
+        self.activation_listeners
+            .lock()
+            .await
+            .close_all(stop_services)
+            .await;
+
+        let receivers: Vec<_> = self
+            .notify_receivers
+            .lock()
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for mut handle in receivers {
+            handle.stop();
+        }
+
+        let _ = self.observer.stop();
+
+        // Clean up control sockets
         let _ = std::fs::remove_file(&self.config.socket_path);
+        let _ = std::fs::remove_file(crate::server::seqpacket_socket_path(
+            &self.config.socket_path,
+        ));
         let _ = self.shutdown_tx.send(true);
         info!("daemon_shutdown_complete");
     }
@@ -5659,5 +5802,79 @@ mod reload_tests {
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
         assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).is_ok());
         close(&daemon).await;
+    }
+
+    #[test]
+    fn require_exec_authorized_enforces_uid_policy() {
+        let current_uid = unsafe { libc::getuid() };
+        assert!(require_exec_authorized(0).is_ok());
+        assert!(require_exec_authorized(current_uid).is_ok());
+        if current_uid != 0 {
+            assert!(require_exec_authorized(current_uid.saturating_add(1)).is_err());
+        } else {
+            let sys_uid = mesh::auth::system_uid().unwrap_or(1000);
+            assert!(require_exec_authorized(sys_uid).is_ok());
+            assert!(require_exec_authorized(150).is_err());
+            assert!(require_exec_authorized(65534).is_err());
+        }
+    }
+
+    #[test]
+    fn schedule_exec_validates_builds_response_and_rejects_second_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new-init");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: dir.path().join("control.sock").display().to_string(),
+        });
+        let current_uid = unsafe { libc::getuid() };
+
+        // Unauthorized peer is rejected before scheduling anything.
+        if current_uid != 0 {
+            let denied = daemon.schedule_exec(
+                crate::exec::ExecRequest {
+                    command: Some(target.display().to_string()),
+                    ..Default::default()
+                },
+                current_uid.saturating_add(1),
+            );
+            assert!(denied.is_err());
+            assert!(!daemon.has_exec_target());
+        }
+
+        let (resp, stop_services) = daemon
+            .schedule_exec(
+                crate::exec::ExecRequest {
+                    command: Some(target.display().to_string()),
+                    args: Some(vec!["--unit=multi-user.target".to_string()]),
+                    stop_services: Some(false),
+                    ..Default::default()
+                },
+                current_uid,
+            )
+            .unwrap();
+        assert!(resp.success);
+        assert!(!stop_services);
+        let data = resp.data.unwrap();
+        assert_eq!(data["command"], target.display().to_string());
+        assert_eq!(data["args"], serde_json::json!(["--unit=multi-user.target"]));
+        assert_eq!(data["pid"], std::process::id());
+        assert_eq!(data["stop_services"], false);
+        assert!(daemon.has_exec_target());
+
+        // Second exec request while one is already scheduled is rejected.
+        let second = daemon.schedule_exec(
+            crate::exec::ExecRequest {
+                command: Some(target.display().to_string()),
+                ..Default::default()
+            },
+            current_uid,
+        );
+        assert!(second.is_err());
+        assert!(daemon.take_exec_target().is_some());
     }
 }

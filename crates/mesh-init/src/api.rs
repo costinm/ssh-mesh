@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Query status for one service or all loaded services
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStatusRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11,11 +11,11 @@ pub struct MeshInitStatusRequest {
 }
 
 /// Query status for one service or all loaded services
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStatusResponse;
 
 /// Start a configured service by name
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,14 +26,17 @@ pub struct MeshInitStartRequest {
     /// API field `env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<serde_json::Value>,
+    /// API field `context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<serde_json::Value>,
 }
 
 /// Start a configured service by name
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartResponse;
 
 /// Gracefully terminate or signal a running service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStopRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,11 +47,11 @@ pub struct MeshInitStopRequest {
 }
 
 /// Gracefully terminate or signal a running service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStopResponse;
 
 /// Suspend a running service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +62,11 @@ pub struct MeshInitFreezeRequest {
 }
 
 /// Suspend a running service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeResponse;
 
 /// Resume a frozen service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitUnfreezeRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,23 +74,23 @@ pub struct MeshInitUnfreezeRequest {
 }
 
 /// Resume a frozen service
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitUnfreezeResponse;
 
-/// Reload service configuration from disk
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Reload configuration and activation sockets without restarting
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitReloadRequest;
 
-/// Reload service configuration from disk
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Reload configuration and activation sockets without restarting
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitReloadResponse;
 
 /// Reconcile managed services after host resume or recovery
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitReconcileRequest;
 
 /// Reconcile managed services after host resume or recovery
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitReconcileResponse {
     /// API field `checked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,23 +104,23 @@ pub struct MeshInitReconcileResponse {
 }
 
 /// Gracefully stop all services and shut down mesh-init
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitShutdownRequest;
 
 /// Gracefully stop all services and shut down mesh-init
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitShutdownResponse;
 
 /// List observed processes from the process observer
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessesRequest;
 
 /// List observed processes from the process observer
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessesResponse;
 
 /// Return detailed information for one process
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessRequest {
     /// API field `pid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,19 +128,19 @@ pub struct MeshInitProcessRequest {
 }
 
 /// Return detailed information for one process
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessResponse;
 
 /// Return all observed cgroups
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupsRequest;
 
 /// Return all observed cgroups
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupsResponse;
 
 /// Return detailed information for one cgroup path
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupRequest {
     /// API field `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,19 +148,19 @@ pub struct MeshInitCgroupRequest {
 }
 
 /// Return detailed information for one cgroup path
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupResponse;
 
 /// Return pressure watch state
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPressureRequest;
 
 /// Return pressure watch state
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPressureResponse;
 
 /// Set memory.high for a cgroup based on current memory usage
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupHighRequest {
     /// API field `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,11 +174,11 @@ pub struct MeshInitCgroupHighRequest {
 }
 
 /// Set memory.high for a cgroup based on current memory usage
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupHighResponse;
 
 /// Move a process to a named cgroup
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitMoveProcessRequest {
     /// API field `pid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,11 +189,11 @@ pub struct MeshInitMoveProcessRequest {
 }
 
 /// Move a process to a named cgroup
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitMoveProcessResponse;
 
 /// Start a terminal with descriptors attached to its CBOR seqpacket request
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,11 +225,11 @@ pub struct MeshInitStartTerminalRequest {
 }
 
 /// Start a terminal with descriptors attached to its CBOR seqpacket request
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalResponse;
 
 /// Register a namespace descriptor attached to its CBOR seqpacket request
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitRegisterNamespaceRequest {
     /// API field `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,5 +243,95 @@ pub struct MeshInitRegisterNamespaceRequest {
 }
 
 /// Register a namespace descriptor attached to its CBOR seqpacket request
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitRegisterNamespaceResponse;
+
+/// Replace the mesh-init process with another program
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitPivotRequest {
+    /// API field `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// API field `args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<serde_json::Value>>,
+    /// API field `env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<serde_json::Value>,
+    /// API field `stop_services`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_services: Option<bool>,
+    /// API field `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// API field `root_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_mode: Option<String>,
+    /// API field `old_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_root: Option<String>,
+    /// API field `move_mounts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_mounts: Option<bool>,
+}
+
+/// Replace the mesh-init process with another program
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitPivotResponse;
+
+/// Queue activation context for the next socket-activated connection
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitPrepareActivationRequest {
+    /// API field `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// API field `context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<serde_json::Value>,
+}
+
+/// Queue activation context for the next socket-activated connection
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitPrepareActivationResponse;
+
+/// Resize an active terminal session started via `start_terminal`
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitTerminalResizeRequest {
+    /// API field `terminal_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    /// API field `col_width`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_width: Option<u32>,
+    /// API field `row_height`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<u32>,
+    /// API field `pix_width`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pix_width: Option<u32>,
+    /// API field `pix_height`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pix_height: Option<u32>,
+}
+
+/// Resize an active terminal session started via `start_terminal`
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitTerminalResizeResponse;
+
+/// Send a control command to an active terminal session
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitTerminalCommandRequest {
+    /// API field `terminal_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    /// API field `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// API field `data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Send a control command to an active terminal session
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitTerminalCommandResponse;

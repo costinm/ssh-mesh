@@ -237,11 +237,28 @@ fn directory_access(path: &std::path::Path, write: bool) -> bool {
     }
 }
 
+/// Conventional Tagged-CBOR seqpacket socket for a system service.
+pub fn system_service_cbor_socket(service: impl AsRef<str>) -> PathBuf {
+    PathBuf::from("/run/mesh")
+        .join(service.as_ref())
+        .join("mesh.sock.cbor")
+}
+
 /// Conventional mesh socket for a system service.
 pub fn system_service_socket(service: impl AsRef<str>) -> PathBuf {
     PathBuf::from("/run/mesh")
         .join(service.as_ref())
         .join("mesh.sock")
+}
+
+/// Conventional Tagged-CBOR seqpacket socket for a service owned by `$HOME`.
+pub fn user_service_cbor_socket(service: impl AsRef<str>) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".local/run")
+            .join(service.as_ref())
+            .join("mesh.sock.cbor")
+    })
 }
 
 /// Conventional mesh socket for a service owned by the current home directory.
@@ -255,36 +272,97 @@ pub fn user_service_socket(service: impl AsRef<str>) -> Option<PathBuf> {
 }
 
 /// Candidate local endpoints for a service, in caller-appropriate order.
+///
+/// Within each scope (system vs user), `.cbor` (`SOCK_SEQPACKET`) precedes `.sock`.
 pub fn service_socket_candidates(service: impl AsRef<str>) -> Vec<PathBuf> {
     let service = service.as_ref();
+    let system_cbor = system_service_cbor_socket(service);
     let system = system_service_socket(service);
+    let user_cbor = user_service_cbor_socket(service);
     let user = user_service_socket(service);
     if current_uid() == 0 {
-        Some(system).into_iter().chain(user).collect()
+        [Some(system_cbor), Some(system), user_cbor, user]
+            .into_iter()
+            .flatten()
+            .collect()
     } else {
-        user.into_iter().chain(Some(system)).collect()
+        [user_cbor, user, Some(system_cbor), Some(system)]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
 /// Resolve a service socket consistently for clients and libraries.
 ///
 /// A socket owned by the caller is preferred in user mode; root prefers the
-/// system endpoint. A candidate only wins when a client can actually connect
-/// to it, so a stale socket file left behind by a dead service does not
-/// shadow a live endpoint. If no candidate is connectable, the caller's
+/// system endpoint, and within each scope `.cbor` (`SOCK_SEQPACKET`) is
+/// preferred over `.sock`. A candidate only wins when a client can actually
+/// connect to it, so a stale socket file left behind by a dead service does
+/// not shadow a live endpoint. If no candidate is connectable, the caller's
 /// standard `AppPaths` endpoint is returned so connection errors name the
 /// expected path.
 pub fn resolve_service_socket(service: impl AsRef<str>) -> PathBuf {
     let service = service.as_ref();
-    service_socket_candidates(service)
-        .into_iter()
-        .find(|path| socket_is_connectable(path))
-        .unwrap_or_else(|| AppPaths::for_app(service).mesh_socket().clone())
+    select_connectable_socket(
+        service_socket_candidates(service),
+        AppPaths::for_app(service).mesh_socket().clone(),
+    )
 }
 
-/// True when `path` is a stream socket a client can connect to right now.
+fn select_connectable_socket(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathBuf {
+    candidates
+        .into_iter()
+        .find(|path| socket_is_connectable(path))
+        .unwrap_or(fallback)
+}
+
+#[cfg(unix)]
+fn seqpacket_is_connectable(path: &std::path::Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&0) || bytes.len() >= 108 {
+        return false;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = *src as libc::c_char;
+    }
+    let len = (std::mem::size_of_val(&addr.sun_family) + bytes.len() + 1) as libc::socklen_t;
+    unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            len,
+        ) == 0
+    }
+}
+
+#[cfg(not(unix))]
+fn seqpacket_is_connectable(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// True when `path` is a socket (`.cbor` seqpacket or stream) a client can connect to right now.
 fn socket_is_connectable(path: &std::path::Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
+    if path.extension().and_then(|ext| ext.to_str()) == Some("cbor") {
+        seqpacket_is_connectable(path)
+    } else {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
 }
 
 /// Resolve the base directory that contains app home directories.
@@ -452,5 +530,48 @@ mod tests {
         let base =
             home_base_with_env_and_context(|_| None, || Some(PathBuf::from("/workspace")), 1000);
         assert_eq!(base, PathBuf::from("/workspace/mesh/home"));
+    }
+
+    #[test]
+    fn select_connectable_socket_prefers_cbor_seqpacket_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbor_path = dir.path().join("mesh.sock.cbor");
+        let stream_path = dir.path().join("mesh.sock");
+        let fallback_path = dir.path().join("fallback.sock");
+
+        // Stale non-socket `.cbor` file should be skipped in favor of live stream socket.
+        std::fs::write(&cbor_path, "stale").unwrap();
+        let _stream_listener = std::os::unix::net::UnixListener::bind(&stream_path).unwrap();
+        assert_eq!(
+            select_connectable_socket(
+                vec![cbor_path.clone(), stream_path.clone()],
+                fallback_path.clone()
+            ),
+            stream_path
+        );
+
+        // Live `.cbor` seqpacket listener wins over live stream socket.
+        std::fs::remove_file(&cbor_path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _seq_listener = rt.block_on(async {
+            crate::seqpacket::UnixSeqpacketListener::bind(&cbor_path).unwrap()
+        });
+        assert_eq!(
+            select_connectable_socket(
+                vec![cbor_path.clone(), stream_path],
+                fallback_path.clone()
+            ),
+            cbor_path
+        );
+
+        // Absent sockets return the caller fallback path.
+        let missing = dir.path().join("missing.sock");
+        assert_eq!(
+            select_connectable_socket(vec![missing], fallback_path.clone()),
+            fallback_path
+        );
     }
 }

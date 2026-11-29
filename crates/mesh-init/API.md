@@ -2,8 +2,9 @@
 
 Transport, framing, JSON-RPC, tagged-CBOR, and descriptor-passing rules are
 shared in [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init
-exposes the legacy stream endpoint at `/run/mesh/mesh-init/mesh.sock` and its
-tagged-CBOR seqpacket endpoint at `/run/mesh/mesh-init/mesh.sock.cbor`.
+exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
+`/run/mesh/mesh-init/mesh.sock.cbor` and a JSON-RPC 2.0 stream compatibility
+endpoint at `/run/mesh/mesh-init/mesh.sock`.
 
 Field tags are stable wire identities. The generated public catalog is
 `resources/tools.json`; regenerate it and `src/api.rs` after changing this
@@ -38,6 +39,7 @@ with the idle-freeze and pressure work:
 | 1 | `name` | `string` | |
 | 2 | `args` | `array` | |
 | 3 | `env` | `object` | |
+| 4 | `context` | `object` | Optional activation context metadata. |
 
 ## 3. `stop` — Gracefully terminate or signal a running service
 
@@ -191,3 +193,68 @@ silently substitute the control client's home.
 | 1 | `name` | `string` | |
 | 2 | `kind` | `string` | |
 | 3 | `target_pid` | `u32` | |
+
+## 18. `pivot` — Replace the mesh-init process with another program
+
+Replaces the running `mesh-init` process in place via `execve(2)` while
+preserving its PID (including PID 1). When `command` and `root` are omitted,
+`mesh-init` re-execs itself using its original absolute `argv[0]` when valid so
+symlink upgrades (such as `/opt/ssh-mesh/bin/mesh-init`) load the new binary.
+When `root` is set, `command` must be an absolute path inside the new root
+(symlinks are resolved inside `root`), and `mesh-init` automatically selects
+initrd `switch_root` (`MS_MOVE` + safe initramfs cleanup) or post-initrd
+`pivot_root` unless overridden by `root_mode`.
+
+When `mesh-init` runs as root, `pivot` requires root (`0`) or the configured
+system UID (`MESH_SYSTEM_UID`, default `1000`); when unprivileged, it allows
+the daemon's own UID or root. `stop_services` defaults to `true`.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `command` | `string` | Optional executable path (required when `root` is set). |
+| 2 | `args` | `array` | Optional argument list; defaults to original args on self re-exec. |
+| 3 | `env` | `object` | Optional environment variable overrides. |
+| 4 | `stop_services` | `bool` | Stop managed services before `execve`; defaults to `true`. |
+| 5 | `root` | `string` | Optional new root directory to switch into before `execve`. |
+| 6 | `root_mode` | `string` | Root switch mode: `auto` (default), `switch_root`, or `pivot_root`. |
+| 7 | `old_root` | `string` | Optional directory inside `root` for `pivot_root(new_root, old_root)`. |
+| 8 | `move_mounts` | `bool` | Move `/dev`, `/sys`, `/run`, `/proc` into `root` when unmounted; defaults to `true`. |
+
+### Response (JSON object; untagged)
+
+Returns `command` (resolved command path), `args`, `pid`, and `stop_services`.
+When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
+`pivot_root`), `move_mounts`, and optional `old_root`.
+
+## 19. `prepare_activation` — Queue activation context for the next socket-activated connection
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `name` | `string` | Service name to receive the queued activation context. |
+| 2 | `context` | `object` | Activation context metadata. |
+
+## 20. `terminal_resize` — Resize an active terminal session started via `start_terminal`
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `terminal_id` | `string` | Terminal session identifier returned by `start_terminal`. |
+| 2 | `col_width` | `u32` | Terminal width in columns. |
+| 3 | `row_height` | `u32` | Terminal height in rows. |
+| 4 | `pix_width` | `u32` | Terminal width in pixels. |
+| 5 | `pix_height` | `u32` | Terminal height in pixels. |
+
+## 21. `terminal_command` — Send a control command to an active terminal session
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `terminal_id` | `string` | Terminal session identifier returned by `start_terminal`. |
+| 2 | `command` | `string` | Control command (`close`, `hup`, or `signal`). |
+| 3 | `data` | `object` | Optional command payload (for example `{"signal": 15}`). |

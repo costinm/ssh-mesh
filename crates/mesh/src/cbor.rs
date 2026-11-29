@@ -9,11 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use minicbor::{Decoder, Encoder, data::Type};
 use serde_json::{Map, Number, Value};
 
-use crate::mux::{MESH_META_RPC, decode_frame};
 use crate::tagged::{NameOrTag, TaggedRecord};
 
-pub const STREAM_TYPE: [u8; 4] = MESH_META_RPC.0;
-pub const STREAM_HEADER_LEN: usize = 8;
 pub const MAX_RECORD_LEN: usize = 64 * 1024;
 /// Firmware UART/BLE control records are deliberately bounded below 4 KiB.
 /// This matches `fw/esp32/rust` and leaves `0xff * 4000 || 0x0000` available
@@ -471,27 +468,6 @@ fn rename_payload(value: Value, method: Option<&str>, catalog: &Catalog) -> Resu
     Ok(Value::Object(payload))
 }
 
-/// Add the stream-only length/type envelope. Radio payloads use CBOR directly.
-pub fn encode_stream_frame(cbor: &[u8]) -> Result<Vec<u8>> {
-    let len = STREAM_TYPE.len() + cbor.len();
-    if len > MAX_RECORD_LEN {
-        bail!("stream frame exceeds {MAX_RECORD_LEN} bytes");
-    }
-    Ok(crate::mux::build_frame(MESH_META_RPC, cbor))
-}
-
-/// Return the CBOR payload from one complete stream frame.
-pub fn decode_stream_frame(frame: &[u8]) -> Result<&[u8]> {
-    let (meta, payload) = decode_frame(frame)?;
-    if frame.len() - 4 > MAX_RECORD_LEN {
-        bail!("stream frame exceeds {MAX_RECORD_LEN} bytes");
-    }
-    if meta != MESH_META_RPC {
-        bail!("not a mesh CBOR stream frame");
-    }
-    Ok(payload)
-}
-
 fn flatten(value: &Value) -> Result<Map<String, Value>> {
     let source = value
         .as_object()
@@ -754,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn jsonrpc_is_flattened_and_stream_framed() {
+    fn jsonrpc_is_flattened() {
         let input =
             json!({"jsonrpc":"2.0","id":7,"method":"wifi.status","params":{"iface":"wlan0"}});
         let cbor = encode_json(&input, &Catalog::default()).unwrap();
@@ -762,8 +738,6 @@ mod tests {
             decode_json(&cbor, &Catalog::default()).unwrap(),
             json!({"id":7,"method":"wifi.status","payload":{"iface":"wlan0"}})
         );
-        let frame = encode_stream_frame(&cbor).unwrap();
-        assert_eq!(decode_stream_frame(&frame).unwrap(), cbor.as_slice());
     }
 
     #[test]

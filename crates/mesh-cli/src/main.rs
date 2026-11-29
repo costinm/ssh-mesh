@@ -487,32 +487,44 @@ async fn rpc_destination(cli: &Cli, catalog_destination: &str) -> Result<()> {
     // CLI invocations are request/reply exchanges. One-way events are emitted
     // by service code, not fabricated by a command-line client.
     record.id = Some(Value::from(1_u64));
-    let format = DestinationFormat::from_cli(
-        cli.rpc_format.as_deref(),
-        &cli.destination,
-        matches!(
-            (&record.component, &record.method),
-            (
-                mesh::tagged::NameOrTag::Tag(_),
-                mesh::tagged::NameOrTag::Tag(_)
-            )
-        ),
-    )?;
-    if cli.destination.starts_with("http://") || cli.destination.starts_with("https://") {
+    let has_numeric_tags = matches!(
+        (&record.component, &record.method),
+        (
+            mesh::tagged::NameOrTag::Tag(_),
+            mesh::tagged::NameOrTag::Tag(_)
+        )
+    );
+    let mut destination = cli.destination.clone();
+    // When logical service resolution selected `.cbor` by default but no catalog
+    // with numeric tags is installed, fall back to a live stream `mesh.sock`
+    // beside it so JSON-RPC keeps working.
+    if catalog_destination != destination
+        && destination.ends_with(".cbor")
+        && cli.rpc_format.is_none()
+        && !has_numeric_tags
+        && let Some(stream_url) = destination.strip_suffix(".cbor")
+        && let Some(stream_path) = unix_path(stream_url)
+        && std::os::unix::net::UnixStream::connect(stream_path).is_ok()
+    {
+        destination = stream_url.to_owned();
+    }
+    let format =
+        DestinationFormat::from_cli(cli.rpc_format.as_deref(), &destination, has_numeric_tags)?;
+    if destination.starts_with("http://") || destination.starts_with("https://") {
         if format != DestinationFormat::JsonRpc {
             anyhow::bail!("HTTP RPC currently uses JSON-RPC encoding")
         }
         timeout(
             Duration::from_secs(cli.timeout_sec),
-            rpc_http(&cli.destination, &record, catalog.as_deref()),
+            rpc_http(&destination, &record, catalog.as_deref()),
         )
         .await
         .context("mesh HTTP RPC timed out")??;
         return Ok(());
     }
     if format == DestinationFormat::Cbor
-        && let Some(path) = unix_path(&cli.destination)
-        && cli.destination.ends_with(".cbor")
+        && let Some(path) = unix_path(&destination)
+        && destination.ends_with(".cbor")
     {
         timeout(
             Duration::from_secs(cli.timeout_sec),
@@ -522,7 +534,7 @@ async fn rpc_destination(cli: &Cli, catalog_destination: &str) -> Result<()> {
         .context("mesh RPC timed out")??;
         return Ok(());
     }
-    let stream = connect_rpc(&cli.destination).await?;
+    let stream = connect_rpc(&destination).await?;
     timeout(
         Duration::from_secs(cli.timeout_sec),
         rpc(stream, record, catalog.as_deref(), format),

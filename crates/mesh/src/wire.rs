@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::cbor::{MAX_RECORD_LEN, decode_record, decode_stream_frame, encode_record};
+use crate::cbor::{MAX_RECORD_LEN, decode_record, encode_record};
 use crate::message::{TextRecord, format_text_response, quote_text_value};
 use crate::tagged::{
     RecordKind, TaggedCatalog, TaggedRecord, record_from_json, record_from_value_translated,
@@ -262,9 +262,9 @@ fn probe_cbor_map_end(buf: &[u8]) -> Result<Option<usize>> {
     }
 }
 
-/// Read the raw CBOR bytes of one self-delimiting (or legacy 4-byte length-framed)
-/// CBOR map header from an async byte stream without consuming trailing body bytes.
-/// Returns `Ok(None)` on clean EOF before the first byte.
+/// Read the raw CBOR bytes of one self-delimiting CBOR map header from an async byte
+/// stream without consuming trailing body bytes. Returns `Ok(None)` on clean EOF before
+/// the first byte.
 pub async fn read_cbor_header_bytes<S>(stream: &mut S) -> Result<Option<Vec<u8>>>
 where
     S: AsyncRead + Unpin,
@@ -274,25 +274,6 @@ where
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error.into()),
-    }
-    if first[0] == 0 {
-        let mut rest = [0_u8; 3];
-        stream
-            .read_exact(&mut rest)
-            .await
-            .context("truncated tagged-CBOR stream frame header")?;
-        let header = [first[0], rest[0], rest[1], rest[2]];
-        let body_len = u32::from_be_bytes(header) as usize;
-        if !(4..=MAX_RECORD_LEN).contains(&body_len) {
-            bail!("invalid tagged-CBOR stream frame length {body_len}");
-        }
-        let mut frame = vec![0_u8; body_len + header.len()];
-        frame[..4].copy_from_slice(&header);
-        stream
-            .read_exact(&mut frame[4..])
-            .await
-            .context("truncated tagged-CBOR stream frame")?;
-        return Ok(Some(decode_stream_frame(&frame)?.to_vec()));
     }
     if (first[0] >> 5) != 5 {
         bail!(
@@ -324,23 +305,6 @@ pub fn read_cbor_header_bytes_sync<R: Read>(reader: &mut R) -> Result<Option<Vec
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    if first[0] == 0 {
-        let mut rest = [0_u8; 3];
-        reader
-            .read_exact(&mut rest)
-            .context("truncated tagged-CBOR stream frame header")?;
-        let header = [first[0], rest[0], rest[1], rest[2]];
-        let body_len = u32::from_be_bytes(header) as usize;
-        if !(4..=MAX_RECORD_LEN).contains(&body_len) {
-            bail!("invalid tagged-CBOR stream frame length {body_len}");
-        }
-        let mut frame = vec![0_u8; body_len + header.len()];
-        frame[..4].copy_from_slice(&header);
-        reader
-            .read_exact(&mut frame[4..])
-            .context("truncated tagged-CBOR stream frame")?;
-        return Ok(Some(decode_stream_frame(&frame)?.to_vec()));
-    }
     if (first[0] >> 5) != 5 {
         bail!(
             "invalid self-delimiting tagged-CBOR stream byte 0x{:02x}",
@@ -362,9 +326,8 @@ pub fn read_cbor_header_bytes_sync<R: Read>(reader: &mut R) -> Result<Option<Vec
     }
 }
 
-/// Read one self-delimiting (or legacy 4-byte length-framed) tagged-CBOR record.
-/// A clean EOF before the first byte is normal; a partial frame/record is an
-/// error rather than a desynchronization.
+/// Read one self-delimiting tagged-CBOR record. A clean EOF before the first byte is
+/// normal; a partial record is an error rather than a desynchronization.
 pub async fn read_cbor_record<S>(stream: &mut S) -> Result<Option<TaggedRecord>>
 where
     S: AsyncRead + Unpin,

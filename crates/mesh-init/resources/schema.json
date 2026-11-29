@@ -26,6 +26,11 @@
           "x-protobuf-index": 2,
           "x-protobuf-type": "array"
         },
+        "context": {
+          "type": "object",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "object"
+        },
         "env": {
           "type": "object",
           "x-protobuf-index": 3,
@@ -361,6 +366,148 @@
       "type": "object",
       "x-component-index": 3,
       "x-method-index": 17
+    },
+    {
+      "properties": {
+        "args": {
+          "type": "array",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "array"
+        },
+        "command": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "env": {
+          "type": "object",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.pivot"
+        },
+        "move_mounts": {
+          "type": "boolean",
+          "x-protobuf-index": 8,
+          "x-protobuf-type": "bool"
+        },
+        "old_root": {
+          "type": "string",
+          "x-protobuf-index": 7,
+          "x-protobuf-type": "string"
+        },
+        "root": {
+          "type": "string",
+          "x-protobuf-index": 5,
+          "x-protobuf-type": "string"
+        },
+        "root_mode": {
+          "type": "string",
+          "x-protobuf-index": 6,
+          "x-protobuf-type": "string"
+        },
+        "stop_services": {
+          "type": "boolean",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "bool"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 18
+    },
+    {
+      "properties": {
+        "context": {
+          "type": "object",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.prepare_activation"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 19
+    },
+    {
+      "properties": {
+        "col_width": {
+          "type": "integer",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "u32"
+        },
+        "method": {
+          "const": "mesh-init.terminal_resize"
+        },
+        "pix_height": {
+          "type": "integer",
+          "x-protobuf-index": 5,
+          "x-protobuf-type": "u32"
+        },
+        "pix_width": {
+          "type": "integer",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "u32"
+        },
+        "row_height": {
+          "type": "integer",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "u32"
+        },
+        "terminal_id": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 20
+    },
+    {
+      "properties": {
+        "command": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        },
+        "data": {
+          "type": "object",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.terminal_command"
+        },
+        "terminal_id": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 21
     }
   ]
 }

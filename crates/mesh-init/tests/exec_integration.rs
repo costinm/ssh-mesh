@@ -1,0 +1,571 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child present").id()
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child present")
+    }
+
+    fn take(&mut self) -> Child {
+        self.0.take().expect("child present")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn mesh_init_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mesh-init"))
+}
+
+fn find_static_busybox() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/opt/busybox/bin/busybox"),
+        PathBuf::from("/bin/busybox"),
+        PathBuf::from("/usr/bin/busybox"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home).join("opt/ssh-mesh-dev/nix/runtime-deps/opt/busybox/bin/busybox"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn_daemon(
+    bin: &Path,
+    base: &Path,
+    sock: &Path,
+    config_dir: &Path,
+    log_dir: &Path,
+    extra_args: &[&str],
+) -> ChildGuard {
+    let child = Command::new(bin)
+        .args(extra_args)
+        .env("MESH_INIT_DIR", config_dir)
+        .env("MESH_INIT_SOCK", sock)
+        .env("MESH_LOG_DIR", log_dir)
+        .env("MESH_HOME_BASE", base.join("homes"))
+        .env("MESH_RUN_BASE", base.join("run"))
+        .env("MESH_INIT_FALLBACK_DIR", "")
+        .env("MESH_INIT_DEFAULTS_DIR", "")
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mesh-init");
+    ChildGuard::new(child)
+}
+
+fn rpc_call(sock: &Path, req: &Value) -> Value {
+    let mut stream = UnixStream::connect(sock).expect("connect control sock");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = format!("{req}\n");
+    stream.write_all(payload.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("invalid JSON {line:?}: {e}"))
+}
+
+fn wait_for_control_ready(sock: &Path, child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(status) = child.child_mut().try_wait().unwrap() {
+            panic!("mesh-init exited prematurely with {status}");
+        }
+        if sock.exists() && let Ok(mut stream) = UnixStream::connect(sock) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"mesh-init.status","params":{}});
+            if stream.write_all(format!("{req}\n").as_bytes()).is_ok() {
+                let mut line = String::new();
+                if BufReader::new(stream).read_line(&mut line).is_ok()
+                    && let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                    && val.get("result").is_some()
+                    && val.get("error").is_none()
+                {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for control socket {}", sock.display());
+}
+
+fn wait_child_output(
+    mut guard: ChildGuard,
+    timeout: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    let mut child = guard.take();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let out_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout_pipe.read_to_string(&mut s);
+        s
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr_pipe.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for child exit after {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = out_handle.join().unwrap();
+    let stderr = err_handle.join().unwrap();
+    (status, stdout, stderr)
+}
+
+fn write_sleep_service(config_dir: &Path, home_dir: &Path) {
+    std::fs::create_dir_all(home_dir).unwrap();
+    let sleep_bin = if Path::new("/bin/sleep").exists() {
+        "/bin/sleep"
+    } else {
+        "/usr/bin/sleep"
+    };
+    let toml = format!(
+        "[Service]\nExecStart = \"{sleep_bin} 60\"\nType = \"exec\"\n\n[Environment]\nHOME = {:?}\n",
+        home_dir.to_string_lossy()
+    );
+    std::fs::write(config_dir.join("sleeper.toml"), toml).unwrap();
+}
+
+#[test]
+fn exec_preserves_pid_stops_services_restores_stdio_closes_fds_and_resets_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let config_dir = base.join("etc");
+    let log_dir = base.join("logs");
+    let sock = base.join("mesh.sock");
+    let seq_sock = base.join("mesh.sock.cbor");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    write_sleep_service(&config_dir, &base.join("homes/sleeper"));
+
+    let mut child = spawn_daemon(&mesh_init_bin(), base, &sock, &config_dir, &log_dir, &[]);
+    let expected_pid = child.id();
+    wait_for_control_ready(&sock, &mut child);
+
+    let status_reply = rpc_call(
+        &sock,
+        &json!({"jsonrpc":"2.0","id":2,"method":"mesh-init.status","params":{"name":"sleeper"}}),
+    );
+    let sleeper_pid = status_reply
+        .pointer("/result/pid")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("expected sleeper pid in {status_reply:?}")) as i32;
+
+    let script = concat!(
+        "echo PID=$$;",
+        "echo CUSTOM=$MESH_EXEC_CUSTOM_VAR;",
+        "echo ARGS=$1:$2;",
+        "grep -E '^(SigBlk|SigIgn):' /proc/$$/status;",
+        "i=3; leaked=''; ",
+        "while [ $i -lt 128 ]; do ",
+        "  if [ -e \"/proc/$$/fd/$i\" ]; then ",
+        "    leaked=\"$leaked $i->$(readlink /proc/$$/fd/$i 2>/dev/null || echo ?)\"; ",
+        "  fi; ",
+        "  i=$((i+1)); ",
+        "done; ",
+        "echo LEAKED=$leaked"
+    );
+
+    let reply = rpc_call(
+        &sock,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "mesh-init.pivot",
+            "params": {
+                "command": "/bin/sh",
+                "args": ["-c", script, "init-sh", "arg-one", "arg-two"],
+                "env": {"MESH_EXEC_CUSTOM_VAR": "preserved-value"}
+            }
+        }),
+    );
+    assert!(reply.get("error").is_none(), "{reply:?}");
+    assert_eq!(reply.pointer("/result/pid"), Some(&json!(expected_pid)));
+    assert_eq!(reply.pointer("/result/stop_services"), Some(&json!(true)));
+
+    let (exit_status, stdout, stderr) = wait_child_output(child, Duration::from_secs(15));
+    assert!(
+        exit_status.success(),
+        "exit={exit_status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("PID={expected_pid}\n")),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("CUSTOM=preserved-value\n"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("ARGS=arg-one:arg-two\n"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("SigBlk:\t0000000000000000\n"),
+        "expected unblocked signals in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("SigIgn:\t0000000000000000\n"),
+        "expected un-ignored signals (including SIGPIPE) in stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("LEAKED=\n"), "unexpected open FDs:\n{stdout}");
+    assert!(!sock.exists(), "control socket should be removed before exec");
+    assert!(
+        !seq_sock.exists(),
+        "seqpacket socket should be removed before exec"
+    );
+    assert!(
+        !Path::new(&format!("/proc/{sleeper_pid}")).exists(),
+        "sleeper service {sleeper_pid} should have been stopped before exec"
+    );
+}
+
+#[test]
+fn exec_with_stop_services_false_keeps_managed_service_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let config_dir = base.join("etc");
+    let log_dir = base.join("logs");
+    let sock = base.join("mesh.sock");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    write_sleep_service(&config_dir, &base.join("homes/sleeper"));
+
+    let mut child = spawn_daemon(&mesh_init_bin(), base, &sock, &config_dir, &log_dir, &[]);
+    let expected_pid = child.id();
+    wait_for_control_ready(&sock, &mut child);
+
+    let status_reply = rpc_call(
+        &sock,
+        &json!({"jsonrpc":"2.0","id":2,"method":"mesh-init.status","params":{"name":"sleeper"}}),
+    );
+    let sleeper_pid = status_reply
+        .pointer("/result/pid")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("expected sleeper pid in {status_reply:?}")) as i32;
+
+    let reply = rpc_call(
+        &sock,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "mesh-init.pivot",
+            "params": {
+                "command": "/bin/sh",
+                "args": ["-c", "echo KEPT_PID=$$"],
+                "stop_services": false
+            }
+        }),
+    );
+    assert!(reply.get("error").is_none(), "{reply:?}");
+    assert_eq!(reply.pointer("/result/stop_services"), Some(&json!(false)));
+
+    let (exit_status, stdout, stderr) = wait_child_output(child, Duration::from_secs(10));
+    assert!(
+        exit_status.success(),
+        "exit={exit_status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("KEPT_PID={expected_pid}\n")),
+        "stdout:\n{stdout}"
+    );
+
+    let alive = unsafe { libc::kill(sleeper_pid, 0) } == 0;
+    // Clean up the background sleeper process in the test regardless of assertion result.
+    unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+    assert!(
+        alive,
+        "sleeper service {sleeper_pid} should still be alive when stop_services=false"
+    );
+}
+
+#[test]
+fn exec_without_command_reexecs_via_upgraded_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let config_dir = base.join("etc");
+    let log_dir = base.join("logs");
+    let sock = base.join("mesh.sock");
+    let bin_dir = base.join("current");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let symlink_path = bin_dir.join("mesh-init");
+    symlink(mesh_init_bin(), &symlink_path).unwrap();
+
+    let mut child = spawn_daemon(&symlink_path, base, &sock, &config_dir, &log_dir, &[]);
+    let expected_pid = child.id();
+    wait_for_control_ready(&sock, &mut child);
+
+    let v2_script = base.join("mesh-init-v2");
+    std::fs::write(&v2_script, "#!/bin/sh\necho UPGRADED pid=$$\n").unwrap();
+    std::fs::set_permissions(&v2_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Atomically swap the symlink target to the upgraded executable before triggering exec.
+    let staged_link = bin_dir.join("mesh-init.new");
+    symlink(&v2_script, &staged_link).unwrap();
+    std::fs::rename(&staged_link, &symlink_path).unwrap();
+
+    let reply = rpc_call(
+        &sock,
+        &json!({"jsonrpc":"2.0","id":2,"method":"mesh-init.pivot","params":{}}),
+    );
+    assert!(reply.get("error").is_none(), "{reply:?}");
+    assert_eq!(
+        reply.pointer("/result/command"),
+        Some(&json!(symlink_path.to_string_lossy()))
+    );
+
+    let (exit_status, stdout, stderr) = wait_child_output(child, Duration::from_secs(10));
+    assert!(
+        exit_status.success(),
+        "exit={exit_status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("UPGRADED pid={expected_pid}\n")),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn exec_pivot_root_inside_unshare_auto_detects_and_switches_root() {
+    let Some(busybox) = find_static_busybox() else {
+        eprintln!("skipping pivot_root integration test: no static busybox available");
+        return;
+    };
+    let probe = Command::new("unshare").args(["-rm", "/bin/true"]).output();
+    if !matches!(probe, Ok(ref out) if out.status.success()) {
+        eprintln!("skipping pivot_root integration test: unshare -rm unavailable");
+        return;
+    }
+
+    for with_old_root in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let config_dir = base.join("etc");
+        let log_dir = base.join("logs");
+        let sock = base.join("mesh.sock");
+        let new_root = base.join("newroot");
+        let host_marker = base.join("host-only-marker");
+
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(new_root.join("bin")).unwrap();
+        std::fs::create_dir_all(new_root.join("sbin")).unwrap();
+        std::fs::create_dir_all(new_root.join("etc")).unwrap();
+        if with_old_root {
+            std::fs::create_dir_all(new_root.join("oldroot")).unwrap();
+        }
+        std::fs::write(&host_marker, "host-secret\n").unwrap();
+        std::fs::write(new_root.join("etc/new-root-marker"), "new-root-ok\n").unwrap();
+
+        std::fs::copy(&busybox, new_root.join("bin/busybox")).unwrap();
+        std::fs::set_permissions(
+            new_root.join("bin/busybox"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("/bin/busybox", new_root.join("bin/sh")).unwrap();
+        // Root-relative absolute symlink exercises resolve_in_root during validation,
+        // while keeping argv[0] ending in "sh" so busybox invokes its shell applet.
+        symlink("/bin/sh", new_root.join("sbin/sh")).unwrap();
+
+        let child = Command::new("unshare")
+            .arg("-rm")
+            .arg(mesh_init_bin())
+            .env("MESH_INIT_DIR", &config_dir)
+            .env("MESH_INIT_SOCK", &sock)
+            .env("MESH_LOG_DIR", &log_dir)
+            .env("MESH_HOME_BASE", base.join("homes"))
+            .env("MESH_RUN_BASE", base.join("run"))
+            .env("MESH_SYSTEM_UID", "none")
+            .env("MESH_INIT_FALLBACK_DIR", "")
+            .env("MESH_INIT_DEFAULTS_DIR", "")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unshare -rm mesh-init");
+
+        let mut child = ChildGuard::new(child);
+        let expected_pid = child.id();
+        wait_for_control_ready(&sock, &mut child);
+
+        let host_marker_str = host_marker.to_string_lossy();
+        let script = if with_old_root {
+            format!(
+                "/bin/busybox test -f /etc/new-root-marker && \
+                 /bin/busybox test ! -e {host_marker_str} && \
+                 /bin/busybox test -f /oldroot{host_marker_str} && \
+                 echo PIVOT_OLD_OK pid=$$"
+            )
+        } else {
+            format!(
+                "/bin/busybox test -f /etc/new-root-marker && \
+                 /bin/busybox test ! -e {host_marker_str} && \
+                 echo PIVOT_OK pid=$$"
+            )
+        };
+
+        let mut params = json!({
+            "command": "/sbin/sh",
+            "args": ["-c", script],
+            "root": new_root.to_string_lossy(),
+            "root_mode": "auto"
+        });
+        if with_old_root {
+            params["old_root"] = json!("/oldroot");
+        }
+
+        let reply = rpc_call(
+            &sock,
+            &json!({"jsonrpc":"2.0","id":2,"method":"mesh-init.pivot","params":params}),
+        );
+        assert!(reply.get("error").is_none(), "{reply:?}");
+        assert_eq!(
+            reply.pointer("/result/root_mode"),
+            Some(&json!("pivot_root")),
+            "{reply:?}"
+        );
+        assert_eq!(reply.pointer("/result/pid"), Some(&json!(expected_pid)));
+        if with_old_root {
+            assert_eq!(
+                reply.pointer("/result/old_root"),
+                Some(&json!("/oldroot"))
+            );
+        }
+
+        let (exit_status, stdout, stderr) = wait_child_output(child, Duration::from_secs(10));
+        assert!(
+            exit_status.success(),
+            "with_old_root={with_old_root} exit={exit_status:?}\nstdout={stdout}\nstderr={stderr}"
+        );
+        let expected_marker = if with_old_root {
+            format!("PIVOT_OLD_OK pid={expected_pid}\n")
+        } else {
+            format!("PIVOT_OK pid={expected_pid}\n")
+        };
+        assert!(
+            stdout.contains(&expected_marker),
+            "with_old_root={with_old_root} stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn pivot_via_dynamic_schema_tagged_cbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let config_dir = base.join("etc");
+    let log_dir = base.join("logs");
+    let sock = base.join("mesh.sock");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    let mut child = spawn_daemon(&mesh_init_bin(), base, &sock, &config_dir, &log_dir, &[]);
+    let expected_pid = child.id();
+    wait_for_control_ready(&sock, &mut child);
+
+    let seq_sock = base.join("mesh.sock.cbor");
+    let tools_json: Value =
+        serde_json::from_str(include_str!("../resources/tools.json")).expect("valid tools.json");
+    let catalog = mesh::tagged::TaggedCatalog::from_tools_json(&tools_json).expect("valid catalog");
+    let mut record = catalog
+        .parse_argv(
+            "mesh-init.pivot",
+            &[
+                "command=/bin/sh".to_owned(),
+                r#"args=["-c","echo CBOR_PIVOT pid=$$ var=$PIVOT_CBOR_VAR"]"#.to_owned(),
+                r#"env={"PIVOT_CBOR_VAR":"dynamic-schema"}"#.to_owned(),
+                "stop_services=false".to_owned(),
+            ],
+        )
+        .expect("parse_argv mesh-init.pivot");
+    record.id = Some(json!(99));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match mesh::seqpacket::UnixSeqpacket::connect(&seq_sock).await {
+                Ok(stream) => break stream,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("connect seqpacket sock {}: {err}", seq_sock.display()),
+            }
+        };
+        stream
+            .send_cbor_record(&record, &[])
+            .await
+            .expect("send cbor record");
+        let (reply, fds) = stream
+            .recv_cbor_record()
+            .await
+            .expect("recv cbor record")
+            .expect("reply present");
+        assert!(fds.is_empty(), "expected no returned fds");
+        reply
+    });
+
+    assert_eq!(reply.id, Some(json!(99)));
+    let result = reply.result.expect("cbor reply result");
+    assert_eq!(result.get("success"), Some(&json!(true)), "{result:?}");
+    assert_eq!(result.pointer("/data/command"), Some(&json!("/bin/sh")));
+    assert_eq!(result.pointer("/data/pid"), Some(&json!(expected_pid)));
+    assert_eq!(result.pointer("/data/stop_services"), Some(&json!(false)));
+
+    let (exit_status, stdout, stderr) = wait_child_output(child, Duration::from_secs(10));
+    assert!(
+        exit_status.success(),
+        "exit={exit_status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("CBOR_PIVOT pid={expected_pid} var=dynamic-schema\n")),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

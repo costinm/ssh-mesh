@@ -55,6 +55,7 @@ struct Args {
 // handle cgroups, etc. It is also using /home
 
 fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
     let args = Args::parse();
     // Operator commands keep their preview/help output on the invoking terminal.
     let operator_command = args
@@ -78,7 +79,7 @@ fn main() -> Result<()> {
             }
         }
     };
-    let _capture = logging
+    let capture = logging
         .as_ref()
         .and_then(|logging| match logging.capture() {
             Ok(guard) => guard,
@@ -91,20 +92,38 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|logging| logging.access)
         .unwrap_or_default();
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(async_main(args, access)));
-    if let Err(error) = &result {
-        // Report while capture is alive; Rust's Termination report runs after
-        // local guards have dropped and the original descriptors are restored.
-        eprintln!("mesh-init: {error:#}");
+        .build()?;
+    let result = runtime.block_on(async_main(args, raw_args.clone(), access));
+    match result {
+        Ok(Some(plan)) => {
+            runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+            drop(capture);
+            mesh_init::exec::execute_plan(&plan, &raw_args)?;
+            Ok(())
+        }
+        Ok(None) => {
+            runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+            drop(capture);
+            Ok(())
+        }
+        Err(error) => {
+            // Report while capture is alive; Rust's Termination report runs after
+            // local guards have dropped and the original descriptors are restored.
+            eprintln!("mesh-init: {error:#}");
+            runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+            drop(capture);
+            Err(error)
+        }
     }
-    result
 }
 
-async fn async_main(args: Args, access: mesh::logging::LogFileAccess) -> Result<()> {
+async fn async_main(
+    args: Args,
+    self_argv: Vec<String>,
+    access: mesh::logging::LogFileAccess,
+) -> Result<Option<mesh_init::exec::ExecPlan>> {
     let (_log_buffer, _trace_guard) = mesh::local_trace::init_with_log_access("mesh-init", access);
 
     let socket_path = get_socket_path();
@@ -119,10 +138,11 @@ async fn async_main(args: Args, access: mesh::logging::LogFileAccess) -> Result<
     if let Some(command) = &command
         && command[0] == "seed"
     {
-        return seed_command(&command[1..], &config_dirs);
+        seed_command(&command[1..], &config_dirs)?;
+        return Ok(None);
     }
 
-    run(config_dirs, socket_path, command).await
+    run(config_dirs, socket_path, command, self_argv).await
 }
 
 /// Operator command: preview or copy newly shipped default configuration.
@@ -172,7 +192,8 @@ async fn run(
     config_dirs: Vec<String>,
     socket_path: String,
     command: Option<Vec<String>>,
-) -> Result<()> {
+    self_argv: Vec<String>,
+) -> Result<Option<mesh_init::exec::ExecPlan>> {
     // Collect systemd socket activation file descriptors before the daemon
     // creates its own listeners. This must happen before start_background_tasks.
     mesh_init::activation::collect_systemd_fds();
@@ -194,6 +215,7 @@ async fn run(
     );
 
     let daemon = Daemon::new(config);
+    daemon.set_self_argv(self_argv);
 
     if let Some(command) = command {
         // Container mode remains a full supervisor. Configured services and
@@ -249,9 +271,11 @@ async fn run(
             }
             result = &mut server_run => {
                 result?;
-                // A requested daemon shutdown also terminates the main child.
-                daemon.shutdown().await;
-                wait_for_service_exit(&daemon, app_name).await;
+                if !daemon.has_exec_target() {
+                    // A requested daemon shutdown also terminates the main child.
+                    daemon.shutdown().await;
+                    wait_for_service_exit(&daemon, app_name).await;
+                }
             }
             signal = termination_signal() => {
                 info!(signal = %signal?, "termination_signal_received");
@@ -300,7 +324,7 @@ async fn run(
         }
     }
 
-    Ok(())
+    Ok(daemon.take_exec_target())
 }
 
 /// Wait until configured oneshot `init-*` services have exited.

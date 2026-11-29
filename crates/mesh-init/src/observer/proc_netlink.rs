@@ -195,8 +195,13 @@ const NLCN_MSG_MCAST_INIT: NlcnMsgMcast = NlcnMsgMcast {
 };
 
 pub fn proc_nl_connect() -> Result<OwnedFd, nix::Error> {
-    let nl_sock =
-        unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM, libc::NETLINK_CONNECTOR) };
+    let nl_sock = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_CONNECTOR,
+        )
+    };
     if nl_sock < 0 {
         return Err(nix::Error::last());
     }

@@ -13,10 +13,9 @@ Local services normally expose an AF_UNIX socket. `SO_PEERCRED` authenticates
 the kernel-reported local peer identity. The socket pathname and authorization
 policy are service-specific.
 
-`SOCK_STREAM` supports JSON-RPC and structured text lines, using first byte
-in the connection to detect - '{' for JSON, ASCII letter for text.
-
-A 0x00 followed by 3 bytes length is also supported with binary content.
+`SOCK_STREAM` supports JSON-RPC and self-delimiting tagged-CBOR maps (or
+structured text where a service explicitly accepts it), selected by the first
+byte in the connection (`{` for JSON, CBOR map major type 5).
 
 `SOCK_SEQPACKET` is the programmatic local CBOR transport when an operation
 needs file descriptors. One complete tagged-CBOR record and its `SCM_RIGHTS`
@@ -60,9 +59,9 @@ adapted for unreliable/untrusted relays.
 Tagged-CBOR is the primary programmatic record encoding. Every API document's
 `mesh-api` blocks assign stable component, method, and field identifiers.
 Generated catalogs translate those identifiers to method and field names at
-service boundaries. Stream transports add a four-byte big-endian frame length;
-seqpacket transports preserve each encoded record as one packet and do not need
-an additional framing boundary.
+service boundaries. Stream transports carry self-delimiting tagged-CBOR maps
+directly without an extra length prefix; seqpacket transports preserve each
+encoded record as one packet.
 
 #### Envelope keys
 
@@ -171,11 +170,9 @@ announce one.
 
 ### Framing
 
-Transports that already have stream boundaries (QUIC-lite, SSH, HTTP/2) carry
-the header at the start of the stream with no extra framing. Transports that
-do not (a `SOCK_STREAM` socket) prefix the header with the four-byte length
-described under Tagged CBOR; a `SOCK_SEQPACKET` packet is exactly one header
-with no body.
+Transports carry the self-delimiting header directly at the start of the
+stream with no extra length prefix; a `SOCK_SEQPACKET` packet is one complete
+record with optional `SCM_RIGHTS` descriptors and no body.
 
 ### Registration
 

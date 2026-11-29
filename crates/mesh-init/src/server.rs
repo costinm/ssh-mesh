@@ -20,9 +20,7 @@ use crate::daemon::Daemon;
 use crate::protocol::{Request, Response};
 
 use mesh::tagged::{TaggedCatalog, TaggedRecord};
-use mesh::wire::{TaggedRecordHandler, response_ok, serve_cbor_session};
-
-// TODO: move CBOR related code to mesh - not specific to mesh-init
+use mesh::wire::response_ok;
 
 // ============================================================================
 // Control Server
@@ -82,15 +80,24 @@ impl ControlServer {
     /// Removes any stale socket file, binds, and accepts connections in a loop.
     /// Each connection is handled in a separate task.
     pub async fn run(&self) -> Result<()> {
-        // Refuse to steal a socket owned by a live daemon. A stale file left
+        let seqpacket_path = seqpacket_socket_path(&self.socket_path);
+        // Refuse to steal sockets owned by a live daemon. A stale socket left
         // behind by a crashed daemon never accepts connections, so only a
         // successful `status` round-trip blocks the re-bind.
-        if std::path::Path::new(&self.socket_path).exists()
-            && let Ok(Ok(_)) = tokio::time::timeout(
+        if (std::path::Path::new(&seqpacket_path).exists()
+            && tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                send_request(&self.socket_path, &Request::Status { name: None }),
+                probe_seqpacket_live(&seqpacket_path),
             )
             .await
+            .is_ok_and(|res| res.is_ok()))
+            || (std::path::Path::new(&self.socket_path).exists()
+                && tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    send_request(&self.socket_path, &Request::Status { name: None }),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok()))
         {
             return Err(anyhow::anyhow!(
                 "mesh-init control socket {} is owned by a live daemon",
@@ -156,7 +163,6 @@ impl ControlServer {
             )
         })?;
 
-        let seqpacket_path = seqpacket_socket_path(&self.socket_path);
         if let Err(error) = std::fs::remove_file(&seqpacket_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -176,9 +182,12 @@ impl ControlServer {
         std::fs::set_permissions(&seqpacket_path, seqpacket_perms)?;
         let seqpacket_daemon = self.daemon.clone();
         let seqpacket_slots = self.connection_slots.clone();
-        tokio::spawn(async move {
+        let seqpacket_task = tokio::spawn(async move {
             let mut shutdown_rx = seqpacket_daemon.shutdown_tx.subscribe();
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let stream = tokio::select! {
                     result = seqpacket_listener.accept() => match result {
                         Ok(stream) => stream,
@@ -216,6 +225,10 @@ impl ControlServer {
         let mut shutdown_rx = self.daemon.shutdown_tx.subscribe();
 
         loop {
+            if *shutdown_rx.borrow() {
+                info!("control_server_stopping");
+                break;
+            }
             let stream = tokio::select! {
                 res = listener.accept() => {
                     match res {
@@ -277,6 +290,7 @@ impl ControlServer {
                 drop(permit);
             });
         }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), seqpacket_task).await;
         Ok(())
     }
 }
@@ -304,7 +318,7 @@ async fn handle_seqpacket_connection(
             }
         };
         let response = match request {
-            Request::Shutdown => {
+            ControlRequest::Core(Request::Shutdown) => {
                 if !fds.is_empty() {
                     Response::err("shutdown does not accept passed file descriptors")
                 } else {
@@ -316,12 +330,28 @@ async fn handle_seqpacket_connection(
                     Response::ok()
                 }
             }
-            request @ (Request::StartTerminal { .. } | Request::RegisterNamespace { .. }) => {
+            ControlRequest::Pivot(req) => {
+                if !fds.is_empty() {
+                    Response::err("pivot does not accept passed file descriptors")
+                } else {
+                    let (response, scheduled) =
+                        schedule_and_spawn_pivot(&daemon, req, peer_uid, 50);
+                    if scheduled {
+                        let response = response_ok(id, serde_json::to_value(response)?);
+                        stream.send_cbor_record(&response, &[]).await?;
+                        break;
+                    }
+                    response
+                }
+            }
+            ControlRequest::Core(
+                request @ (Request::StartTerminal { .. } | Request::RegisterNamespace { .. }),
+            ) => {
                 daemon
                     .handle_request_with_fds(request, fds, peer_uid, peer_gid)
                     .await
             }
-            request => {
+            ControlRequest::Core(request) => {
                 if !fds.is_empty() {
                     Response::err("request does not accept passed file descriptors")
                 } else {
@@ -335,12 +365,11 @@ async fn handle_seqpacket_connection(
     Ok(())
 }
 
-/// Handle a single control connection.
+/// Handle a single JSON-RPC 2.0 stream control connection.
 ///
-/// Programmatic callers use a length-framed tagged-CBOR session when the first
-/// byte is zero (the high byte of the bounded frame length). The legacy line
-/// selector remains a deliberate JSON-RPC/text gateway for humans and old
-/// clients. A connection chooses once; it is never re-detected per request.
+/// Programmatic callers should prefer `mesh.sock.cbor` (`SOCK_SEQPACKET`,
+/// Tagged-CBOR with atomic `SCM_RIGHTS` descriptor passing); this stream
+/// endpoint retains JSON-RPC 2.0 JSONL compatibility.
 async fn handle_connection(
     stream: tokio::net::UnixStream,
     daemon: Arc<Daemon>,
@@ -348,17 +377,7 @@ async fn handle_connection(
     peer_gid: u32,
 ) -> Result<()> {
     let mut stream = stream;
-    if control_uses_tagged_cbor(&stream).await? {
-        let handler = CborControlHandler {
-            daemon,
-            peer_uid,
-            peer_gid,
-        };
-        return serve_cbor_session(&mut stream, &handler).await;
-    }
-
     let mut line = String::new();
-    let mut protocol = mesh::message::LineProtocolSession::new();
 
     loop {
         line.clear();
@@ -372,11 +391,10 @@ async fn handle_connection(
             continue;
         }
 
-        let normalized = normalize_service_method(trimmed);
-        let (_format, parsed_result) = protocol.parse_request_line(&normalized);
+        let (format, parsed_result) = parse_jsonrpc_control_line(trimmed);
 
         let response = match parsed_result {
-            Ok(request) => {
+            Ok(ControlRequest::Core(request)) => {
                 debug!(request = ?request, "request_received");
                 match request {
                     request @ (Request::StartTerminal { .. }
@@ -387,7 +405,7 @@ async fn handle_connection(
                         let response = daemon
                             .handle_request_with_fds(request, fds, peer_uid, peer_gid)
                             .await;
-                        let response_str = protocol.format_response(response)?;
+                        let response_str = mesh::jsonl::format_response(response, &format)?;
                         std_stream.write_all(response_str.as_bytes())?;
                         std_stream.write_all(b"\n")?;
                         std_stream.flush()?;
@@ -397,7 +415,7 @@ async fn handle_connection(
                     }
                     Request::Shutdown => {
                         let response = Response::ok();
-                        let response_str = protocol.format_response(response)?;
+                        let response_str = mesh::jsonl::format_response(response, &format)?;
                         stream.write_all(response_str.as_bytes()).await?;
                         stream.write_all(b"\n").await?;
                         stream.flush().await?;
@@ -412,13 +430,24 @@ async fn handle_connection(
                     request => daemon.handle_request(request, peer_uid, peer_gid).await,
                 }
             }
+            Ok(ControlRequest::Pivot(req)) => {
+                let (response, scheduled) = schedule_and_spawn_pivot(&daemon, req, peer_uid, 50);
+                if scheduled {
+                    let response_str = mesh::jsonl::format_response(response, &format)?;
+                    stream.write_all(response_str.as_bytes()).await?;
+                    stream.write_all(b"\n").await?;
+                    stream.flush().await?;
+                    break;
+                }
+                response
+            }
             Err(e) => {
                 warn!(error = %e, "invalid_request");
                 Response::err(format!("invalid request: {}", e))
             }
         };
 
-        let response_str = protocol.format_response(response)?;
+        let response_str = mesh::jsonl::format_response(response, &format)?;
         stream.write_all(response_str.as_bytes()).await?;
         stream.write_all(b"\n").await?;
         stream.flush().await?;
@@ -428,83 +457,72 @@ async fn handle_connection(
     Ok(())
 }
 
-/// Peek without consuming the byte so the selected handler receives the
-/// complete stream. `UnixStream` has no async `peek`; waiting for readability
-/// before `recv(MSG_PEEK|MSG_DONTWAIT)` keeps this small syscall non-blocking.
-async fn control_uses_tagged_cbor(stream: &tokio::net::UnixStream) -> Result<bool> {
-    stream.readable().await?;
-    let mut first = [0_u8; 1];
-    // SAFETY: `as_raw_fd` is a live Unix socket for the duration of this call,
-    // and `first` is a writable one-byte buffer.
-    let read = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            first.as_mut_ptr().cast(),
-            first.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    if read == 0 {
-        return Ok(false);
-    }
-    if read < 0 {
-        return Err(std::io::Error::last_os_error()).context("peek control protocol byte");
-    }
-    Ok(first[0] == 0 || (first[0] >> 5) == 5)
+#[derive(Debug)]
+enum ControlRequest {
+    Core(Request),
+    Pivot(crate::exec::ExecRequest),
 }
 
-struct CborControlHandler {
-    daemon: Arc<Daemon>,
+fn schedule_and_spawn_pivot(
+    daemon: &Arc<Daemon>,
+    req: crate::exec::ExecRequest,
     peer_uid: u32,
-    peer_gid: u32,
+    delay_ms: u64,
+) -> (Response, bool) {
+    match daemon.schedule_exec(req, peer_uid) {
+        Ok((response, stop_services)) => {
+            let daemon = daemon.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                daemon.prepare_for_exec(stop_services).await;
+            });
+            (response, true)
+        }
+        Err(response) => (response, false),
+    }
 }
 
-#[async_trait::async_trait]
-impl TaggedRecordHandler for CborControlHandler {
-    async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
-        let id = record
-            .id
-            .clone()
-            .context("tagged-CBOR request missing id")?;
-        let request = match decode_tagged_request(&record) {
-            Ok(request) => request,
-            Err(error) => {
-                return Ok(Some(response_ok(
-                    id,
-                    serde_json::to_value(Response::err(format!("invalid request: {error}")))?,
-                )));
-            }
-        };
-        let response = match request {
-            // These operations need SCM_RIGHTS. Tagged CBOR is still a normal
-            // UDS stream, but the shared session deliberately has no hidden
-            // ancillary-data side channel. Keeping it explicit prevents a
-            // seemingly valid request from losing terminal descriptors.
-            Request::StartTerminal { .. } | Request::RegisterNamespace { .. } => {
-                Response::err("this operation requires the explicit UDS SCM_RIGHTS protocol")
-            }
-            Request::Shutdown => {
-                let daemon = self.daemon.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    daemon.shutdown().await;
-                });
-                Response::ok()
-            }
-            request => {
-                self.daemon
-                    .handle_request(request, self.peer_uid, self.peer_gid)
-                    .await
-            }
-        };
-        Ok(Some(response_ok(id, serde_json::to_value(response)?)))
+fn parse_jsonrpc_control_line(
+    trimmed: &str,
+) -> (
+    mesh::jsonl::ProtocolFormat,
+    std::result::Result<ControlRequest, String>,
+) {
+    if !trimmed.starts_with('{') {
+        return (
+            mesh::jsonl::ProtocolFormat::JsonRpc { id: None },
+            Err("JSON requests must use JSON-RPC 2.0".to_string()),
+        );
     }
+    let (format, raw) = mesh::jsonl::parse_raw_request(trimmed);
+    let raw = match raw {
+        Ok(raw) => raw,
+        Err(err) => return (format, Err(err)),
+    };
+    let method = raw
+        .method
+        .strip_prefix("mesh-init.")
+        .unwrap_or(&raw.method)
+        .to_owned();
+    if method == "pivot" {
+        let parsed =
+            crate::exec::ExecRequest::from_json_value(&serde_json::Value::Object(raw.params))
+                .map(ControlRequest::Pivot)
+                .map_err(|err| err.to_string());
+        return (format, parsed);
+    }
+    let mut map = raw.params;
+    map.insert("method".to_owned(), serde_json::Value::String(method));
+    let parsed = serde_json::from_value::<Request>(serde_json::Value::Object(map))
+        .map(ControlRequest::Core)
+        .map_err(|err| format!("Failed to deserialize request: {err}"));
+    (format, parsed)
 }
 
 /// Reconstruct the stable public method and field names before invoking the
 /// existing serde-based service handler. The shared catalog accepts both
 /// compact numeric IDs and public names, then keeps tags out of service code.
-fn decode_tagged_request(record: &TaggedRecord) -> Result<Request> {
+fn decode_tagged_request(record: &TaggedRecord) -> Result<ControlRequest> {
     let mut value = CONTROL_CATALOG.documented_request(record)?;
     let method = value
         .get("method")
@@ -514,28 +532,13 @@ fn decode_tagged_request(record: &TaggedRecord) -> Result<Request> {
     let method = method
         .strip_prefix("mesh-init.")
         .context("tagged-CBOR method is outside the mesh-init public catalog")?;
-    value["method"] = serde_json::Value::String(method.to_owned());
-    serde_json::from_value(value).context("deserialize tagged mesh-init request")
-}
-
-fn normalize_service_method(line: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return line.to_string();
-    };
-    let Some(method) = value
-        .get("method")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-    else {
-        return line.to_string();
-    };
-    let Some(method) = method.strip_prefix("mesh-init.") else {
-        return line.to_string();
-    };
-    if let Some(method_value) = value.get_mut("method") {
-        *method_value = serde_json::Value::String(method.to_string());
+    if method == "pivot" {
+        return crate::exec::ExecRequest::from_json_value(&value).map(ControlRequest::Pivot);
     }
-    value.to_string()
+    value["method"] = serde_json::Value::String(method.to_owned());
+    serde_json::from_value(value)
+        .map(ControlRequest::Core)
+        .context("deserialize tagged mesh-init request")
 }
 
 async fn read_json_line(stream: &mut tokio::net::UnixStream, line: &mut String) -> Result<usize> {
@@ -624,27 +627,75 @@ fn set_fd_cloexec(fd: i32) {
 // Client
 // ============================================================================
 
-/// Send a single request to a running daemon and return the response.
+async fn probe_seqpacket_live(seqpacket_path: &str) -> Result<()> {
+    let stream = mesh::seqpacket::UnixSeqpacket::connect(seqpacket_path).await?;
+    let record = TaggedRecord {
+        component: mesh::tagged::NameOrTag::Tag(3),
+        method: mesh::tagged::NameOrTag::Tag(1),
+        id: Some(serde_json::json!(1)),
+        ..Default::default()
+    };
+    stream.send_cbor_record(&record, &[]).await?;
+    let (reply, _) = stream
+        .recv_cbor_record()
+        .await?
+        .context("mesh-init closed seqpacket status probe")?;
+    anyhow::ensure!(
+        reply.error.is_none(),
+        "mesh-init seqpacket status probe returned error"
+    );
+    Ok(())
+}
+
+/// Send a single JSON-RPC 2.0 request to a running daemon and return the response.
 pub async fn send_request(socket_path: &str, request: &Request) -> Result<Response> {
+    let mut params = serde_json::to_value(request)?;
+    let method = params
+        .as_object_mut()
+        .and_then(|map| map.remove("method"))
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .context("mesh-init request omitted method")?;
+    let envelope = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+
     let stream = tokio::net::UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("connect to mesh-init daemon at {}", socket_path))?;
     let (reader, mut writer) = stream.into_split();
 
-    let request_json = serde_json::to_string(request)?;
+    let request_json = serde_json::to_string(&envelope)?;
     writer.write_all(request_json.as_bytes()).await?;
     writer.write_all(b"\n").await?;
     writer.flush().await?;
 
-    // Shutdown the write side to signal we're done sending
-    drop(writer);
-
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
+    if line.trim().is_empty() {
+        anyhow::bail!("empty JSON-RPC response from {}", socket_path);
+    }
 
-    let response: Response = serde_json::from_str(line.trim())?;
-    Ok(response)
+    let val: serde_json::Value = serde_json::from_str(line.trim())?;
+    if val.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        anyhow::bail!("mesh-init response is not JSON-RPC 2.0");
+    }
+    if let Some(error) = val.get("error") {
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown error")
+            .to_string();
+        return Ok(Response::err(message));
+    }
+    let result = val
+        .get("result")
+        .cloned()
+        .context("mesh-init JSON-RPC response missing result")?;
+    Ok(Response::ok_with_data(result))
 }
 
 // ============================================================================
@@ -654,9 +705,8 @@ pub async fn send_request(socket_path: &str, request: &Request) -> Result<Respon
 #[cfg(test)]
 mod tests {
     use mesh::tagged::NameOrTag;
-    use mesh::wire::{read_cbor_record, write_cbor_record};
     use serde_json::json;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
 
@@ -699,10 +749,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             request,
-            Request::Stop {
+            ControlRequest::Core(Request::Stop {
                 name,
                 signal: Some(15)
-            } if name == "radio"
+            }) if name == "radio"
         ));
     }
 
@@ -718,7 +768,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(matches!(request, Request::Stop { name, signal: None } if name == "radio"));
+        assert!(matches!(
+            request,
+            ControlRequest::Core(Request::Stop { name, signal: None }) if name == "radio"
+        ));
     }
 
     #[test]
@@ -734,91 +787,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uds_control_connection_dispatches_generated_tagged_cbor() {
+    async fn seqpacket_control_dispatches_tagged_cbor_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
-            socket_path: "/tmp/mesh-init-cbor-test.sock".to_owned(),
+            socket_path: sock_path.display().to_string(),
         });
-        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let server_task = tokio::spawn(handle_connection(
-            server,
-            daemon,
-            unsafe { libc::getuid() },
-            unsafe { libc::getgid() },
-        ));
-        write_cbor_record(
-            &mut client,
-            &TaggedRecord {
-                component: NameOrTag::Tag(3),
-                method: NameOrTag::Tag(1),
-                id: Some(json!(17)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let response = read_cbor_record(&mut client).await.unwrap().unwrap();
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, daemon, uid, gid).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(1),
+                    id: Some(json!(17)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (response, fds) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert!(fds.is_empty());
         assert_eq!(response.id, Some(json!(17)));
         assert_eq!(response.result.unwrap()["success"], true);
-        client.shutdown().await.unwrap();
+        drop(client);
         server_task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn send_request_uses_jsonrpc_against_handle_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, daemon, uid, gid).await
+        });
+
+        let resp = send_request(&sock_path.display().to_string(), &Request::Status { name: None })
+            .await
+            .unwrap();
+        assert!(resp.success);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_connection_rejects_cbor_and_text_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: dir.path().join("mesh.sock").display().to_string(),
+        });
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let server_task = tokio::spawn(handle_connection(server, daemon, uid, gid));
+
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+
+        writer.write_all(b"status name=x\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["jsonrpc"], "2.0");
+        assert!(v.get("error").is_some(), "{v:?}");
+
+        let cbor_bytes = mesh::cbor::encode_record(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(1),
+            id: Some(json!(1)),
+            ..Default::default()
+        })
+        .unwrap();
+        writer.write_all(&cbor_bytes).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        let n = reader.read_line(&mut line).await.unwrap();
+        drop(writer);
+        if n == 0 {
+            assert!(server_task.await.unwrap().is_err());
+        } else {
+            let v2: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert!(v2.get("error").is_some(), "{v2:?}");
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
     #[test]
-    fn test_rejects_incoming_flat_json() {
-        let trimmed = r#"{"method":"status","name":"x","id":"req-id"}"#;
-        let mut session = mesh::message::LineProtocolSession::new();
-        let (format, parsed) = session.parse_request_line(trimmed);
-        assert!(matches!(
-            format,
-            mesh::message::LineProtocolFormat::Json(mesh::jsonl::ProtocolFormat::JsonRpc { .. })
-        ));
-        assert_eq!(parsed.unwrap_err(), "JSON requests must use JSON-RPC 2.0");
+    fn test_rejects_incoming_flat_json_and_text() {
+        let (_, flat_err) =
+            parse_jsonrpc_control_line(r#"{"method":"status","name":"x","id":"req-id"}"#);
+        assert_eq!(flat_err.unwrap_err(), "JSON requests must use JSON-RPC 2.0");
+
+        let (_, text_err) = parse_jsonrpc_control_line("status name=x");
+        assert_eq!(text_err.unwrap_err(), "JSON requests must use JSON-RPC 2.0");
     }
 
     #[test]
     fn test_parse_incoming_jsonrpc() {
         let trimmed = r#"{"jsonrpc":"2.0","method":"status","params":{"name":"x"},"id":100}"#;
-        let mut session = mesh::message::LineProtocolSession::new();
-        let (format, parsed) = session.parse_request_line(trimmed);
-        assert!(
-            matches!(format, mesh::message::LineProtocolFormat::Json(mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(serde_json::Value::Number(ref n)) }) if n.as_i64() == Some(100))
-        );
-        let req = parsed.unwrap();
-        match req {
-            Request::Status { name } => assert_eq!(name, Some("x".to_string())),
-            _ => panic!("Expected status request"),
-        }
-    }
-
-    #[test]
-    fn test_parse_incoming_text() {
-        let trimmed = "status name=x";
-        let mut session = mesh::message::LineProtocolSession::new();
-        let (format, parsed) = session.parse_request_line(trimmed);
-        assert!(matches!(format, mesh::message::LineProtocolFormat::Text));
-        let req = parsed.unwrap();
-        match req {
-            Request::Status { name } => assert_eq!(name, Some("x".to_string())),
-            _ => panic!("Expected status request"),
-        }
-
-        let trimmed = "status name=\"quoted service\"";
-        let (_, parsed) = session.parse_request_line(trimmed);
+        let (format, parsed) = parse_jsonrpc_control_line(trimmed);
+        assert!(matches!(
+            format,
+            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(serde_json::Value::Number(ref n)) } if n.as_i64() == Some(100)
+        ));
         match parsed.unwrap() {
-            Request::Status { name } => assert_eq!(name, Some("quoted service".to_string())),
-            _ => panic!("Expected status request"),
+            ControlRequest::Core(Request::Status { name }) => assert_eq!(name, Some("x".to_string())),
+            other => panic!("Expected Core(Status), got {other:?}"),
         }
     }
 
     #[test]
     fn test_format_response_jsonrpc() {
         let response = Response::ok_with_data(serde_json::json!({"pid": 42}));
-        let format =
-            mesh::message::LineProtocolFormat::Json(mesh::jsonl::ProtocolFormat::JsonRpc {
-                id: Some(serde_json::json!(100)),
-            });
-        let formatted = mesh::message::format_protocol_response(response, &format).unwrap();
+        let format = mesh::jsonl::ProtocolFormat::JsonRpc {
+            id: Some(serde_json::json!(100)),
+        };
+        let formatted = mesh::jsonl::format_response(response, &format).unwrap();
         let val: serde_json::Value = serde_json::from_str(&formatted).unwrap();
         assert_eq!(val["jsonrpc"], "2.0");
         assert_eq!(val["result"]["pid"], 42);
@@ -826,14 +932,306 @@ mod tests {
     }
 
     #[test]
-    fn test_format_response_text() {
-        let response = Response::ok_with_data(serde_json::json!({"pid": 42, "state": "running"}));
-        let format = mesh::message::LineProtocolFormat::Text;
-        let formatted = mesh::message::format_protocol_response(response, &format).unwrap();
-        assert_eq!(formatted, "response pid=42 state=running success=true");
+    fn tagged_cbor_decodes_pivot_by_numeric_tags_and_names() {
+        let by_tag = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(18),
+            id: Some(json!(21)),
+            env: [
+                (NameOrTag::Tag(1), json!("/sbin/init")),
+                (NameOrTag::Tag(2), json!(["--log-level=info"])),
+                (NameOrTag::Tag(3), json!({"FOO": "bar"})),
+                (NameOrTag::Tag(4), json!(false)),
+                (NameOrTag::Tag(5), json!("/sysroot")),
+                (NameOrTag::Tag(6), json!("pivot_root")),
+                (NameOrTag::Tag(7), json!("/oldroot")),
+                (NameOrTag::Tag(8), json!(true)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match by_tag {
+            ControlRequest::Pivot(req) => {
+                assert_eq!(req.command.as_deref(), Some("/sbin/init"));
+                assert_eq!(req.args, Some(vec!["--log-level=info".to_string()]));
+                assert_eq!(req.env.get("FOO").map(String::as_str), Some("bar"));
+                assert_eq!(req.stop_services, Some(false));
+                assert_eq!(req.root.as_deref(), Some("/sysroot"));
+                assert_eq!(req.root_mode.as_deref(), Some("pivot_root"));
+                assert_eq!(req.old_root.as_deref(), Some("/oldroot"));
+                assert_eq!(req.move_mounts, Some(true));
+            }
+            other => panic!("expected ControlRequest::Pivot, got {other:?}"),
+        }
 
-        let response = Response::err("bad service");
-        let formatted = mesh::message::format_protocol_response(response, &format).unwrap();
-        assert_eq!(formatted, r#"error message="bad service""#);
+        let by_name = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Name("mesh-init".to_owned()),
+            method: NameOrTag::Name("pivot".to_owned()),
+            id: Some(json!(22)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            by_name,
+            ControlRequest::Pivot(req) if req.command.is_none()
+        ));
+
+        let argv_record = CONTROL_CATALOG
+            .parse_argv(
+                "mesh-init.pivot",
+                &[
+                    "command=/sbin/init".to_owned(),
+                    r#"args=["--system","--debug"]"#.to_owned(),
+                    r#"env={"FOO":"bar"}"#.to_owned(),
+                    "stop_services=false".to_owned(),
+                ],
+            )
+            .unwrap();
+        match decode_tagged_request(&argv_record).unwrap() {
+            ControlRequest::Pivot(req) => {
+                assert_eq!(req.command.as_deref(), Some("/sbin/init"));
+                assert_eq!(
+                    req.args,
+                    Some(vec!["--system".to_string(), "--debug".to_string()])
+                );
+                assert_eq!(req.env.get("FOO").map(String::as_str), Some("bar"));
+                assert_eq!(req.stop_services, Some(false));
+            }
+            other => panic!("expected ControlRequest::Pivot, got {other:?}"),
+        }
+
+        let comma_record = CONTROL_CATALOG
+            .parse_argv("mesh-init.pivot", &["args=one,two".to_owned()])
+            .unwrap();
+        match decode_tagged_request(&comma_record).unwrap() {
+            ControlRequest::Pivot(req) => {
+                assert_eq!(req.args, Some(vec!["one".to_string(), "two".to_string()]));
+            }
+            other => panic!("expected ControlRequest::Pivot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_jsonrpc_control_line_handles_pivot_and_rejects_text() {
+        assert!(matches!(
+            parse_jsonrpc_control_line(r#"{"jsonrpc":"2.0","id":1,"method":"status"}"#).1,
+            Ok(ControlRequest::Core(Request::Status { name: None }))
+        ));
+        assert!(parse_jsonrpc_control_line("status name=x").1.is_err());
+        assert!(parse_jsonrpc_control_line("pivot args=a,b").1.is_err());
+
+        let (fmt, res) = parse_jsonrpc_control_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"mesh-init.pivot","params":{"command":"/sbin/init","args":["--unit=multi-user.target"],"env":{"A":"1"},"stop_services":false}}"#,
+        );
+        assert!(matches!(
+            fmt,
+            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(ref id) } if id == &json!(5)
+        ));
+        let req = match res.unwrap() {
+            ControlRequest::Pivot(req) => req,
+            other => panic!("expected Pivot, got {other:?}"),
+        };
+        assert_eq!(req.command.as_deref(), Some("/sbin/init"));
+        assert_eq!(
+            req.args,
+            Some(vec!["--unit=multi-user.target".to_string()])
+        );
+        assert_eq!(req.env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(req.stop_services, Some(false));
+
+        let (fmt2, res2) = parse_jsonrpc_control_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"pivot","params":{}}"#,
+        );
+        assert!(matches!(
+            fmt2,
+            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(ref id) } if id == &json!(6)
+        ));
+        match res2.unwrap() {
+            ControlRequest::Pivot(req) => assert!(req.command.is_none()),
+            other => panic!("expected Pivot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tagged_cbor_decodes_start_context_activation_and_terminal_controls() {
+        let start = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(2),
+            id: Some(json!(31)),
+            env: [
+                (NameOrTag::Tag(1), json!("svc")),
+                (NameOrTag::Tag(2), json!(["--flag"])),
+                (NameOrTag::Tag(3), json!({"K": "V"})),
+                (
+                    NameOrTag::Tag(4),
+                    json!({"kind": "route-stream", "user": "alice"}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match start {
+            ControlRequest::Core(Request::Start {
+                name,
+                args,
+                env,
+                context,
+            }) => {
+                assert_eq!(name, "svc");
+                assert_eq!(args, vec!["--flag".to_string()]);
+                assert_eq!(env.get("K").map(String::as_str), Some("V"));
+                let ctx = context.expect("context should decode");
+                assert_eq!(ctx.kind, "route-stream");
+                assert_eq!(ctx.user, "alice");
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+
+        let prepare = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(19),
+            id: Some(json!(32)),
+            env: [
+                (NameOrTag::Tag(1), json!("svc")),
+                (
+                    NameOrTag::Tag(2),
+                    json!({"kind": "ssh", "user": "bob", "command": "ls"}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match prepare {
+            ControlRequest::Core(Request::PrepareActivation { name, context }) => {
+                assert_eq!(name, "svc");
+                assert_eq!(context.kind, "ssh");
+                assert_eq!(context.user, "bob");
+                assert_eq!(context.command.as_deref(), Some("ls"));
+            }
+            other => panic!("expected PrepareActivation, got {other:?}"),
+        }
+
+        let resize = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(20),
+            id: Some(json!(33)),
+            env: [
+                (NameOrTag::Tag(1), json!("term-1")),
+                (NameOrTag::Tag(2), json!(120)),
+                (NameOrTag::Tag(3), json!(40)),
+                (NameOrTag::Tag(4), json!(960)),
+                (NameOrTag::Tag(5), json!(640)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match resize {
+            ControlRequest::Core(Request::TerminalResize {
+                terminal_id,
+                col_width,
+                row_height,
+                pix_width,
+                pix_height,
+            }) => {
+                assert_eq!(terminal_id, "term-1");
+                assert_eq!(col_width, 120);
+                assert_eq!(row_height, 40);
+                assert_eq!(pix_width, 960);
+                assert_eq!(pix_height, 640);
+            }
+            other => panic!("expected TerminalResize, got {other:?}"),
+        }
+
+        let cmd = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(21),
+            id: Some(json!(34)),
+            env: [
+                (NameOrTag::Tag(1), json!("term-1")),
+                (NameOrTag::Tag(2), json!("signal")),
+                (NameOrTag::Tag(3), json!({"signal": 15})),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        match cmd {
+            ControlRequest::Core(Request::TerminalCommand {
+                terminal_id,
+                command,
+                data,
+            }) => {
+                assert_eq!(terminal_id, "term-1");
+                assert_eq!(command, "signal");
+                assert_eq!(data["signal"], json!(15));
+            }
+            other => panic!("expected TerminalCommand, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn seqpacket_control_dispatches_prepare_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let server_daemon = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, server_daemon, uid, gid).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(19),
+                    id: Some(json!(41)),
+                    env: [
+                        (NameOrTag::Tag(1), json!("svc")),
+                        (
+                            NameOrTag::Tag(2),
+                            json!({"kind": "route-stream", "user": "alice"}),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (response, fds) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(response.id, Some(json!(41)));
+        assert_eq!(response.result.unwrap()["success"], true);
+
+        let queued = daemon
+            .take_activation_context("svc")
+            .expect("prepare_activation should queue context");
+        assert_eq!(queued.kind, "route-stream");
+        assert_eq!(queued.user, "alice");
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
     }
 }

@@ -56,6 +56,28 @@ the supervisor daemon, not the operator-facing service-control CLI.
 ./target/debug/mesh mesh-init mesh-init shutdown
 ```
 
+## Replacing `mesh-init` In Place (`pivot`)
+
+`mesh-init.pivot` replaces the running supervisor via `execve(2)` while preserving
+its PID (including PID 1), so you can upgrade `mesh-init`, hand off to `systemd`,
+or switch root filesystems without rebooting:
+
+```bash
+# Re-exec mesh-init in place (upgrade via symlink such as /opt/ssh-mesh/bin/mesh-init)
+mesh mesh-init mesh-init pivot
+
+# Switch PID 1 to systemd (after stopping managed services, the default)
+mesh mesh-init mesh-init pivot command=/sbin/init
+
+# Switch root from initramfs (switch_root) or live root (pivot_root), auto-detected
+mesh mesh-init mesh-init pivot root=/sysroot command=/sbin/init
+```
+
+When `root` is set, `mesh-init` inspects `/proc/self/mountinfo` to detect
+whether `/` is an initramfs (`switch_root` via `MS_MOVE` + safe initramfs
+cleanup) or a real root (`pivot_root`), unless overridden with `root_mode=`.
+Use `stop_services=false` to keep running children alive across a self-upgrade.
+
 ## Socket Activation
 
 Sockets are declared in the same `name.toml` file as the service by adding an

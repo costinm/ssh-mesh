@@ -111,6 +111,20 @@ pub(crate) fn discard_service_listener_fds(service: &str) {
     }
 }
 
+/// Release all stored listener FDs across all services.
+pub(crate) fn clear_all_listener_fds() {
+    if let Some(registry) = SERVICE_LISTENER_FDS.get() {
+        registry.lock().clear();
+    }
+}
+
+/// Release any unconsumed systemd activation FDs.
+pub(crate) fn clear_systemd_fds() {
+    if let Some(pool) = SYSTEMD_FDS.get() {
+        pool.lock().clear();
+    }
+}
+
 pub(crate) fn service_listener_fds(service_name: &str) -> Vec<ActivationListenFd> {
     let Some(registry) = SERVICE_LISTENER_FDS.get() else {
         return Vec::new();
@@ -677,6 +691,19 @@ impl ListenerSet {
                 listener.pause().await;
             }
         }
+    }
+
+    /// Stop all listener tasks, release FDs, and optionally remove managed UDS socket files.
+    pub(crate) async fn close_all(&mut self, remove_uds_paths: bool) {
+        let listeners = std::mem::take(&mut self.listeners);
+        for mut listener in listeners {
+            listener.pause().await;
+            if remove_uds_paths {
+                listener.remove_path();
+            }
+        }
+        clear_all_listener_fds();
+        clear_systemd_fds();
     }
 
     /// Reconcile configured sockets, retaining bound FDs across ownership,
