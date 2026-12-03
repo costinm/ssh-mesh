@@ -1,5 +1,10 @@
 //! `api.json`: documents, enums and the native layout joined to the API of `tests/data/api-json-demo-API.md`.
-use mesh_api_gen::{apijson::api_json, document::scan, parse_api_markdown, rustdoc::RustCatalog};
+use mesh_api_gen::{
+    apijson::{api_cbor, api_json},
+    document::scan,
+    parse_api_markdown,
+    rustdoc::RustCatalog,
+};
 use serde_json::{Value, json};
 
 const API: &str = include_str!("data/api-json-demo-API.md");
@@ -76,4 +81,20 @@ fn the_native_header_names_the_slot_and_the_layout() {
     // the struct (no size header): 10 bytes, a text field with its length field, a one-byte enum
     assert!(header.contains("{10,0,2}"), "{header}");
     assert!(header.contains("{1,0,8,3,1,8,0}"), "{header}");
+}
+
+#[test]
+fn api_cbor_emits_integer_tagged_v2_while_api_json_stays_v1() {
+    let api = build("u8").unwrap();
+    assert_eq!(api["format"], "mesh-api/1");
+    let cbor = api_cbor(&api);
+    assert!(!cbor.is_empty());
+    // Definite-length map (major 5) starting with key uint(1) followed by text("mesh-api/2").
+    assert_eq!(cbor[0] >> 5, 5);
+    assert_eq!(cbor[1], 1);
+    let expected = b"\x6a\x6d\x65\x73\x68\x2d\x61\x70\x69\x2f\x32";
+    assert_eq!(&cbor[2..2 + expected.len()], expected);
+    // Method options ("c" lifted from "x-c") appear under tag 15 text-keyed map.
+    assert!(cbor.windows(b"\x0f".len()).any(|w| w == b"\x0f"));
+    assert!(cbor.windows(b"\x61c".len()).any(|w| w == b"\x61c"));
 }

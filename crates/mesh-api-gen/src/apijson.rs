@@ -249,11 +249,513 @@ pub fn api_json(
     }))
 }
 
-/// Encode the `mesh-api/1` JSON value as definite-length binary CBOR (`api.cbor`).
+/// Encode the generated API catalog as canonical integer-tagged `mesh-api/2` CBOR (`api.cbor`).
+///
+/// `api_json()` continues emitting `mesh-api/1` JSON for downstream JSON consumers; this binary
+/// encoder transforms that JSON into canonical integer-keyed `mesh-api/2` CBOR matching
+/// `crates/mesh-api/SCHEMA.API.md` (with `x-*` hints consolidated into tag `15` `options`).
 pub fn api_cbor(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
-    write_cbor_value(&mut out, value);
+    let Some(obj) = value.as_object().filter(|o| o.get("methods").is_some()) else {
+        write_cbor_value(&mut out, value);
+        return out;
+    };
+    write_v2_schema_doc(&mut out, obj);
     out
+}
+
+fn write_text(out: &mut Vec<u8>, s: &str) {
+    cbor_head_u64(out, 3, s.len() as u64);
+    out.extend(s.as_bytes());
+}
+
+fn write_bool(out: &mut Vec<u8>, b: bool) {
+    out.push(if b { 0xf5 } else { 0xf4 });
+}
+
+fn write_i64(out: &mut Vec<u8>, i: i64) {
+    if i >= 0 {
+        cbor_head_u64(out, 0, i as u64);
+    } else {
+        cbor_head_u64(out, 1, (!i) as u64);
+    }
+}
+
+fn write_tagged_map(out: &mut Vec<u8>, entries: Vec<(u64, Vec<u8>)>) {
+    cbor_head_u64(out, 5, entries.len() as u64);
+    for (tag, encoded_val) in entries {
+        cbor_head_u64(out, 0, tag);
+        out.extend(encoded_val);
+    }
+}
+
+fn cbor_bytes(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut buf = Vec::new();
+    f(&mut buf);
+    buf
+}
+
+fn collect_options(obj: &Map<String, Value>, mappings: &[(&str, &str)]) -> Map<String, Value> {
+    let mut opts = obj
+        .get("options")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for &(src, dst) in mappings {
+        if let Some(v) = obj.get(src)
+            && !v.is_null()
+        {
+            opts.entry(dst.to_owned()).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in obj {
+        if let Some(stripped) = k.strip_prefix("x-")
+            && !v.is_null()
+            && !mappings.iter().any(|&(src, _)| src == k)
+        {
+            opts.entry(stripped.to_owned()).or_insert_with(|| v.clone());
+        }
+    }
+    opts
+}
+
+fn write_v2_schema_doc(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
+    entries.push((1, cbor_bytes(|b| write_text(b, "mesh-api/2"))));
+    if let Some(pkg) = obj
+        .get("package")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((2, cbor_bytes(|b| write_text(b, pkg))));
+    }
+    if let Some(ver) = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((3, cbor_bytes(|b| write_text(b, ver))));
+    }
+    if let Some(imports) = obj.get("imports").and_then(Value::as_array) {
+        let strs: Vec<&str> = imports.iter().filter_map(Value::as_str).collect();
+        if !strs.is_empty() {
+            entries.push((
+                4,
+                cbor_bytes(|b| {
+                    cbor_head_u64(b, 4, strs.len() as u64);
+                    for s in strs {
+                        write_text(b, s);
+                    }
+                }),
+            ));
+        }
+    }
+
+    let components: Vec<&Map<String, Value>> = obj
+        .get("components")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    entries.push((
+        5,
+        cbor_bytes(|b| {
+            cbor_head_u64(b, 4, components.len() as u64);
+            for comp in components {
+                write_v2_component(b, comp);
+            }
+        }),
+    ));
+
+    let types: Vec<&Map<String, Value>> = obj
+        .get("types")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    entries.push((
+        6,
+        cbor_bytes(|b| {
+            cbor_head_u64(b, 4, types.len() as u64);
+            for ty in types {
+                write_v2_typedef(b, ty);
+            }
+        }),
+    ));
+
+    let methods: Vec<&Map<String, Value>> = obj
+        .get("methods")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    entries.push((
+        7,
+        cbor_bytes(|b| {
+            cbor_head_u64(b, 4, methods.len() as u64);
+            for method in methods {
+                write_v2_method(b, method);
+            }
+        }),
+    ));
+
+    let opts = collect_options(obj, &[]);
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn write_v2_component(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    entries.push((1, cbor_bytes(|b| write_text(b, name))));
+    if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        entries.push((2, cbor_bytes(|b| cbor_head_u64(b, 0, idx))));
+    }
+    if let Some(doc) = obj
+        .get("doc")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((3, cbor_bytes(|b| write_text(b, doc))));
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        entries.push((4, cbor_bytes(|b| write_bool(b, true))));
+    }
+    let opts = collect_options(obj, &[("x-c", "c")]);
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn write_v2_typedef(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    let kind_str = obj.get("kind").and_then(Value::as_str).unwrap_or("record");
+    let kind_id = match kind_str {
+        "row" => 2u64,
+        "enum" => 3u64,
+        _ => 1u64,
+    };
+    entries.push((1, cbor_bytes(|b| cbor_head_u64(b, 0, kind_id))));
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    entries.push((2, cbor_bytes(|b| write_text(b, name))));
+    if let Some(doc) = obj
+        .get("doc")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((3, cbor_bytes(|b| write_text(b, doc))));
+    }
+    if let Some(fields) = obj.get("fields").and_then(Value::as_array)
+        && (!fields.is_empty() || kind_id != 3)
+    {
+        let items: Vec<&Map<String, Value>> = fields.iter().filter_map(Value::as_object).collect();
+        entries.push((
+            4,
+            cbor_bytes(|b| {
+                cbor_head_u64(b, 4, items.len() as u64);
+                for f in items {
+                    write_v2_field(b, f);
+                }
+            }),
+        ));
+    }
+    if let Some(values) = obj.get("values").and_then(Value::as_array)
+        && (!values.is_empty() || kind_id == 3)
+    {
+        let items: Vec<&Map<String, Value>> = values.iter().filter_map(Value::as_object).collect();
+        entries.push((
+            5,
+            cbor_bytes(|b| {
+                cbor_head_u64(b, 4, items.len() as u64);
+                for ev in items {
+                    write_v2_enum_value(b, ev);
+                }
+            }),
+        ));
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        entries.push((8, cbor_bytes(|b| write_bool(b, true))));
+    }
+    if obj.get("allow_alias").and_then(Value::as_bool) == Some(true) {
+        entries.push((9, cbor_bytes(|b| write_bool(b, true))));
+    }
+    let opts = collect_options(obj, &[("x-c", "c"), ("x-proto", "proto")]);
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn parse_legacy_field_type(
+    raw_type: &str,
+    explicit_repeated: Option<bool>,
+    explicit_map_key: Option<u64>,
+) -> (String, bool, Option<u64>) {
+    if explicit_repeated.is_some() || explicit_map_key.is_some() {
+        return (
+            raw_type.to_owned(),
+            explicit_repeated.unwrap_or(false),
+            explicit_map_key,
+        );
+    }
+    if let Some(elem) = raw_type.strip_suffix("[]") {
+        let elem = if elem.is_empty() { "string" } else { elem };
+        return (elem.to_owned(), true, None);
+    }
+    if let Some(inner) = raw_type
+        .strip_prefix("map<")
+        .and_then(|s| s.strip_suffix('>'))
+        && let Some((k, v)) = inner.split_once(',')
+    {
+        let mk = match k.trim() {
+            "string" => Some(1u64),
+            "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "sint32"
+            | "sint64" | "fixed32" | "fixed64" | "sfixed32" | "sfixed64" => Some(2u64),
+            _ => None,
+        };
+        if let Some(mk) = mk {
+            let val = v.trim();
+            let val = if val.is_empty() { "string" } else { val };
+            return (val.to_owned(), false, Some(mk));
+        }
+    }
+    (raw_type.to_owned(), false, None)
+}
+
+fn write_v2_field(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    let tag = obj.get("tag").and_then(Value::as_u64).unwrap_or(0);
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    let raw_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+    let explicit_repeated = obj.get("repeated").and_then(Value::as_bool);
+    let explicit_map_key = obj.get("map_key").and_then(|v| match v {
+        Value::String(s) => match s.as_str() {
+            "string" => Some(1u64),
+            "int" => Some(2u64),
+            _ => None,
+        },
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    });
+    let (field_type, repeated, map_key) =
+        parse_legacy_field_type(raw_type, explicit_repeated, explicit_map_key);
+
+    entries.push((1, cbor_bytes(|b| cbor_head_u64(b, 0, tag))));
+    entries.push((2, cbor_bytes(|b| write_text(b, name))));
+    entries.push((3, cbor_bytes(|b| write_text(b, &field_type))));
+    if repeated {
+        entries.push((4, cbor_bytes(|b| write_bool(b, true))));
+    }
+    if let Some(mk) = map_key {
+        entries.push((5, cbor_bytes(|b| cbor_head_u64(b, 0, mk))));
+    }
+    if obj.get("required").and_then(Value::as_bool) == Some(true) {
+        entries.push((6, cbor_bytes(|b| write_bool(b, true))));
+    }
+    if let Some(def) = obj.get("default")
+        && !def.is_null()
+    {
+        entries.push((7, cbor_bytes(|b| write_cbor_value(b, def))));
+    }
+    if let Some(oneof) = obj
+        .get("oneof")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((8, cbor_bytes(|b| write_text(b, oneof))));
+    }
+    if let Some(desc) = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((9, cbor_bytes(|b| write_text(b, desc))));
+    }
+    if let Some(max) = obj.get("max").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }) {
+        entries.push((10, cbor_bytes(|b| write_text(b, &max))));
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        entries.push((11, cbor_bytes(|b| write_bool(b, true))));
+    }
+    let opts = collect_options(
+        obj,
+        &[
+            ("x-c", "c"),
+            ("x-proto", "proto"),
+            ("cbor_type", "cbor"),
+            ("format", "format"),
+            ("title", "title"),
+        ],
+    );
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn write_v2_enum_value(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    let value = obj
+        .get("value")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())))
+        .unwrap_or(0);
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    entries.push((1, cbor_bytes(|b| write_i64(b, value))));
+    entries.push((2, cbor_bytes(|b| write_text(b, name))));
+    if let Some(desc) = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((3, cbor_bytes(|b| write_text(b, desc))));
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        entries.push((4, cbor_bytes(|b| write_bool(b, true))));
+    }
+    let opts = collect_options(obj, &[]);
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn write_v2_method(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    let (default_comp, default_meth) = name.split_once('.').unwrap_or(("", name));
+    let component = obj
+        .get("component")
+        .and_then(Value::as_str)
+        .unwrap_or(default_comp);
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or(default_meth);
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let visibility = obj
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+
+    entries.push((1, cbor_bytes(|b| write_text(b, name))));
+    entries.push((2, cbor_bytes(|b| write_text(b, component))));
+    entries.push((3, cbor_bytes(|b| write_text(b, method))));
+    if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        entries.push((4, cbor_bytes(|b| cbor_head_u64(b, 0, idx))));
+    }
+    if let Some(cidx) = obj.get("component_index").and_then(Value::as_u64) {
+        entries.push((5, cbor_bytes(|b| cbor_head_u64(b, 0, cidx))));
+    }
+    entries.push((6, cbor_bytes(|b| write_text(b, summary))));
+    if let Some(doc) = obj
+        .get("doc")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((7, cbor_bytes(|b| write_text(b, doc))));
+    }
+    entries.push((8, cbor_bytes(|b| write_text(b, visibility))));
+
+    if let Some(req) = obj.get("request").and_then(Value::as_object) {
+        entries.push((9, cbor_bytes(|b| write_v2_shape(b, req))));
+    } else {
+        entries.push((9, cbor_bytes(|b| write_tagged_map(b, Vec::new()))));
+    }
+    if let Some(resp) = obj.get("response").and_then(Value::as_object) {
+        entries.push((10, cbor_bytes(|b| write_v2_shape(b, resp))));
+    } else {
+        entries.push((10, cbor_bytes(|b| write_tagged_map(b, Vec::new()))));
+    }
+
+    if let Some(errors) = obj.get("errors").and_then(Value::as_array) {
+        let errs: Vec<&Map<String, Value>> = errors.iter().filter_map(Value::as_object).collect();
+        if !errs.is_empty() {
+            entries.push((
+                11,
+                cbor_bytes(|b| {
+                    cbor_head_u64(b, 4, errs.len() as u64);
+                    for err in errs {
+                        let ename = err.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let edesc = err
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        write_tagged_map(
+                            b,
+                            vec![
+                                (1, cbor_bytes(|eb| write_text(eb, ename))),
+                                (2, cbor_bytes(|eb| write_text(eb, edesc))),
+                            ],
+                        );
+                    }
+                }),
+            ));
+        }
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        entries.push((12, cbor_bytes(|b| write_bool(b, true))));
+    }
+    let opts = collect_options(
+        obj,
+        &[
+            ("ui", "ui"),
+            ("execution", "execution"),
+            ("recommended_timeout", "timeout"),
+            ("access", "access"),
+            ("tier", "tier"),
+            ("standard_errors", "standard_errors"),
+            ("title", "title"),
+            ("x-c", "c"),
+            ("x-proto", "proto"),
+            ("x-dmesh-device", "dmesh-device"),
+            ("x-check-all", "check-all"),
+            ("x-check-all-platforms", "check-all-platforms"),
+        ],
+    );
+    if !opts.is_empty() {
+        entries.push((15, cbor_bytes(|b| write_cbor_value(b, &Value::Object(opts)))));
+    }
+    write_tagged_map(out, entries);
+}
+
+fn write_v2_shape(out: &mut Vec<u8>, obj: &Map<String, Value>) {
+    let mut entries = Vec::new();
+    if let Some(t) = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push((1, cbor_bytes(|b| write_text(b, t))));
+    }
+    if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
+        let items: Vec<&Map<String, Value>> = fields.iter().filter_map(Value::as_object).collect();
+        if !items.is_empty() {
+            entries.push((
+                2,
+                cbor_bytes(|b| {
+                    cbor_head_u64(b, 4, items.len() as u64);
+                    for f in items {
+                        write_v2_field(b, f);
+                    }
+                }),
+            ));
+        }
+    }
+    if let Some(max) = obj.get("max_encoded_size").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }) {
+        entries.push((3, cbor_bytes(|b| write_text(b, &max))));
+    }
+    write_tagged_map(out, entries);
 }
 
 fn write_cbor_value(out: &mut Vec<u8>, value: &Value) {
@@ -265,11 +767,7 @@ fn write_cbor_value(out: &mut Vec<u8>, value: &Value) {
             if let Some(u) = num.as_u64() {
                 cbor_head_u64(out, 0, u);
             } else if let Some(i) = num.as_i64() {
-                if i >= 0 {
-                    cbor_head_u64(out, 0, i as u64);
-                } else {
-                    cbor_head_u64(out, 1, (-1 - i) as u64);
-                }
+                write_i64(out, i);
             } else if let Some(f) = num.as_f64() {
                 out.push(0xfb);
                 out.extend(f.to_bits().to_be_bytes());

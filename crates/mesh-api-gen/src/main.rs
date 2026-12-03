@@ -27,6 +27,9 @@ fn main() -> Result<()> {
     let mut out_api_json = None;
     let mut out_api_cbor = None;
     let mut out_api_cbor_dir = None;
+    let mut out_schema_dir = None;
+    let mut schema_version = None;
+    let mut schema_service = None;
     let mut rustdoc_json = None;
     let mut pointer_width = 4u32;
     let mut autostart = None;
@@ -83,6 +86,9 @@ fn main() -> Result<()> {
             "--out-api-json" => out_api_json = Some(args.next().context("--out-api-json requires a path")?),
             "--out-api-cbor" => out_api_cbor = Some(args.next().context("--out-api-cbor requires a path")?),
             "--out-api-cbor-dir" => out_api_cbor_dir = Some(args.next().context("--out-api-cbor-dir requires a directory path")?),
+            "--out-schema-dir" => out_schema_dir = Some(args.next().context("--out-schema-dir requires a directory path")?),
+            "--version" => schema_version = Some(args.next().context("--version requires a version string")?),
+            "--service" => schema_service = Some(args.next().context("--service requires a service name")?),
             "--rustdoc" => rustdoc_json = Some(args.next().context("--rustdoc requires the path of a rustdoc JSON file")?),
             "--pointer-width" => pointer_width = args.next().context("--pointer-width requires bytes")?.parse().context("--pointer-width")?,
             "--autostart" => autostart = Some(args.next().context("--autostart requires a start request (may be empty)")?),
@@ -300,7 +306,11 @@ fn main() -> Result<()> {
             write_or_check(&path, &generated.module_rs, check)?;
         }
     }
-    if out_api_json.is_some() || out_api_cbor.is_some() || out_api_cbor_dir.is_some() {
+    if out_api_json.is_some()
+        || out_api_cbor.is_some()
+        || out_api_cbor_dir.is_some()
+        || out_schema_dir.is_some()
+    {
         let markdown = std::fs::read_to_string(&api)?;
         let docs = mesh_api_gen::document::scan(&markdown)?;
         let catalog = match &rustdoc_json {
@@ -334,6 +344,34 @@ fn main() -> Result<()> {
                 let out_path = Path::new(&dir).join(&comp).join("api.cbor");
                 write_or_check_bytes(
                     &out_path.to_string_lossy(),
+                    &mesh_api_gen::apijson::api_cbor(&generated),
+                    check,
+                )?;
+            }
+        }
+        if let Some(cache_dir) = out_schema_dir {
+            let service = schema_service
+                .clone()
+                .or(component.clone())
+                .or_else(|| methods.first().map(|m| m.component.clone()))
+                .context("--out-schema-dir requires --service, --component, or at least one API method")?;
+            let version = schema_version.as_deref().unwrap_or("1");
+            let dest = Path::new(&cache_dir).join(&service).join(version);
+            let generated_tools = tools_json(&methods);
+            write_or_check(
+                &dest.join("tools.json").to_string_lossy(),
+                &format!("{}\n", serde_json::to_string_pretty(&generated_tools)?),
+                check,
+            )?;
+            write_or_check(
+                &dest.join("schema.json").to_string_lossy(),
+                &format!("{}\n", serde_json::to_string_pretty(&json_schema(&methods))?),
+                check,
+            )?;
+            write_or_check(&dest.join("API.md").to_string_lossy(), &markdown, check)?;
+            if let Ok(generated) = mesh_api_gen::apijson::api_json(&methods, &docs, catalog.as_ref()) {
+                write_or_check_bytes(
+                    &dest.join("api.cbor").to_string_lossy(),
                     &mesh_api_gen::apijson::api_cbor(&generated),
                     check,
                 )?;
