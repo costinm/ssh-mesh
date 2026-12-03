@@ -160,6 +160,8 @@ pub use quic_base::{
 pub mod assoc;
 pub mod congestion;
 pub mod datagram;
+#[cfg(feature = "mux")]
+pub mod mux;
 pub mod reset;
 pub mod sack;
 pub mod sim;
@@ -199,8 +201,9 @@ pub use transport_path::{
 pub use tokio_driver::{TokioAssocDriver, TokioLinkIngress};
 #[cfg(feature = "tokio")]
 pub use udp::{
-    HOST_UDP_SOCKET_BUFFER_BYTES, TokioUdpLink, UdpSocketConfig, parse_udp_peer,
-    spawn_udp_assoc_packet_link, spawn_udp_packet_link, wildcard_bind,
+    DEFAULT_QUIC_UDP_PORT, HOST_UDP_SOCKET_BUFFER_BYTES, TokioUdpLink, UdpSocketConfig,
+    exchange_version_datagram, parse_udp_peer, send_version_datagram, spawn_udp_assoc_packet_link,
+    spawn_udp_packet_link, wildcard_bind,
 };
 pub use wire::{
     ACK_RANGE_CAPACITY, AckFrequencyFrame, AckRangeSet, AckRanges, ConnectionId, FRAME_ACK,

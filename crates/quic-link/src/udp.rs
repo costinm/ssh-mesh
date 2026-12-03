@@ -25,6 +25,101 @@ use tokio::task::JoinHandle;
 /// Default host kernel UDP socket receive/send buffer request (`4 MiB`).
 pub const HOST_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default UDP port used when a `quic://` or `udp://` target omits a port.
+pub const DEFAULT_QUIC_UDP_PORT: u16 = 3339;
+
+pub(crate) fn decode_long_header_packet(packet: &[u8]) -> Option<(u32, &[u8], &[u8], &[u8])> {
+    let (&first, rest) = packet.split_first()?;
+    if (first & 0xc0) != 0xc0 || rest.len() < 6 {
+        return None;
+    }
+    let version = u32::from_be_bytes(rest[..4].try_into().ok()?);
+    let dcid_len = usize::from(*rest.get(4)?);
+    let scid_len = usize::from(*rest.get(5 + dcid_len)?);
+    if dcid_len > 20 || scid_len > 20 {
+        return None;
+    }
+    let dcid_end = 5 + dcid_len;
+    let scid_start = dcid_end + 1;
+    let scid_end = scid_start + scid_len;
+    let dcid = rest.get(5..dcid_end)?;
+    let scid = rest.get(scid_start..scid_end)?;
+    let payload = rest.get(scid_end..)?;
+    Some((version, dcid, scid, payload))
+}
+
+pub(crate) fn encode_long_header_packet(
+    version: u32,
+    dcid: &[u8],
+    scid: &[u8],
+    payload: &[u8],
+) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(7 + dcid.len() + scid.len() + payload.len());
+    out.push(0xc0);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.push(u8::try_from(dcid.len()).unwrap_or(u8::MAX));
+    out.extend_from_slice(dcid);
+    out.push(u8::try_from(scid.len()).unwrap_or(u8::MAX));
+    out.extend_from_slice(scid);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Send a single fire-and-forget payload inside a QUIC long-header packet with
+/// version `version` to UDP target `addr`.
+pub async fn send_version_datagram(addr: &str, version: u32, payload: &[u8]) -> io::Result<()> {
+    let stripped = addr.strip_prefix("quic://").unwrap_or(addr);
+    let peer = parse_udp_peer(stripped, DEFAULT_QUIC_UDP_PORT)?;
+    let socket = UdpSocket::bind(wildcard_bind(peer, 0)).await?;
+    let wire = encode_long_header_packet(version, &[1], &[2], payload);
+    socket.send_to(&wire, peer).await?;
+    Ok(())
+}
+
+/// Send `payload` inside a QUIC long-header packet with version `version` to
+/// UDP target `addr`, and wait up to `timeout` for the first matching reply
+/// carrying the same `version` where `accept(reply_payload)` returns `true`.
+pub async fn exchange_version_datagram<F>(
+    addr: &str,
+    version: u32,
+    payload: &[u8],
+    timeout: Duration,
+    mut accept: F,
+) -> io::Result<alloc::vec::Vec<u8>>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let stripped = addr.strip_prefix("quic://").unwrap_or(addr);
+    let peer = parse_udp_peer(stripped, DEFAULT_QUIC_UDP_PORT)?;
+    let socket = UdpSocket::bind(wildcard_bind(peer, 0)).await?;
+    let wire = encode_long_header_packet(version, &[1], &[2], payload);
+    socket.send_to(&wire, peer).await?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = alloc::vec![0_u8; DEFAULT_MAX_PAYLOAD + 64];
+    loop {
+        let recv = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await;
+        let Ok(Ok((len, _from))) = recv else {
+            return match recv {
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    std::format!("UDP version {version:#010x} datagram request to {peer} timed out"),
+                )),
+                Ok(Err(error)) => Err(error),
+                Ok(Ok(_)) => unreachable!(),
+            };
+        };
+        let Some((resp_version, _dcid, _scid, reply_payload)) =
+            decode_long_header_packet(&buf[..len])
+        else {
+            continue;
+        };
+        if resp_version == version && accept(reply_payload) {
+            return Ok(reply_payload.to_vec());
+        }
+    }
+}
+
 /// Parse a UDP peer endpoint string using `default_port` when no port is specified.
 ///
 /// Accepts `udp://192.0.2.1:4433`, `192.0.2.1`, `[2001:db8::1]`, `[fe80::1%wlan0]:4433`,
