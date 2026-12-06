@@ -255,6 +255,10 @@ impl Runner {
     pub fn context(&self, list: usize) -> Option<&Context> {
         self.lists.get(list).map(|s| &s.context)
     }
+    /// Return the index of the next rule to execute in `list`, or None for an invalid list index.
+    pub fn pc(&self, list: usize) -> Option<usize> {
+        self.lists.get(list).map(|s| s.pc)
+    }
     /// Return the remaining expression node budget.
     pub fn fuel_remaining(&self) -> u32 {
         self.fuel

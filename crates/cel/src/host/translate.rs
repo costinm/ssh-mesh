@@ -9,6 +9,92 @@ use std::{
 /// Mapping from expression identifiers to unsigned context tags.
 #[derive(Clone, Debug, Default)]
 pub struct Schema(pub Vec<(String, u64)>);
+
+/// Registry mapping named mesh component/method calls and function aliases
+/// to compact `(component_id, method_id)` pairs for [`translate_with_calls`].
+#[derive(Clone, Debug, Default)]
+pub struct CallTable {
+    methods: Vec<(String, String, i32, i32)>,
+    functions: Vec<(String, i32, i32)>,
+}
+
+impl CallTable {
+    /// Create an empty call table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a named `(component, method)` target mapped to `(component_id, method_id)`.
+    pub fn register_method(
+        &mut self,
+        component: impl Into<String>,
+        method: impl Into<String>,
+        component_id: i32,
+        method_id: i32,
+    ) {
+        let component = component.into();
+        let method = method.into();
+        if let Some(entry) = self
+            .methods
+            .iter_mut()
+            .find(|(c, m, _, _)| c == &component && m == &method)
+        {
+            entry.2 = component_id;
+            entry.3 = method_id;
+        } else {
+            self.methods
+                .push((component, method, component_id, method_id));
+        }
+    }
+
+    /// Register a top-level function alias (for example `log(...)`) mapped to `(component_id, method_id)`.
+    pub fn register_function(
+        &mut self,
+        name: impl Into<String>,
+        component_id: i32,
+        method_id: i32,
+    ) {
+        let name = name.into();
+        if let Some(entry) = self.functions.iter_mut().find(|(n, _, _)| n == &name) {
+            entry.1 = component_id;
+            entry.2 = method_id;
+        } else {
+            self.functions.push((name, component_id, method_id));
+        }
+    }
+
+    /// Look up `(component_id, method_id)` by exact component and method name.
+    pub fn resolve_method(&self, component: &str, method: &str) -> Option<(i32, i32)> {
+        self.methods
+            .iter()
+            .find(|(c, m, _, _)| c == component && m == method)
+            .map(|(_, _, cid, mid)| (*cid, *mid))
+    }
+
+    /// Look up `(component_id, method_id)` by receiver namespace (`-` or `_`) and method name.
+    pub fn resolve_receiver_method(&self, namespace: &str, method: &str) -> Option<(i32, i32)> {
+        self.resolve_method(namespace, method).or_else(|| {
+            self.methods
+                .iter()
+                .find(|(c, m, _, _)| m == method && c.replace('-', "_") == namespace)
+                .map(|(_, _, cid, mid)| (*cid, *mid))
+        })
+    }
+
+    /// Look up `(component_id, method_id)` for a registered function alias.
+    pub fn resolve_function(&self, name: &str) -> Option<(i32, i32)> {
+        self.functions
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, cid, mid)| (*cid, *mid))
+    }
+
+    fn has_namespace(&self, namespace: &str) -> bool {
+        self.methods
+            .iter()
+            .any(|(c, _, _, _)| c == namespace || c.replace('-', "_") == namespace)
+    }
+}
 impl Schema {
     /// Parse name = tag lines, accepting comments and rejecting invalid or duplicate names.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -121,10 +207,16 @@ impl Expr {
         }
     }
 }
+enum Primary {
+    Expr(Expr),
+    Namespace(String),
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
     schema: &'a Schema,
+    calls: &'a CallTable,
     recursion: usize,
 }
 impl<'a> Parser<'a> {
@@ -280,12 +372,23 @@ impl<'a> Parser<'a> {
             }
             return Ok(Expr::Call(13, std::vec![self.unary()?]));
         }
-        let mut node = self.primary()?;
+        let mut pending_ns: Option<String> = None;
+        let mut node = match self.primary()? {
+            Primary::Expr(e) => Some(e),
+            Primary::Namespace(ns) => {
+                pending_ns = Some(ns);
+                None
+            }
+        };
         loop {
             if self.eat("[") {
+                if let Some(ns) = pending_ns {
+                    return Err(self.err(&format!("unknown identifier {ns}")));
+                }
+                let base = node.take().ok_or_else(|| self.err("expected expression"))?;
                 let index = self.expr()?;
                 self.expect("]")?;
-                node = self.bounded(Expr::Call(18, std::vec![node, index]))?;
+                node = Some(self.bounded(Expr::Call(18, std::vec![base, index]))?);
             } else if self.eat(".") {
                 self.ws();
                 let start = self.pos;
@@ -306,15 +409,53 @@ impl<'a> Parser<'a> {
                 {
                     self.pos += 1;
                 }
-                node = self.bounded(Expr::Select(
-                    Box::new(node),
-                    self.src[start..self.pos].to_string(),
-                ))?;
+                let field = self.src[start..self.pos].to_string();
+                if self.eat("(") {
+                    let mut args = self.sequence(")")?;
+                    if let Some(ns) = pending_ns.take() {
+                        let (comp, meth) = self
+                            .calls
+                            .resolve_receiver_method(&ns, &field)
+                            .ok_or_else(|| self.err(&format!("unknown method {ns}.{field}")))?;
+                        if args.len() > 1 {
+                            return Err(
+                                self.err("mesh method call takes at most one params map argument")
+                            );
+                        }
+                        let params = args.pop().unwrap_or_else(|| Expr::Map(Vec::new()));
+                        node = Some(self.bounded(Expr::Call(
+                            23,
+                            std::vec![Expr::Int(comp), Expr::Int(meth), params],
+                        ))?);
+                    } else {
+                        let base = node.take().ok_or_else(|| self.err("expected expression"))?;
+                        let id = match field.as_str() {
+                            "startsWith" => 20,
+                            "endsWith" => 21,
+                            "contains" => 22,
+                            _ => return Err(self.err(&format!("unknown method {field}"))),
+                        };
+                        if args.len() != 1 {
+                            return Err(self.err(&format!("{field} requires exactly one argument")));
+                        }
+                        let arg = args.pop().unwrap();
+                        node = Some(self.bounded(Expr::Call(id, std::vec![base, arg]))?);
+                    }
+                } else {
+                    if let Some(ns) = pending_ns {
+                        return Err(self.err(&format!("unknown identifier {ns}")));
+                    }
+                    let base = node.take().ok_or_else(|| self.err("expected expression"))?;
+                    node = Some(self.bounded(Expr::Select(Box::new(base), field))?);
+                }
             } else {
                 break;
             }
         }
-        Ok(node)
+        if let Some(ns) = pending_ns {
+            return Err(self.err(&format!("unknown identifier {ns}")));
+        }
+        node.ok_or_else(|| self.err("expected expression"))
     }
     fn sequence(&mut self, end: &str) -> Result<Vec<Expr>, String> {
         let mut a = Vec::new();
@@ -381,37 +522,40 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn primary(&mut self) -> Result<Expr, String> {
+    fn primary(&mut self) -> Result<Primary, String> {
         if self.recursion >= 128 {
             return Err(self.err("parser depth limit exceeded"));
         }
         self.recursion += 1;
         let result = self.primary_inner();
         self.recursion -= 1;
-        result.and_then(|expr| self.bounded(expr))
+        match result? {
+            Primary::Expr(expr) => self.bounded(expr).map(Primary::Expr),
+            ns @ Primary::Namespace(_) => Ok(ns),
+        }
     }
-    fn primary_inner(&mut self) -> Result<Expr, String> {
+    fn primary_inner(&mut self) -> Result<Primary, String> {
         self.ws();
         let rest = &self.src[self.pos..];
         if rest.starts_with("b\"") {
             self.pos += 1;
-            return Ok(Expr::Bytes(self.quoted(true)?));
+            return Ok(Primary::Expr(Expr::Bytes(self.quoted(true)?)));
         }
         if rest.starts_with('"') {
-            return Ok(Expr::Text(self.string()?));
+            return Ok(Primary::Expr(Expr::Text(self.string()?)));
         }
         if self.eat("(") {
             let e = self.expr()?;
             self.expect(")")?;
-            return Ok(e);
+            return Ok(Primary::Expr(e));
         }
         if self.eat("[") {
-            return Ok(Expr::List(self.sequence("]")?));
+            return Ok(Primary::Expr(Expr::List(self.sequence("]")?)));
         }
         if self.eat("{") {
             let mut entries = Vec::new();
             if self.eat("}") {
-                return Ok(Expr::Map(entries));
+                return Ok(Primary::Expr(Expr::Map(entries)));
             }
             loop {
                 self.ws();
@@ -448,7 +592,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(",")?;
             }
-            return Ok(Expr::Map(entries));
+            return Ok(Primary::Expr(Expr::Map(entries)));
         }
         self.ws();
         let start = self.pos;
@@ -466,11 +610,11 @@ impl<'a> Parser<'a> {
             {
                 self.pos += 1;
             }
-            return Ok(Expr::Int(
+            return Ok(Primary::Expr(Expr::Int(
                 self.src[start..self.pos]
                     .parse()
                     .map_err(|_| self.err("integer literal out of i32 range"))?,
-            ));
+            )));
         }
         if self
             .src
@@ -489,6 +633,7 @@ impl<'a> Parser<'a> {
             }
             let name = &self.src[start..self.pos];
             if self.eat("(") {
+                let mut args = self.sequence(")")?;
                 let id = match name {
                     "size" => 19,
                     "startsWith" => 20,
@@ -496,41 +641,80 @@ impl<'a> Parser<'a> {
                     "contains" => 22,
                     "call" => 23,
                     "has" => 24,
-                    _ => return Err(self.err(&format!("unknown function {name}"))),
+                    _ => {
+                        if let Some((comp, meth)) = self.calls.resolve_function(name) {
+                            if args.len() > 1 {
+                                return Err(self.err(&format!(
+                                    "function {name} takes at most one params map argument"
+                                )));
+                            }
+                            let params = args.pop().unwrap_or_else(|| Expr::Map(Vec::new()));
+                            return Ok(Primary::Expr(Expr::Call(
+                                23,
+                                std::vec![Expr::Int(comp), Expr::Int(meth), params],
+                            )));
+                        }
+                        return Err(self.err(&format!("unknown function {name}")));
+                    }
                 };
-                let args = self.sequence(")")?;
-                if id == 23
-                    && (args.len() != 3
-                        || !matches!(args.first(), Some(Expr::Int(_)))
-                        || !matches!(args.get(1), Some(Expr::Int(_))))
-                {
-                    return Err(self.err(concat!(
-                        "call: component and method must be integer literals ",
-                        "(and exactly three arguments required)"
-                    )));
+                if id == 23 {
+                    if args.len() == 2 {
+                        args.push(Expr::Map(Vec::new()));
+                    }
+                    if args.len() != 3 {
+                        return Err(self.err(concat!(
+                            "call: component and method must be integer literals ",
+                            "or registered string names (with optional params map)"
+                        )));
+                    }
+                    match (args.first(), args.get(1)) {
+                        (Some(Expr::Int(_)), Some(Expr::Int(_))) => {}
+                        (Some(Expr::Text(comp)), Some(Expr::Text(meth))) => {
+                            let (cid, mid) =
+                                self.calls.resolve_method(comp, meth).ok_or_else(|| {
+                                    self.err(&format!("unknown call target {comp}.{meth}"))
+                                })?;
+                            args[0] = Expr::Int(cid);
+                            args[1] = Expr::Int(mid);
+                        }
+                        _ => {
+                            return Err(self.err(concat!(
+                                "call: component and method must be integer literals ",
+                                "or registered string names (and two or three arguments required)"
+                            )));
+                        }
+                    }
                 }
-                return Ok(Expr::Call(id, args));
+                return Ok(Primary::Expr(Expr::Call(id, args)));
             }
             return match name {
-                "true" => Ok(Expr::Bool(true)),
-                "false" => Ok(Expr::Bool(false)),
-                "null" => Ok(Expr::Null),
-                _ => self
-                    .schema
-                    .0
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, n)| Expr::Ident(*n))
-                    .ok_or_else(|| self.err(&format!("unknown identifier {name}"))),
+                "true" => Ok(Primary::Expr(Expr::Bool(true))),
+                "false" => Ok(Primary::Expr(Expr::Bool(false))),
+                "null" => Ok(Primary::Expr(Expr::Null)),
+                _ => {
+                    if let Some((_, tag)) = self.schema.0.iter().find(|(n, _)| n == name) {
+                        Ok(Primary::Expr(Expr::Ident(*tag)))
+                    } else if self.calls.has_namespace(name) {
+                        Ok(Primary::Namespace(name.to_string()))
+                    } else {
+                        Err(self.err(&format!("unknown identifier {name}")))
+                    }
+                }
             };
         }
         Err(self.err("unsupported syntax or expected expression"))
     }
 }
-/// Translate CEL text into the evaluator's definite-length CBOR AST.
+/// Translate CEL text into the evaluator's definite-length CBOR AST using no custom call table.
+pub fn translate(src: &str, schema: &Schema) -> Result<Vec<u8>, String> {
+    translate_with_calls(src, schema, &CallTable::default())
+}
+
+/// Translate CEL text into the evaluator's definite-length CBOR AST, resolving named
+/// active calls against `calls`.
 /// Input is bounded by MAX_INPUT_BYTES, parser recursion by 128 entries,
 /// and the generated AST by 128 levels. Invalid or excessive input returns an error.
-pub fn translate(src: &str, schema: &Schema) -> Result<Vec<u8>, String> {
+pub fn translate_with_calls(src: &str, schema: &Schema, calls: &CallTable) -> Result<Vec<u8>, String> {
     if src.len() > crate::MAX_INPUT_BYTES {
         return Err("expression input exceeds MAX_INPUT_BYTES".into());
     }
@@ -538,6 +722,7 @@ pub fn translate(src: &str, schema: &Schema) -> Result<Vec<u8>, String> {
         src,
         pos: 0,
         schema,
+        calls,
         recursion: 0,
     };
     let e = p.expr()?;

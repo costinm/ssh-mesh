@@ -15,7 +15,7 @@ use support::encoding::{
     static_int, take, uint, val_eq, validate_value, value, write_val,
 };
 
-#[cfg(feature = "program")]
+#[cfg(any(feature = "program", feature = "hooks"))]
 extern crate alloc;
 #[cfg(feature = "program")]
 pub mod program;
@@ -24,6 +24,8 @@ pub mod service;
 
 #[cfg(all(feature = "translate", not(test)))]
 extern crate std;
+#[cfg(feature = "hooks")]
+pub mod hooks;
 #[cfg(feature = "translate")]
 pub mod host;
 
