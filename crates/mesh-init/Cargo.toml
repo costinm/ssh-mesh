@@ -3,6 +3,11 @@ name = "mesh-init"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["console-tty"]
+console-tty = []
+advanced-hooks = ["mesh/advanced-hooks", "micro-cel/hooks-advanced"]
+
 [[bin]]
 name = "mesh-init"
 path = "src/main.rs"
@@ -11,6 +16,7 @@ path = "src/main.rs"
 anyhow = "1.0"
 async-trait = "0.1"
 mesh = { path = "../mesh" }
+micro-cel = { path = "../cel", features = ["hooks"] }
 clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

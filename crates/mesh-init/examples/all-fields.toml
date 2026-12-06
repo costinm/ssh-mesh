@@ -145,6 +145,13 @@ StandardOutput = "inherit"
 # StandardOutput target.
 StandardError = "inherit"
 
+# Give ExecStart a dedicated Linux controlling terminal for stdin/stdout/stderr
+# (requires the default `console-tty` feature). Use the examples in CONFIG.md
+# rather than enabling this alongside the other settings here. Set Type = "exec"
+# for boot auto-start/auto-arm, or omit Type for on-demand `start` (e.g. USB attach).
+# TTYPath = "/dev/tty8"  # or a serial device, e.g. "/dev/ttyS0" or "/dev/ttyUSB0"
+# TTYActivateOnInput = true  # requires Restart = "no"; `start` arms/consumes wake byte, `stop` disarms
+
 # Applies to: service startup readiness detection.
 # Substring to search for in stderr. The service is considered ready when this is seen.
 ReadyMatch = "listening"
@@ -534,3 +541,27 @@ max_retries = 10
 # Applies to: mesh job scheduler retry policy.
 # Maximum retry delay in seconds.
 max_secs = 3600
+
+[[Trigger]]
+# Applies to: mesh-init pure CEL policy triggers (default admission hooks: control.request,
+# service.pre_start, service.pre_stop; additional event triggers require --features advanced-hooks).
+# Chain name for diagnostics and reporting.
+name = "example-pre-start"
+# Target hook attachment point (control.request, service.pre_start, service.pre_stop).
+trigger = "service.pre_start"
+# Ascending priority bucket; lower values execute earlier.
+priority = 10
+# Default verdict policy for boolean rules: continue, accept (or allow), or deny.
+policy = "continue"
+# Deny guarded operation if compilation or bounded runtime checks fail.
+fail_closed = true
+# Ordered CEL expressions or structured rule tables.
+rules = [
+  'service == "all-fields"',
+  { name = "tag-env", when = "true", verdict = "continue", set = { "env.MESH_HOOK" = "1" } },
+]
+
+[Trigger.limits]
+# Bounded AST depth and node caps.
+max_depth = 16
+max_nodes = 256

@@ -350,3 +350,34 @@ encrypted homes/mounts can be locked or unmounted safely.
 - `remove`: returns `action` (`"remove"`), `dir`, `stopped` (services stopped
   during removal), `removed` (all service definitions removed), `changed`, and
   `dirs`.
+
+## 28. `event` — Inject a system or custom event into `mesh-init`'s event and trigger processor
+
+Requires root (`0`) or `system` UID (`MESH_SYSTEM_UID`, default `1000`) when
+`mesh-init` runs as root, or root / the daemon's own UID when unprivileged.
+
+When `name` is `"device.event"` or `"uevent"`, `data` is parsed as a structured
+device event (`action`, optional `subsystem`, `devname`, `devpath`, `devtype`,
+`devlinks`, `major`, `minor`, `properties`), broadcast internally to wake any
+matching parked `TTYActivateOnInput` watchers, and dispatched through `device.event`
+CEL triggers. When `name` is `"net.event"`, `data` is parsed as a structured
+network/namespace event (`action`, optional `kind`, `ifname`, `ifindex`,
+`link_kind`, `up`, `address`, `family`, `nsid`, `service`, `pid`, `netns`),
+broadcast internally, and dispatched through `net.event` CEL triggers. All
+accepted events are also dispatched through `event` CEL triggers with `name`,
+`source`, `caller_uid`, and `data`.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `name` | `string` | Event name or kind (for example `"high_load"`, `"device.event"`, or `"net.event"`). |
+| 2 | `source` | `string` | Optional origin label (defaults to `"external"`). |
+| 3 | `data` | `object` | Optional structured event payload. |
+| 4 | `event` | `object` | Optional raw/envelope payload (`{"name": ..., "source": ..., "data": ...}`). |
+
+### Response (JSON object; untagged)
+
+Returns `name`, `source`, `verdict` (`"continue"`, `"accept"`, or `"deny"`),
+`chains_evaluated`, `outputs`, `mutations`, `device_dispatched` (`bool`), and
+`net_dispatched` (`bool`).

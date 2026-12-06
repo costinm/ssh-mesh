@@ -364,12 +364,7 @@ async fn handle_seqpacket_connection(
                 if !fds.is_empty() {
                     Response::err("shutdown does not accept passed file descriptors")
                 } else {
-                    let daemon = daemon.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        daemon.shutdown().await;
-                    });
-                    Response::ok()
+                    schedule_and_spawn_shutdown(&daemon, peer_uid, 100).await.0
                 }
             }
             ControlRequest::Pivot(req) => {
@@ -473,18 +468,16 @@ async fn handle_connection(
                         continue;
                     }
                     Request::Shutdown => {
-                        let response = Response::ok();
-                        let response_str = mesh::jsonl::format_response(response, &format)?;
-                        stream.write_all(response_str.as_bytes()).await?;
-                        stream.write_all(b"\n").await?;
-                        stream.flush().await?;
-
-                        let daemon_clone = daemon.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            daemon_clone.shutdown().await;
-                        });
-                        break;
+                        let (response, scheduled) =
+                            schedule_and_spawn_shutdown(&daemon, peer_uid, 100).await;
+                        if scheduled {
+                            let response_str = mesh::jsonl::format_response(response, &format)?;
+                            stream.write_all(response_str.as_bytes()).await?;
+                            stream.write_all(b"\n").await?;
+                            stream.flush().await?;
+                            break;
+                        }
+                        response
                     }
                     request => daemon.handle_request(request, peer_uid, peer_gid).await,
                 }
@@ -620,6 +613,25 @@ fn schedule_and_spawn_pivot(
         }
         Err(response) => (response, false),
     }
+}
+
+async fn schedule_and_spawn_shutdown(
+    daemon: &Arc<Daemon>,
+    peer_uid: u32,
+    delay_ms: u64,
+) -> (Response, bool) {
+    if let Some(denied) = daemon
+        .check_control_request_hook(&Request::Shutdown, peer_uid)
+        .await
+    {
+        return (denied, false);
+    }
+    let daemon = daemon.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        daemon.shutdown().await;
+    });
+    (Response::ok(), true)
 }
 
 fn parse_jsonrpc_control_line(
@@ -934,6 +946,58 @@ mod tests {
         assert!(error.to_string().contains("outside the public catalog"));
     }
 
+    #[test]
+    fn tagged_cbor_decodes_event_by_numeric_tag_and_public_name() {
+        let by_tag = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(28),
+            id: Some(json!(28)),
+            env: [
+                (NameOrTag::Tag(1), json!("high_load")),
+                (NameOrTag::Tag(2), json!("sensor")),
+                (NameOrTag::Tag(3), json!({ "load1": 9 })),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            by_tag,
+            ControlRequest::Core(Request::Event {
+                name: Some(name),
+                source: Some(source),
+                data: Some(data),
+                event: None,
+            }) if name == "high_load" && source == "sensor" && data["load1"] == 9
+        ));
+
+        let by_name = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Name("mesh-init".to_owned()),
+            method: NameOrTag::Name("event".to_owned()),
+            id: Some(json!(29)),
+            env: [
+                (NameOrTag::Name("name".to_owned()), json!("device.event")),
+                (
+                    NameOrTag::Name("data".to_owned()),
+                    json!({ "action": "add", "subsystem": "tty", "devname": "ttyUSB0" }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            by_name,
+            ControlRequest::Core(Request::Event {
+                name: Some(name),
+                data: Some(data),
+                ..
+            }) if name == "device.event" && data["devname"] == "ttyUSB0"
+        ));
+    }
+
     #[tokio::test]
     async fn seqpacket_control_dispatches_tagged_cbor_status() {
         let dir = tempfile::tempdir().unwrap();
@@ -990,9 +1054,12 @@ mod tests {
             handle_connection(stream, daemon, uid, gid).await
         });
 
-        let resp = send_request(&sock_path.display().to_string(), &Request::Status { name: None })
-            .await
-            .unwrap();
+        let resp = send_request(
+            &sock_path.display().to_string(),
+            &Request::Status { name: None },
+        )
+        .await
+        .unwrap();
         assert!(resp.success);
         server_task.await.unwrap().unwrap();
     }
@@ -1061,7 +1128,9 @@ mod tests {
             mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(serde_json::Value::Number(ref n)) } if n.as_i64() == Some(100)
         ));
         match parsed.unwrap() {
-            ControlRequest::Core(Request::Status { name }) => assert_eq!(name, Some("x".to_string())),
+            ControlRequest::Core(Request::Status { name }) => {
+                assert_eq!(name, Some("x".to_string()))
+            }
             other => panic!("Expected Core(Status), got {other:?}"),
         }
     }
@@ -1182,16 +1251,12 @@ mod tests {
             other => panic!("expected Pivot, got {other:?}"),
         };
         assert_eq!(req.command.as_deref(), Some("/sbin/init"));
-        assert_eq!(
-            req.args,
-            Some(vec!["--unit=multi-user.target".to_string()])
-        );
+        assert_eq!(req.args, Some(vec!["--unit=multi-user.target".to_string()]));
         assert_eq!(req.env.get("A").map(String::as_str), Some("1"));
         assert_eq!(req.stop_services, Some(false));
 
-        let (fmt2, res2) = parse_jsonrpc_control_line(
-            r#"{"jsonrpc":"2.0","id":6,"method":"pivot","params":{}}"#,
-        );
+        let (fmt2, res2) =
+            parse_jsonrpc_control_line(r#"{"jsonrpc":"2.0","id":6,"method":"pivot","params":{}}"#);
         assert!(matches!(
             fmt2,
             mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(ref id) } if id == &json!(6)
@@ -1588,7 +1653,10 @@ mod tests {
         assert_eq!(set_level_resp.id, Some(json!(64)));
         if let Some(err) = set_level_resp.error {
             let msg = err.as_str().unwrap_or("");
-            assert!(!msg.contains("permission denied"), "unexpected auth error: {msg}");
+            assert!(
+                !msg.contains("permission denied"),
+                "unexpected auth error: {msg}"
+            );
             assert!(!msg.contains("outside"), "unexpected method error: {msg}");
         }
         drop(client);
@@ -1847,5 +1915,210 @@ mod tests {
 
         drop(client);
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn socket_shutdown_enforces_control_request_hook_before_acknowledging() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        std::fs::write(
+            dir.path().join("policy.toml"),
+            r#"
+[Service]
+ExecStart = "/bin/true"
+
+[[Trigger]]
+name = "deny_shutdown"
+trigger = "control.request"
+rules = [
+  { when = 'action == "shutdown"', verdict = "deny", code = 403, reason = "shutdown blocked by policy" }
+]
+"#,
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: vec![dir.path().to_string_lossy().into_owned()],
+            socket_path: sock_path.display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        assert!(
+            daemon
+                .handle_request(Request::Reload, uid, gid)
+                .await
+                .success
+        );
+        assert!(daemon.hooks.has_triggers("control.request"));
+
+        // 1. SEQPACKET Tagged-CBOR path denies Shutdown without scheduling shutdown.
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let seq_daemon = daemon.clone();
+        let seq_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, seq_daemon, uid, gid).await
+        });
+
+        let seq_client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        seq_client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(15),
+                    id: Some(json!(91)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (seq_reply, _) = seq_client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(seq_reply.id, Some(json!(91)));
+        let seq_res = seq_reply.result.unwrap();
+        assert_eq!(seq_res["success"], false, "{seq_res:?}");
+        assert!(
+            seq_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("shutdown blocked by policy")),
+            "{seq_res:?}"
+        );
+        drop(seq_client);
+        seq_task.await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(!*daemon.shutdown_tx.borrow());
+
+        // 2. JSON-RPC stream path also denies Shutdown before acknowledging.
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let json_daemon = daemon.clone();
+        let json_task = tokio::spawn(handle_connection(server, json_daemon, uid, gid));
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+
+        writer
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":92,"method":"mesh-init.shutdown","params":{}}"#,
+            )
+            .await
+            .unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let json_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json_reply["id"], 92);
+        assert!(
+            json_reply["error"]["message"]
+                .as_str()
+                .is_some_and(|e| e.contains("shutdown blocked by policy")),
+            "{json_reply:?}"
+        );
+
+        // Connection remained open and daemon did not start shutting down.
+        line.clear();
+        writer
+            .write_all(br#"{"jsonrpc":"2.0","id":93,"method":"status","params":{}}"#)
+            .await
+            .unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let status_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(status_reply["id"], 93);
+        assert!(status_reply.get("result").is_some(), "{status_reply:?}");
+
+        drop(writer);
+        drop(reader);
+        json_task.await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(!*daemon.shutdown_tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn socket_pivot_in_vm_mode_rejects_before_scheduling_or_shutdown() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.cbor");
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        daemon.set_vm_mode(true);
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // 1. SEQPACKET Tagged-CBOR pivot request is rejected in VM mode.
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let seq_daemon = daemon.clone();
+        let seq_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, seq_daemon, uid, gid).await
+        });
+
+        let seq_client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        seq_client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(18),
+                    id: Some(json!(94)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (seq_reply, _) = seq_client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(seq_reply.id, Some(json!(94)));
+        let seq_res = seq_reply.result.unwrap();
+        assert_eq!(seq_res["success"], false, "{seq_res:?}");
+        assert!(
+            seq_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("VM mode")),
+            "{seq_res:?}"
+        );
+        drop(seq_client);
+        seq_task.await.unwrap().unwrap();
+        assert!(!daemon.has_exec_target());
+        assert!(!*daemon.shutdown_tx.borrow());
+
+        // 2. JSON-RPC pivot request is also rejected without shutting down.
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let json_daemon = daemon.clone();
+        let json_task = tokio::spawn(handle_connection(server, json_daemon, uid, gid));
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+
+        writer
+            .write_all(br#"{"jsonrpc":"2.0","id":95,"method":"mesh-init.pivot","params":{}}"#)
+            .await
+            .unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let json_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json_reply["id"], 95);
+        assert!(
+            json_reply["error"]["message"]
+                .as_str()
+                .is_some_and(|e| e.contains("VM mode")),
+            "{json_reply:?}"
+        );
+        drop(writer);
+        drop(reader);
+        json_task.await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!daemon.has_exec_target());
+        assert!(!*daemon.shutdown_tx.borrow());
     }
 }

@@ -274,9 +274,8 @@ fn parse_mountinfo_unescape(raw: &str) -> String {
             && (b'0'..=b'7').contains(&bytes[i + 2])
             && (b'0'..=b'7').contains(&bytes[i + 3])
         {
-            let val = ((bytes[i + 1] - b'0') << 6)
-                | ((bytes[i + 2] - b'0') << 3)
-                | (bytes[i + 3] - b'0');
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
             out.push(val);
             i += 4;
         } else {
@@ -944,8 +943,7 @@ pub fn execute_plan(plan: &ExecPlan, orig_argv: &[String]) -> Result<()> {
                 envp_ptrs.as_ptr(),
             );
         }
-        Err(std::io::Error::last_os_error())
-            .with_context(|| format!("execve {}", plan.command))
+        Err(std::io::Error::last_os_error()).with_context(|| format!("execve {}", plan.command))
     })()
     .unwrap_err();
 
@@ -1053,7 +1051,10 @@ mod tests {
         std::fs::create_dir_all(root.join("sbin")).unwrap();
         std::fs::write(root.join("bin/target"), "ok").unwrap();
 
-        assert_eq!(resolve_in_root(root, "/bin/target").unwrap(), root.join("bin/target"));
+        assert_eq!(
+            resolve_in_root(root, "/bin/target").unwrap(),
+            root.join("bin/target")
+        );
         symlink("/bin/target", root.join("sbin/abs-init")).unwrap();
         assert_eq!(
             resolve_in_root(root, "/sbin/abs-init").unwrap(),
@@ -1083,7 +1084,10 @@ mod tests {
 
         let dir_fd = File::open(dir.path()).unwrap();
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        assert_eq!(unsafe { libc::fstat(dir_fd.as_raw_fd(), st.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::fstat(dir_fd.as_raw_fd(), st.as_mut_ptr()) },
+            0
+        );
         let dev = unsafe { st.assume_init() }.st_dev;
 
         clean_dir_same_dev(&dir_fd, dev);
@@ -1108,10 +1112,7 @@ mod tests {
         std::fs::create_dir_all(current.parent().unwrap()).unwrap();
         symlink(&v1, &current).unwrap();
 
-        let self_argv = vec![
-            current.to_string_lossy().into_owned(),
-            "--flag".to_string(),
-        ];
+        let self_argv = vec![current.to_string_lossy().into_owned(), "--flag".to_string()];
         let plan = build_exec_plan(ExecRequest::default(), &self_argv).unwrap();
         assert_eq!(plan.command, current.to_string_lossy());
         assert_eq!(plan.args, vec!["--flag"]);

@@ -3,13 +3,10 @@
 //! Manages service lifecycle: loads configs, starts system services,
 //! handles control requests, manages signal handling and zombie reaping.
 
-use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -25,6 +22,10 @@ use crate::protocol::{
 };
 use crate::resource::ResourceManager;
 use crate::states;
+
+mod terminal;
+
+use self::terminal::TerminalSession;
 
 // ============================================================================
 // Daemon
@@ -180,14 +181,6 @@ fn check_impersonation(
     Ok(())
 }
 
-fn preferred_shell() -> &'static str {
-    if std::path::Path::new("/opt/busybox/bin/sh").is_file() {
-        "/opt/busybox/bin/sh"
-    } else {
-        "/bin/sh"
-    }
-}
-
 /// Read the running kernel version and require at least `min_major.min_minor`.
 ///
 /// mesh-init uses `pidfd_open(2)` / `pidfd_send_signal(2)` (Linux 5.3) to
@@ -248,16 +241,24 @@ pub struct Daemon {
     pub tracked_child_pids: Mutex<Option<Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>>>,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub service_exit_tx: tokio::sync::broadcast::Sender<String>,
+    pub device_event_tx: tokio::sync::broadcast::Sender<crate::uevent::DeviceEvent>,
+    pub net_event_tx: tokio::sync::broadcast::Sender<crate::netlink_route::NetEvent>,
     scheduler_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) activation_listeners: tokio::sync::Mutex<crate::activation::ListenerSet>,
     reload_lock: tokio::sync::Mutex<()>,
     reloading_services: Mutex<Vec<String>>,
+    pub(crate) tty_watchers: tokio::sync::Mutex<crate::console_tty::TtyWatcherSet>,
+    early_exits: Mutex<HashMap<u32, i32>>,
     /// Notify channels by service, bound before each spawn (phase 2b).
     notify_receivers: Arc<Mutex<HashMap<String, NotifyReceiverHandle>>>,
     /// Scheduled in-place `execve` target to run on the main thread after shutdown.
     exec_target: Mutex<Option<crate::exec::ExecPlan>>,
     /// Original invocation arguments (used for self re-exec when `command` is omitted).
     self_argv: Mutex<Vec<String>>,
+    /// Whether `mesh-init` was booted in non-pivotable VM PID 1 mode.
+    vm_mode: std::sync::atomic::AtomicBool,
+    /// Shared CEL trigger chains and active call registry.
+    pub hooks: Arc<mesh::hooks::HookRegistry>,
 }
 
 /// Handle for one service's notify channel. `stop` ends the reader thread
@@ -283,15 +284,6 @@ impl Drop for NotifyReceiverHandle {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-struct TerminalSession {
-    name: String,
-    pid: u32,
-    pty_fd: Option<OwnedFd>,
-    /// pidfd for the terminal process. Used by `pidfd_send_signal(2)` to
-    /// signal without PID-recycle risk. See `process::open_pidfd`.
-    pidfd: Option<OwnedFd>,
 }
 
 /// How long a service may sit in `Stopping` with a live PID before the
@@ -498,7 +490,11 @@ fn start_exec_service_with_activation(daemon: Arc<Daemon>, config: AppConfig) {
         let context = daemon.take_activation_context(&config.name);
         apply_activation_context_env(&mut config, context);
         let passed_fd = Some(crate::process::ActivationFd::Listen(fds));
-        if let Err(e) = daemon.start_service_with_config(config, passed_fd) {
+        let daemon_uid = unsafe { libc::geteuid() };
+        if let Err(e) = daemon
+            .start_service_with_config_triggered(config, passed_fd, daemon_uid, "autostart")
+            .await
+        {
             error!(
                 service = %config_name,
                 error = %e,
@@ -522,6 +518,8 @@ impl Daemon {
         let observer = Arc::new(ProcessObserver::new().expect("create mesh-init process observer"));
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (service_exit_tx, _) = tokio::sync::broadcast::channel(128);
+        let (device_event_tx, _) = tokio::sync::broadcast::channel(256);
+        let (net_event_tx, _) = tokio::sync::broadcast::channel(256);
         let (scheduler_tx, _) = tokio::sync::watch::channel(0_u64);
         let config_dirs = config
             .config_dirs
@@ -529,31 +527,471 @@ impl Daemon {
             .map(config::ConfigDirEntry::plain)
             .collect();
 
-        Arc::new(Self {
-            config,
-            config_dirs: Mutex::new(config_dirs),
-            services,
-            configs: Arc::new(Mutex::new(HashMap::new())),
-            pending_activation_contexts: Arc::new(Mutex::new(HashMap::new())),
-            terminal_sessions: Arc::new(Mutex::new(HashMap::new())),
-            next_terminal_id: AtomicU64::new(1),
-            observer,
-            resource_manager,
-            tracked_child_pids: Mutex::new(None),
-            shutdown_tx,
-            service_exit_tx,
-            scheduler_tx,
-            activation_listeners: tokio::sync::Mutex::new(Default::default()),
-            reload_lock: tokio::sync::Mutex::new(()),
-            reloading_services: Mutex::new(Vec::new()),
-            notify_receivers: Arc::new(Mutex::new(HashMap::new())),
-            exec_target: Mutex::new(None),
-            self_argv: Mutex::new(std::env::args().collect()),
+        Arc::new_cyclic(|#[cfg_attr(not(feature = "advanced-hooks"), allow(unused_variables))] weak| {
+            let hooks = Arc::new(mesh::hooks::HookRegistry::new(
+                crate::hooks::MESH_INIT_TRIGGERS,
+            ));
+            #[cfg(feature = "advanced-hooks")]
+            {
+                let cel = micro_cel::hooks::CelHookEngine::new();
+                cel.register_caller(Arc::new(crate::hooks::MeshInitHookCaller::new(
+                    weak.clone(),
+                )));
+                hooks.set_trigger_compiler(cel);
+            }
+            #[cfg(not(feature = "advanced-hooks"))]
+            micro_cel::hooks::register_policy_cel(&hooks);
+            Self {
+                config,
+                config_dirs: Mutex::new(config_dirs),
+                services,
+                configs: Arc::new(Mutex::new(HashMap::new())),
+                pending_activation_contexts: Arc::new(Mutex::new(HashMap::new())),
+                terminal_sessions: Arc::new(Mutex::new(HashMap::new())),
+                next_terminal_id: AtomicU64::new(1),
+                observer,
+                resource_manager,
+                tracked_child_pids: Mutex::new(None),
+                shutdown_tx,
+                service_exit_tx,
+                device_event_tx,
+                net_event_tx,
+                scheduler_tx,
+                activation_listeners: tokio::sync::Mutex::new(Default::default()),
+                reload_lock: tokio::sync::Mutex::new(()),
+                reloading_services: Mutex::new(Vec::new()),
+                tty_watchers: tokio::sync::Mutex::new(Default::default()),
+                early_exits: Mutex::new(HashMap::new()),
+                notify_receivers: Arc::new(Mutex::new(HashMap::new())),
+                exec_target: Mutex::new(None),
+                self_argv: Mutex::new(std::env::args().collect()),
+                vm_mode: std::sync::atomic::AtomicBool::new(false),
+                hooks,
+            }
         })
     }
 
     fn notify_service_exit(&self, name: &str) {
         let _ = self.service_exit_tx.send(name.to_string());
+    }
+
+    /// Broadcast a hardware or injected device event to interested internal watchers.
+    pub fn broadcast_device_event(&self, event: crate::uevent::DeviceEvent) {
+        let _ = self.device_event_tx.send(event);
+    }
+
+    /// Broadcast a route-netlink or namespace registration event to interested internal watchers.
+    pub fn broadcast_net_event(&self, event: crate::netlink_route::NetEvent) {
+        let _ = self.net_event_tx.send(event);
+    }
+
+    fn stop_for_config_restart(
+        &self,
+        name: &str,
+        config: &AppConfig,
+        target_state: states::ServiceState,
+    ) -> Option<u32> {
+        let maybe_pid = {
+            let mut services = self.services.lock();
+            if let Some(proc) = services.get_mut(name) {
+                proc.config = config.clone();
+                let _ = states::transition(
+                    proc,
+                    states::LifecycleEvent::StopRequested {
+                        initiator: states::StopInitiator::Requested,
+                    },
+                );
+                proc.target_state = target_state;
+                proc.stop_reason = None;
+                proc.consecutive_failures = 0;
+                proc.next_restart_at = None;
+                proc.pid
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = maybe_pid {
+            let _ = process::send_signal(pid, libc::SIGTERM);
+        }
+        maybe_pid
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_service_alive(&self, name: &str) -> bool {
+        self.services
+            .lock()
+            .get(name)
+            .is_some_and(|proc| proc.pid.is_some() || proc.state != states::ServiceState::Stopped)
+    }
+
+    pub(crate) async fn run_pre_start_hook(
+        &self,
+        config: &mut AppConfig,
+        fallback_uid: u32,
+        trigger: &str,
+    ) -> std::result::Result<(), String> {
+        if !self.hooks.has_triggers("service.pre_start") {
+            return Ok(());
+        }
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("service".into(), serde_json::json!(config.name));
+        fields.insert("command".into(), serde_json::json!(config.command));
+        fields.insert(
+            "uid".into(),
+            serde_json::json!(config.uid.unwrap_or(fallback_uid)),
+        );
+        fields.insert("gid".into(), serde_json::json!(config.gid));
+        fields.insert("trigger".into(), serde_json::json!(trigger));
+        fields.insert("env".into(), serde_json::json!(config.env));
+        let outcome = self.hooks.fire("service.pre_start", &fields).await;
+        if outcome.is_denied() {
+            return Err(outcome
+                .deny_reason()
+                .unwrap_or("denied by service.pre_start hook")
+                .to_string());
+        }
+        let mut hook_env = crate::hooks::extract_env_mutations(&outcome.mutations);
+        scrub_dangerous_env(&mut hook_env, config);
+        config.env.extend(hook_env);
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_variables))]
+    pub(crate) async fn fire_post_start_hook(&self, name: &str, pid: u32, trigger: &str) {
+        #[cfg(feature = "advanced-hooks")]
+        {
+            if !self.hooks.has_triggers("service.post_start") {
+                return;
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("service".into(), serde_json::json!(name));
+            fields.insert("pid".into(), serde_json::json!(pid));
+            fields.insert("trigger".into(), serde_json::json!(trigger));
+            let _ = self.hooks.fire("service.post_start", &fields).await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn spawn_tty_activated_service(&self, config: AppConfig) -> Result<u32> {
+        let daemon_uid = unsafe { libc::geteuid() };
+        if let Some(ref rm) = self.resource_manager
+            && !rm.can_start(&config)
+        {
+            anyhow::bail!("insufficient resources to start service");
+        }
+        let pid = self
+            .start_service_with_config_triggered(config.clone(), None, daemon_uid, "tty")
+            .await?;
+        let mut services = self.services.lock();
+        if let Some(proc) = services.get_mut(&config.name) {
+            proc.consecutive_failures = 0;
+        }
+        Ok(pid)
+    }
+
+    /// Recompile and atomically swap trigger chains from currently loaded configs.
+    pub fn reload_hooks(&self) -> Result<()> {
+        let config_dirs = self.config_dirs.lock().clone();
+        let triggers = {
+            let configs = self.configs.lock();
+            crate::hooks::collect_triggers(&configs, &config_dirs)
+        };
+        self.hooks.load_configs(&triggers)
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) fn hook_status_snapshot(&self, name: Option<&str>) -> serde_json::Value {
+        let services = self.services.lock();
+        let mut running = 0usize;
+        let mut by_name = serde_json::Map::new();
+        for (svc_name, proc) in services.iter() {
+            if let Some(filter) = name
+                && svc_name != filter
+            {
+                continue;
+            }
+            let state = proc.protocol_state();
+            if state == ServiceState::Running {
+                running += 1;
+            }
+            let state_str = match state {
+                ServiceState::Stopped => "stopped",
+                ServiceState::Starting => "starting",
+                ServiceState::Running => "running",
+                ServiceState::Frozen => "frozen",
+                ServiceState::Stopping => "stopping",
+                ServiceState::Failed => "failed",
+            };
+            by_name.insert(
+                svc_name.clone(),
+                serde_json::json!({
+                    "state": state_str,
+                    "pid": proc.pid,
+                }),
+            );
+        }
+        serde_json::json!({
+            "total": by_name.len(),
+            "running": running,
+            "services": by_name,
+        })
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) fn hook_list_services(&self) -> Vec<String> {
+        let configs = self.configs.lock();
+        let mut names: Vec<String> = configs.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) fn ok_hook_object(
+        data: Option<serde_json::Value>,
+        fallback: serde_json::Value,
+    ) -> serde_json::Value {
+        match data {
+            Some(serde_json::Value::Object(mut map)) => {
+                map.entry("ok".to_owned())
+                    .or_insert_with(|| serde_json::Value::Bool(true));
+                serde_json::Value::Object(map)
+            }
+            Some(other) => serde_json::json!({ "ok": true, "result": other }),
+            None => match fallback {
+                serde_json::Value::Object(mut map) => {
+                    map.entry("ok".to_owned())
+                        .or_insert_with(|| serde_json::Value::Bool(true));
+                    serde_json::Value::Object(map)
+                }
+                other => serde_json::json!({ "ok": true, "result": other }),
+            },
+        }
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) async fn hook_start_service(
+        self: &Arc<Self>,
+        name: &str,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+    ) -> Result<serde_json::Value> {
+        let resp = self.start_request_impl(name, args, env, None, 0, 0).await;
+        if resp.success {
+            Ok(Self::ok_hook_object(
+                resp.data,
+                serde_json::json!({ "started": name }),
+            ))
+        } else {
+            anyhow::bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "start service failed".to_owned())
+            )
+        }
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) async fn hook_stop_service(&self, name: &str) -> Result<serde_json::Value> {
+        let resp = self.handle_stop(name, None, 0, 0).await;
+        if resp.success {
+            Ok(Self::ok_hook_object(
+                resp.data,
+                serde_json::json!({ "stopped": name }),
+            ))
+        } else {
+            anyhow::bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "stop service failed".to_owned())
+            )
+        }
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) async fn hook_restart_service(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<serde_json::Value> {
+        let stop_resp = self.handle_stop(name, None, 0, 0).await;
+        if !stop_resp.success
+            && !stop_resp
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("not running"))
+        {
+            anyhow::bail!(
+                "{}",
+                stop_resp
+                    .error
+                    .unwrap_or_else(|| "stop during restart failed".to_owned())
+            );
+        }
+        self.hook_start_service(name, Vec::new(), HashMap::new())
+            .await
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) async fn hook_freeze_service(
+        &self,
+        name: &str,
+        reason: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let resp = self.handle_freeze(name, reason, 0, 0).await;
+        if resp.success {
+            Ok(Self::ok_hook_object(
+                resp.data,
+                serde_json::json!({ "frozen": name }),
+            ))
+        } else {
+            anyhow::bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "freeze service failed".to_owned())
+            )
+        }
+    }
+
+    #[cfg(feature = "advanced-hooks")]
+    pub(crate) async fn hook_unfreeze_service(&self, name: &str) -> Result<serde_json::Value> {
+        let resp = self.handle_unfreeze(name, 0, 0).await;
+        if resp.success {
+            Ok(Self::ok_hook_object(
+                resp.data,
+                serde_json::json!({ "unfrozen": name }),
+            ))
+        } else {
+            anyhow::bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "unfreeze service failed".to_owned())
+            )
+        }
+    }
+
+    pub(crate) async fn check_control_request_hook(
+        &self,
+        request: &Request,
+        peer_uid: u32,
+    ) -> Option<Response> {
+        if !self.hooks.has_triggers("control.request") {
+            return None;
+        }
+        let (action, service, args) = match request {
+            Request::Start { name, args, .. } => {
+                ("start", Some(name.as_str()), serde_json::json!(args))
+            }
+            Request::Stop { name, signal } => (
+                "stop",
+                Some(name.as_str()),
+                serde_json::json!({ "signal": signal }),
+            ),
+            Request::Freeze { name, reason } => (
+                "freeze",
+                Some(name.as_str()),
+                serde_json::json!({ "reason": format!("{reason:?}") }),
+            ),
+            Request::Unfreeze { name } => ("unfreeze", Some(name.as_str()), serde_json::json!({})),
+            Request::Status { name } => ("status", name.as_deref(), serde_json::json!({})),
+            Request::Reload => ("reload", None, serde_json::json!({})),
+            Request::Reconcile => ("reconcile", None, serde_json::json!({})),
+            Request::Shutdown => ("shutdown", None, serde_json::json!({})),
+            Request::PrepareActivation { name, .. } => (
+                "prepare_activation",
+                Some(name.as_str()),
+                serde_json::json!({}),
+            ),
+            Request::StartTerminal { name, .. } => {
+                ("start_terminal", Some(name.as_str()), serde_json::json!({}))
+            }
+            Request::RegisterNamespace { name, .. } => (
+                "register_namespace",
+                Some(name.as_str()),
+                serde_json::json!({}),
+            ),
+            Request::ConfigDir { action, dir, .. } => (
+                "config_dir",
+                None,
+                serde_json::json!({ "action": action, "dir": dir }),
+            ),
+            Request::Processes => ("processes", None, serde_json::json!({})),
+            Request::Process { pid } => ("process", None, serde_json::json!({ "pid": pid })),
+            Request::ProcessOnly { pid } => {
+                ("process_only", None, serde_json::json!({ "pid": pid }))
+            }
+            Request::Cgroups => ("cgroups", None, serde_json::json!({})),
+            Request::Cgroup { path } => ("cgroup", None, serde_json::json!({ "path": path })),
+            Request::Pressure => ("pressure", None, serde_json::json!({})),
+            Request::Event {
+                name,
+                source,
+                event,
+                ..
+            } => {
+                let preview = name.as_deref().or_else(|| match event.as_ref() {
+                    Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                    Some(serde_json::Value::Object(obj)) => obj
+                        .get("name")
+                        .or_else(|| obj.get("type"))
+                        .or_else(|| obj.get("kind"))
+                        .and_then(serde_json::Value::as_str),
+                    _ => None,
+                });
+                (
+                    "event",
+                    None,
+                    serde_json::json!({ "name": preview, "source": source }),
+                )
+            }
+            _ => ("other", None, serde_json::json!({})),
+        };
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("action".into(), serde_json::json!(action));
+        fields.insert("service".into(), serde_json::json!(service));
+        fields.insert("caller_uid".into(), serde_json::json!(peer_uid));
+        fields.insert("caller_pid".into(), serde_json::Value::Null);
+        fields.insert("impersonated_user".into(), serde_json::Value::Null);
+        fields.insert("args".into(), args);
+        let outcome = self.hooks.fire("control.request", &fields).await;
+        if outcome.is_denied() {
+            Some(Response::err(
+                outcome
+                    .deny_reason()
+                    .unwrap_or("denied by control.request hook"),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_variables))]
+    fn spawn_service_exit_hook(
+        &self,
+        service: &str,
+        pid: u32,
+        exit_code: i32,
+        uptime_ms: Option<u64>,
+        restart_count: u32,
+    ) {
+        #[cfg(feature = "advanced-hooks")]
+        {
+            if !self.hooks.has_triggers("service.exit") {
+                return;
+            }
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let hooks = Arc::clone(&self.hooks);
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("service".into(), serde_json::json!(service));
+            fields.insert("pid".into(), serde_json::json!(pid));
+            fields.insert("exit_code".into(), serde_json::json!(exit_code));
+            fields.insert("signal".into(), serde_json::Value::Null);
+            fields.insert("uptime_ms".into(), serde_json::json!(uptime_ms));
+            fields.insert("restart_count".into(), serde_json::json!(restart_count));
+            handle.spawn(async move {
+                let _ = hooks.fire("service.exit", &fields).await;
+            });
+        }
     }
 
     /// Bind the sd_notify-compatible channel (phase 2b) for one service.
@@ -629,7 +1067,7 @@ impl Daemon {
     pub async fn run(self: &Arc<Self>) -> Result<()> {
         info!("daemon_starting");
 
-        self.start_background_tasks();
+        self.start_background_tasks().await?;
 
         // Start control server (blocks)
         let server =
@@ -640,17 +1078,26 @@ impl Daemon {
     }
 
     /// Start resource manager and background monitoring tasks.
-    pub fn start_background_tasks(self: &Arc<Self>) {
-        // 1. Load configs
+    pub async fn start_background_tasks(self: &Arc<Self>) -> Result<()> {
+        // 1. Load configs and validate/install startup triggers before changing
+        // live state, cleaning scopes, spawning watchers, or starting services.
         let entries = self.config_dirs.lock().clone();
         let loaded_configs = config::load_startup_configs_from_entries(&entries);
         info!(count = loaded_configs.len(), "service_configs_loaded");
 
+        let mut startup_map = HashMap::new();
+        for cfg in &loaded_configs {
+            startup_map.insert(cfg.name.clone(), cfg.clone());
+        }
+        let startup_triggers = crate::hooks::collect_triggers(&startup_map, &entries);
+        if let Err(error) = self.hooks.load_configs(&startup_triggers) {
+            error!(error = %error, "load_startup_triggers_failed");
+            return Err(error);
+        }
+
         {
             let mut configs = self.configs.lock();
-            for cfg in &loaded_configs {
-                configs.insert(cfg.name.clone(), cfg.clone());
-            }
+            configs.extend(startup_map);
         }
 
         // A previous mesh-init can leave children alive after it exits or is
@@ -678,6 +1125,8 @@ impl Daemon {
         Self::spawn_pressure_policy_task(self.clone());
 
         self.start_process_observer();
+        crate::uevent::spawn_uevent_watcher(self.clone());
+        crate::netlink_route::spawn_rtnetlink_watcher(self.clone());
 
         // 3. Spawn child process manager before autostart so non-PID1 runs
         // can register service PIDs for SIGCHLD reaping.
@@ -711,9 +1160,17 @@ impl Daemon {
                 .await
                 .reconcile(listener_daemon.clone(), &configs)
                 .await;
+            listener_daemon
+                .tty_watchers
+                .lock()
+                .await
+                .reconcile(listener_daemon.clone(), &configs, &HashSet::new())
+                .await;
         });
         for cfg in init_configs.iter().chain(other_configs.iter()) {
-            if !cfg.activation.is_empty() {
+            if cfg.tty_activate_on_input {
+                continue;
+            } else if !cfg.activation.is_empty() {
                 if is_exec_service(cfg) {
                     start_exec_service_with_activation(self.clone(), cfg.clone());
                 }
@@ -724,7 +1181,7 @@ impl Daemon {
                     .map(|t| !t.trim().is_empty())
                     .unwrap_or(false);
                 if should_autostart {
-                    if let Err(e) = self.start_service_internal(&cfg.name) {
+                    if let Err(e) = self.start_service_internal(&cfg.name, "autostart").await {
                         error!(service = %cfg.name, error = %e, "autostart_service_failed");
                     }
                 } else {
@@ -732,6 +1189,8 @@ impl Daemon {
                 }
             }
         }
+
+        Ok(())
     }
 
     fn start_process_observer(&self) {
@@ -800,7 +1259,7 @@ impl Daemon {
                         }
                     } => {}
                 }
-                daemon_clone.check_restarts();
+                daemon_clone.check_restarts().await;
                 // Idle policy needs an Arc for its async handshake tasks.
                 let policy_daemon = daemon_clone.clone();
                 tokio::spawn(async move {
@@ -817,6 +1276,9 @@ impl Daemon {
         peer_uid: u32,
         peer_gid: u32,
     ) -> Response {
+        if let Some(resp) = self.check_control_request_hook(&request, peer_uid).await {
+            return resp;
+        }
         match request {
             Request::Start {
                 name,
@@ -900,13 +1362,18 @@ impl Daemon {
             Request::FreezeCgroup { path, freeze } => {
                 self.handle_observer_freeze_cgroup(&path, freeze, peer_uid)
             }
+            Request::Event {
+                name,
+                source,
+                data,
+                event,
+            } => self.handle_event(name, source, data, event, peer_uid).await,
             // Job scheduling requests are handled by the JobScheduler, not the main Daemon service manager
             Request::ScheduleJob { .. }
             | Request::CancelJob { .. }
             | Request::EnqueueWork { .. }
             | Request::ListJobs
-            | Request::JobFinished { .. }
-            | Request::Event { .. } => Response::err(
+            | Request::JobFinished { .. } => Response::err(
                 "Job scheduling requests are not handled directly by the daemon socket yet.",
             ),
         }
@@ -922,6 +1389,9 @@ impl Daemon {
     ) -> Response {
         if fds.is_empty() {
             return Response::err("request is missing passed file descriptors");
+        }
+        if let Some(resp) = self.check_control_request_hook(&request, peer_uid).await {
+            return resp;
         }
 
         match request {
@@ -951,6 +1421,7 @@ impl Daemon {
                 }
                 let fd = fds.into_iter().next().expect("one fd");
                 self.handle_register_namespace(&name, kind, target_pid, fd, peer_uid, peer_gid)
+                    .await
             }
             _ => Response::err("request does not accept passed file descriptors"),
         }
@@ -972,7 +1443,7 @@ impl Daemon {
     // Request Handlers
     // ========================================================================
 
-    fn handle_register_namespace(
+    async fn handle_register_namespace(
         &self,
         name: &str,
         kind: NamespaceKind,
@@ -983,6 +1454,42 @@ impl Daemon {
     ) -> Response {
         if let Err(reason) = crate::config::validate_cgroup_name(name) {
             return Response::err(format!("invalid service name: {reason}"));
+        }
+
+        let service_pid = {
+            let services = self.services.lock();
+            let Some(proc) = services.get(name) else {
+                return Response::err(format!("service '{}' not found", name));
+            };
+            if proc.pid.is_none() {
+                return Response::err(format!("service '{}' is not running", name));
+            }
+            if let Err(resp) = check_impersonation(
+                peer_uid,
+                peer_gid,
+                proc.config.uid.unwrap_or(peer_uid),
+                proc.config.gid,
+                name,
+            ) {
+                return resp;
+            }
+            target_pid
+                .or(proc.namespace_pid)
+                .or(proc.pid)
+                .expect("checked running")
+        };
+
+        let net_event =
+            crate::netlink_route::NetEvent::from_registered_namespace(name, kind, service_pid);
+        #[cfg(feature = "advanced-hooks")]
+        if self.hooks.has_triggers("net.event") {
+            let outcome = self
+                .hooks
+                .fire("net.event", &net_event.to_hook_fields())
+                .await;
+            if outcome.is_denied() {
+                return Response::err(outcome.deny_reason().unwrap_or("denied by net.event hook"));
+            }
         }
 
         let attach = {
@@ -1029,19 +1536,19 @@ impl Daemon {
                 }
             }
 
+            let current_pid = proc.namespace_pid.or(proc.pid).expect("checked running");
             if proc.config.network.backend == mesh::config::NetworkBackend::MeshTun
                 && proc.netns_fd.is_some()
                 && !proc.mesh_tun_attached
             {
-                let service_pid = proc.namespace_pid.or(proc.pid).expect("checked running");
                 let userns_path = proc
                     .userns_fd
                     .as_ref()
-                    .map(|_| format!("/proc/{service_pid}/ns/user"));
+                    .map(|_| format!("/proc/{current_pid}/ns/user"));
                 Some((
                     proc.config.name.clone(),
                     proc.config.network.clone(),
-                    format!("/proc/{service_pid}/ns/net"),
+                    format!("/proc/{current_pid}/ns/net"),
                     userns_path,
                 ))
             } else {
@@ -1063,6 +1570,8 @@ impl Daemon {
             }
         }
 
+        self.broadcast_net_event(net_event);
+
         Response::ok_with_data(serde_json::json!({
             "name": name,
             "kind": kind,
@@ -1071,7 +1580,7 @@ impl Daemon {
     }
 
     async fn handle_start(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         extra_args: Vec<String>,
         extra_env: HashMap<String, String>,
@@ -1084,7 +1593,7 @@ impl Daemon {
     }
 
     async fn start_request_impl(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         extra_args: Vec<String>,
         mut extra_env: HashMap<String, String>,
@@ -1128,6 +1637,17 @@ impl Daemon {
                     };
                     match config::load_app_config(&reload_path) {
                         Ok(mut new_cfg) => {
+                            let matching_entry = self
+                                .config_dirs
+                                .lock()
+                                .iter()
+                                .find(|entry| {
+                                    config::dir_matches_source(
+                                        &entry.dir,
+                                        &reload_path.to_string_lossy(),
+                                    )
+                                })
+                                .cloned();
                             if is_on_demand && unsafe { libc::getuid() } == 0 {
                                 match config::resolve_or_create_app_identity(name) {
                                     Ok(identity) => {
@@ -1143,22 +1663,16 @@ impl Daemon {
                                 }
                                 new_cfg.user = None;
                                 new_cfg.group = None;
-                            } else if !is_on_demand {
-                                let matching_entry = self
-                                    .config_dirs
-                                    .lock()
-                                    .iter()
-                                    .find(|entry| {
-                                        config::dir_matches_source(
-                                            &entry.dir,
-                                            &reload_path.to_string_lossy(),
-                                        )
-                                    })
-                                    .cloned();
-                                if let Some(entry) = matching_entry {
-                                    config::apply_config_dir_policy(&mut new_cfg, &entry);
-                                }
+                                new_cfg.triggers.clear();
+                            } else if let Some(entry) = &matching_entry {
+                                config::apply_config_dir_policy(&mut new_cfg, entry);
                             }
+                            let trusted_dirs = matching_entry.into_iter().collect::<Vec<_>>();
+                            config::strip_untrusted_triggers(
+                                &mut new_cfg,
+                                &trusted_dirs,
+                                "cached_reload_untrusted",
+                            );
                             debug!(
                                 service = %name,
                                 path = %reload_path.display(),
@@ -1169,16 +1683,41 @@ impl Daemon {
                         }
                         Err(e) => {
                             warn!(service = %name, error = %e, "reload_config_failed_using_cached");
-                            cfg.clone()
+                            let mut cached = cfg.clone();
+                            let dirs = self.config_dirs.lock().clone();
+                            config::strip_untrusted_triggers(
+                                &mut cached,
+                                &dirs,
+                                "cached_fallback_untrusted",
+                            );
+                            cached
                         }
                     }
                 } else {
-                    cfg.clone()
+                    let mut cached = cfg.clone();
+                    let dirs = self.config_dirs.lock().clone();
+                    config::strip_untrusted_triggers(
+                        &mut cached,
+                        &dirs,
+                        "cached_in_memory_untrusted",
+                    );
+                    cached
                 }
             } else {
                 if let Some(service_path) = config::select_on_demand_config(name) {
                     match config::load_app_config(&service_path) {
                         Ok(mut new_cfg) => {
+                            let matching_entry = self
+                                .config_dirs
+                                .lock()
+                                .iter()
+                                .find(|entry| {
+                                    config::dir_matches_source(
+                                        &entry.dir,
+                                        &service_path.to_string_lossy(),
+                                    )
+                                })
+                                .cloned();
                             // In root mode, app identity is owned by /home/<service>
                             // and persisted in /home/system/etc/uidmap when needed.
                             if unsafe { libc::getuid() } == 0 {
@@ -1196,7 +1735,16 @@ impl Daemon {
                                 }
                                 new_cfg.user = None;
                                 new_cfg.group = None;
+                                new_cfg.triggers.clear();
+                            } else if let Some(entry) = &matching_entry {
+                                config::apply_config_dir_policy(&mut new_cfg, entry);
                             }
+                            let trusted_dirs = matching_entry.into_iter().collect::<Vec<_>>();
+                            config::strip_untrusted_triggers(
+                                &mut new_cfg,
+                                &trusted_dirs,
+                                "on_demand_untrusted",
+                            );
 
                             info!(
                                 service = %name,
@@ -1253,33 +1801,15 @@ impl Daemon {
         }
 
         // If running but config changed, restart it by updating the config in place,
-        // sending SIGTERM, and letting the restart loop bring it back with the new config.
-        if should_restart {
-            let maybe_pid = {
-                let mut services = self.services.lock();
-                if let Some(proc) = services.get_mut(name) {
-                    proc.config = config.clone();
-                    let _ = states::transition(
-                        proc,
-                        states::LifecycleEvent::StopRequested {
-                            initiator: states::StopInitiator::Requested,
-                        },
-                    );
-                    // Config change restart: keep the service wanted Running.
-                    proc.target_state = states::ServiceState::Running;
-                    proc.stop_reason = None;
-                    // Don't change target_state so it restarts
-                    proc.consecutive_failures = 0;
-                    proc.next_restart_at = None;
-                    proc.pid
-                } else {
-                    None
-                }
-            };
-            if let Some(pid) = maybe_pid {
-                let _ = process::send_signal(pid, libc::SIGTERM);
-                return Response::ok_with_data(serde_json::json!({"restarting": true}));
-            }
+        // sending SIGTERM, and letting the restart loop (or re-armed TTY watcher)
+        // bring it back with the new config.
+        if should_restart
+            && !config.tty_activate_on_input
+            && self
+                .stop_for_config_restart(name, &config, states::ServiceState::Running)
+                .is_some()
+        {
+            return Response::ok_with_data(serde_json::json!({"restarting": true}));
         }
 
         // Merge extra args and caller env.
@@ -1287,6 +1817,30 @@ impl Daemon {
         scrub_dangerous_env(&mut extra_env, &config);
         config.env.extend(extra_env);
         apply_activation_context_env(&mut config, context);
+
+        if config.tty_activate_on_input {
+            if should_restart {
+                self.stop_for_config_restart(name, &config, states::ServiceState::Stopped);
+            }
+            return match self
+                .tty_watchers
+                .lock()
+                .await
+                .arm(self.clone(), config)
+                .await
+            {
+                Ok(already_armed) if should_restart => Response::ok_with_data(serde_json::json!({
+                    "armed": true,
+                    "restarting": true,
+                    "already_armed": already_armed,
+                })),
+                Ok(already_armed) => Response::ok_with_data(serde_json::json!({
+                    "armed": true,
+                    "already_armed": already_armed,
+                })),
+                Err(e) => Response::err(e.to_string()),
+            };
+        }
 
         // Phase 1: a frozen or freezing service is woken, never respawned.
         let state_probe = {
@@ -1297,7 +1851,10 @@ impl Daemon {
             state_probe,
             Some(states::ServiceState::Frozen { .. }) | Some(states::ServiceState::Freezing { .. })
         ) {
-            return match self.ensure_running(name, Some(config), None).await {
+            return match self
+                .ensure_running_triggered(name, Some(config), None, peer_uid, "control")
+                .await
+            {
                 Ok(outcome) => Response::ok_with_data(serde_json::json!({
                     "pid": ensure_outcome_pid(&outcome),
                     "outcome": ensure_outcome_label(&outcome),
@@ -1313,289 +1870,20 @@ impl Daemon {
             return Response::err("insufficient resources to start service");
         }
 
+        match self
+            .start_service_with_config_triggered(config, None, peer_uid, "control")
+            .await
         {
-            let mut services = self.services.lock();
-            if let Some(proc) = services.get_mut(name) {
-                proc.consecutive_failures = 0;
-            }
-        }
-
-        match self.start_service_with_config(config, None) {
-            Ok(pid) => Response::ok_with_data(serde_json::json!({"pid": pid})),
-            Err(e) => Response::err(e.to_string()),
-        }
-    }
-
-    fn handle_start_terminal(
-        &self,
-        name: &str,
-        home: &str,
-        uid: u32,
-        gid: Option<u32>,
-        pty: bool,
-        mut extra_env: HashMap<String, String>,
-        context: Option<ActivationContext>,
-        command: Option<String>,
-        mut fds: Vec<OwnedFd>,
-        peer_uid: u32,
-        peer_gid: u32,
-    ) -> Response {
-        if let Err(reason) = crate::config::validate_cgroup_name(name) {
-            return Response::err(format!("invalid service name: {reason}"));
-        }
-        // Authorization: a non-privileged peer may only spawn processes as
-        // itself. Privileged UIDs (root, system, sshd — see `privileged_uids`)
-        // may target any UID. This prevents privilege escalation where an
-        // authorized non-privileged peer requests uid=0.
-        if let Err(resp) = check_impersonation(peer_uid, peer_gid, uid, gid, name) {
-            return resp;
-        }
-        let home_path = std::path::Path::new(home);
-        if !home_path.is_dir() {
-            return Response::err(format!("home directory '{}' does not exist", home));
-        }
-        // A16: Validate that the home directory is owned by the target
-        // UID. Otherwise a privileged ssh-mesh peer could set HOME
-        // to any directory, influencing the child's startup scripts.
-        if let Ok(metadata) = std::fs::metadata(home_path) {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.uid() != uid {
-                return Response::err(format!(
-                    "home directory '{}' is owned by UID {}, not the target UID {}",
-                    home,
-                    metadata.uid(),
-                    uid
-                ));
-            }
-        }
-
-        let mut config = {
-            let configs = self.configs.lock();
-            configs.get(name).cloned()
-        }
-        .unwrap_or_else(|| {
-            let current_uid = unsafe { libc::getuid() };
-            let current_gid = unsafe { libc::getgid() };
-            let run_as_uid = if current_uid == 0 { uid } else { current_uid };
-            let run_as_gid = if current_uid == 0 {
-                gid.unwrap_or(uid)
-            } else {
-                current_gid
-            };
-
-            let mut env = HashMap::new();
-            env.insert("HOME".to_string(), home.to_string());
-            env.insert("USER".to_string(), name.to_string());
-            env.insert("LOGNAME".to_string(), name.to_string());
-            let shell = preferred_shell();
-            env.insert("SHELL".to_string(), shell.to_string());
-            env.insert("TERM".to_string(), "xterm-256color".to_string());
-
-            AppConfig {
-                name: name.to_string(),
-                command: shell.to_string(),
-                args: vec!["-l".to_string()],
-                uid: Some(run_as_uid),
-                gid: Some(run_as_gid),
-                user: None,
-                group: None,
-                env,
-                oneshot: true,
-                ..Default::default()
-            }
-        });
-
-        if config.uid.is_none() {
-            config.uid = Some(if unsafe { libc::getuid() } == 0 {
-                uid
-            } else {
-                unsafe { libc::getuid() }
-            });
-        }
-        if config.gid.is_none() {
-            config.gid = Some(if unsafe { libc::getuid() } == 0 {
-                gid.unwrap_or(uid)
-            } else {
-                unsafe { libc::getgid() }
-            });
-        }
-        config
-            .env
-            .entry("HOME".to_string())
-            .or_insert_with(|| home.to_string());
-        config
-            .env
-            .entry("USER".to_string())
-            .or_insert_with(|| name.to_string());
-        config
-            .env
-            .entry("LOGNAME".to_string())
-            .or_insert_with(|| name.to_string());
-        scrub_dangerous_env(&mut extra_env, &config);
-        config.env.extend(extra_env);
-        apply_activation_context_env(&mut config, context);
-
-        if let Some(command) = command {
-            config.command = if config.root_directory.is_some() {
-                "/bin/sh".to_string()
-            } else {
-                preferred_shell().to_string()
-            };
-            config.args = vec!["-c".to_string(), command];
-            config.oneshot = true;
-        }
-
-        // Final authorization guard on the resolved config. The config file
-        // may have specified a uid different from the request; a non-privileged
-        // peer must not benefit from that.
-        if let Err(resp) = check_impersonation(
-            peer_uid,
-            peer_gid,
-            config.uid.unwrap_or(peer_uid),
-            config.gid,
-            name,
-        ) {
-            return resp;
-        }
-
-        let cg =
-            crate::cgroup::create_cgroup(name).unwrap_or_else(|_| "/sys/fs/cgroup".to_string());
-        let (retained_pty, activation_fd) = if pty {
-            if fds.len() != 1 {
-                return Response::err(format!("pty terminal expected 1 fd, got {}", fds.len()));
-            }
-            let fd = fds.pop().expect("one fd");
-            let retained_pty = match fd.try_clone() {
-                Ok(fd) => Some(fd),
-                Err(e) => return Response::err(format!("failed to retain PTY fd: {}", e)),
-            };
-            (retained_pty, process::ActivationFd::Pty(fd))
-        } else if fds.len() == 1 {
-            (
-                None,
-                process::ActivationFd::Stdio(fds.pop().expect("one fd")),
-            )
-        } else if fds.len() == 3 {
-            let stderr = fds.pop().expect("stderr fd");
-            let stdout = fds.pop().expect("stdout fd");
-            let stdin = fds.pop().expect("stdin fd");
-            (
-                None,
-                process::ActivationFd::StdioPipes {
-                    stdin,
-                    stdout,
-                    stderr,
-                },
-            )
-        } else {
-            return Response::err(format!(
-                "stdio terminal expected 1 or 3 fds, got {}",
-                fds.len()
-            ));
-        };
-
-        match process::spawn_process(&config, &cg, Some(activation_fd)) {
-            Ok((pid, _)) => {
-                if let Some(ref tracked) = *self.tracked_child_pids.lock() {
-                    tracked.lock().insert(pid);
+            Ok(pid) => {
+                {
+                    let mut services = self.services.lock();
+                    if let Some(proc) = services.get_mut(name) {
+                        proc.consecutive_failures = 0;
+                    }
                 }
-                let terminal_id = format!(
-                    "term-{}",
-                    self.next_terminal_id.fetch_add(1, Ordering::Relaxed)
-                );
-                self.terminal_sessions.lock().insert(
-                    terminal_id.clone(),
-                    TerminalSession {
-                        name: name.to_string(),
-                        pid,
-                        pty_fd: retained_pty,
-                        pidfd: process::open_pidfd(pid).ok(),
-                    },
-                );
-                Response::ok_with_data(serde_json::json!({
-                    "pid": pid,
-                    "terminal_id": terminal_id
-                }))
+                self.tty_watchers.lock().await.disarm(name).await;
+                Response::ok_with_data(serde_json::json!({"pid": pid}))
             }
-            Err(e) => Response::err(e.to_string()),
-        }
-    }
-
-    fn handle_terminal_resize(
-        &self,
-        terminal_id: &str,
-        col_width: u32,
-        row_height: u32,
-        pix_width: u32,
-        pix_height: u32,
-    ) -> Response {
-        let terminals = self.terminal_sessions.lock();
-        let Some(session) = terminals.get(terminal_id) else {
-            return Response::err(format!("terminal session '{}' not found", terminal_id));
-        };
-        let Some(fd) = session.pty_fd.as_ref() else {
-            return Response::err(format!("terminal session '{}' has no PTY", terminal_id));
-        };
-
-        let mut winsize = libc::winsize {
-            ws_row: row_height as u16,
-            ws_col: col_width as u16,
-            ws_xpixel: pix_width as u16,
-            ws_ypixel: pix_height as u16,
-        };
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &mut winsize) };
-        if rc < 0 {
-            return Response::err(format!(
-                "failed to resize terminal '{}': {}",
-                terminal_id,
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        Response::ok_with_data(serde_json::json!({"terminal_id": terminal_id}))
-    }
-
-    fn handle_terminal_command(
-        &self,
-        terminal_id: &str,
-        command: &str,
-        data: serde_json::Value,
-    ) -> Response {
-        let signal = match command {
-            "close" | "hup" => Some(libc::SIGHUP),
-            "signal" => data
-                .get("signal")
-                .and_then(serde_json::Value::as_i64)
-                .map(|signal| signal as i32),
-            _ => {
-                return Response::err(format!(
-                    "unsupported terminal command '{}' for '{}'",
-                    command, terminal_id
-                ));
-            }
-        };
-
-        let Some(signal) = signal else {
-            return Response::err(format!(
-                "terminal command '{}' for '{}' requires a signal",
-                command, terminal_id
-            ));
-        };
-
-        let (pid, pidfd) = {
-            let mut terminals = self.terminal_sessions.lock();
-            let Some(session) = terminals.get_mut(terminal_id) else {
-                return Response::err(format!("terminal session '{}' not found", terminal_id));
-            };
-            (session.pid, session.pidfd.take())
-        };
-
-        match process::send_signal_pidfd(pidfd.as_ref(), pid, signal) {
-            Ok(()) => Response::ok_with_data(serde_json::json!({
-                "terminal_id": terminal_id,
-                "pid": pid,
-                "signal": signal
-            })),
             Err(e) => Response::err(e.to_string()),
         }
     }
@@ -1764,6 +2052,36 @@ impl Daemon {
 
     /// Thaw a frozen service and notify it (phase 2c wake path).
     async fn thaw_service(&self, name: &str, cause: states::UnfreezeCause) {
+        let mut hook_config = {
+            let services = self.services.lock();
+            let Some(proc) = services.get(name) else {
+                return;
+            };
+            let explicit =
+                proc.explicit_freeze && !matches!(proc.state, states::ServiceState::Stopping { .. });
+            let may_thaw = !explicit || cause == states::UnfreezeCause::Requested;
+            let is_thawable = matches!(
+                proc.state,
+                states::ServiceState::Frozen { .. } | states::ServiceState::Freezing { .. }
+            ) && may_thaw;
+            if !is_thawable {
+                return;
+            }
+            proc.config.clone()
+        };
+        let trigger = match cause {
+            states::UnfreezeCause::Requested => "control",
+            states::UnfreezeCause::Activity => "activation",
+            states::UnfreezeCause::PressureCleared => "pressure",
+        };
+        let daemon_uid = unsafe { libc::geteuid() };
+        if let Err(reason) = self
+            .run_pre_start_hook(&mut hook_config, daemon_uid, trigger)
+            .await
+        {
+            warn!(service = %name, %reason, "thaw_denied_by_pre_start_hook");
+            return;
+        }
         let (config, cg) = {
             let mut services = self.services.lock();
             let Some(proc) = services.get_mut(name) else {
@@ -1873,6 +2191,30 @@ impl Daemon {
         self.notify_service_exit(name);
     }
 
+    async fn check_pre_stop_hook(
+        &self,
+        name: &str,
+        pid: Option<u32>,
+        reason: &str,
+    ) -> std::result::Result<(), String> {
+        if !self.hooks.has_triggers("service.pre_stop") {
+            return Ok(());
+        }
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("service".into(), serde_json::json!(name));
+        fields.insert("pid".into(), serde_json::json!(pid));
+        fields.insert("reason".into(), serde_json::json!(reason));
+        let outcome = self.hooks.fire("service.pre_stop", &fields).await;
+        if outcome.is_denied() {
+            Err(outcome
+                .deny_reason()
+                .unwrap_or("denied by service.pre_stop hook")
+                .to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     async fn handle_stop(
         &self,
         name: &str,
@@ -1880,8 +2222,88 @@ impl Daemon {
         peer_uid: u32,
         peer_gid: u32,
     ) -> Response {
+        self.handle_stop_inner(name, signal, peer_uid, peer_gid, true)
+            .await
+    }
+
+    async fn handle_stop_inner(
+        &self,
+        name: &str,
+        signal: Option<i32>,
+        peer_uid: u32,
+        peer_gid: u32,
+        run_pre_stop: bool,
+    ) -> Response {
         if let Err(reason) = crate::config::validate_cgroup_name(name) {
             return Response::err(format!("invalid service name: {reason}"));
+        }
+        if run_pre_stop && self.hooks.has_triggers("service.pre_stop") {
+            let tty_active = self.tty_watchers.lock().await.is_armed(name);
+            let pre_stop_probe = {
+                let services = self.services.lock();
+                let configs = self.configs.lock();
+                services
+                    .get(name)
+                    .map(|proc| {
+                        (
+                            proc.pid,
+                            proc.config.uid.unwrap_or(peer_uid),
+                            proc.config.gid,
+                            tty_active
+                                || matches!(
+                                    proc.protocol_state(),
+                                    ServiceState::Running | ServiceState::Frozen
+                                ),
+                        )
+                    })
+                    .or_else(|| {
+                        configs
+                            .get(name)
+                            .map(|cfg| (None, cfg.uid.unwrap_or(peer_uid), cfg.gid, tty_active))
+                    })
+            };
+            if let Some((pid, svc_uid, svc_gid, active)) = pre_stop_probe {
+                if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+                    return resp;
+                }
+                if active
+                    && let Err(reason) = self.check_pre_stop_hook(name, pid, "requested").await
+                {
+                    return Response::err(reason);
+                }
+            }
+        }
+        let tty_armed = self.tty_watchers.lock().await.is_armed(name);
+        if tty_armed {
+            let auth_target = {
+                let services = self.services.lock();
+                let configs = self.configs.lock();
+                services
+                    .get(name)
+                    .map(|p| (p.config.uid.unwrap_or(peer_uid), p.config.gid))
+                    .or_else(|| {
+                        configs
+                            .get(name)
+                            .map(|c| (c.uid.unwrap_or(peer_uid), c.gid))
+                    })
+            };
+            if let Some((svc_uid, svc_gid)) = auth_target
+                && let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+            {
+                return resp;
+            }
+            if !self.reloading_services.lock().contains(&name.to_string()) {
+                self.tty_watchers.lock().await.disarm(name).await;
+            }
+            let is_alive = self.services.lock().get(name).is_some_and(|p| {
+                matches!(
+                    p.protocol_state(),
+                    ServiceState::Running | ServiceState::Frozen
+                )
+            });
+            if !is_alive {
+                return Response::ok();
+            }
         }
         let (pid, network_pid, pidfd, config) = {
             let mut services = self.services.lock();
@@ -2098,6 +2520,28 @@ impl Daemon {
     async fn handle_unfreeze(&self, name: &str, peer_uid: u32, peer_gid: u32) -> Response {
         if let Err(reason) = crate::config::validate_cgroup_name(name) {
             return Response::err(format!("invalid service name: {reason}"));
+        }
+        let mut hook_config = {
+            let services = self.services.lock();
+            let proc = match services.get(name) {
+                Some(p) if states::is_freezing(p) || p.protocol_state() == ServiceState::Frozen => {
+                    p
+                }
+                Some(_) => return Response::err(format!("service '{}' is not frozen", name)),
+                None => return Response::err(format!("service '{}' not found", name)),
+            };
+            let svc_uid = proc.config.uid.unwrap_or(peer_uid);
+            let svc_gid = proc.config.gid;
+            if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+                return resp;
+            }
+            proc.config.clone()
+        };
+        if let Err(reason) = self
+            .run_pre_start_hook(&mut hook_config, peer_uid, "unfreeze")
+            .await
+        {
+            return Response::err(reason);
         }
         let config = {
             let mut services = self.services.lock();
@@ -2320,6 +2764,209 @@ impl Daemon {
         }
     }
 
+    fn normalize_event_payload(
+        name: Option<String>,
+        source: Option<String>,
+        data: Option<serde_json::Value>,
+        event: Option<serde_json::Value>,
+    ) -> std::result::Result<(String, String, serde_json::Value), Response> {
+        let mut resolved_name = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let mut resolved_source = source
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut resolved_data = data;
+
+        if let Some(env_val) = event {
+            match env_val {
+                serde_json::Value::String(s) => {
+                    if resolved_name.is_none() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            resolved_name = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+                serde_json::Value::Object(mut obj) => {
+                    if resolved_name.is_none() {
+                        for key in ["name", "type", "kind"] {
+                            if let Some(serde_json::Value::String(s)) = obj.remove(key) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    resolved_name = Some(trimmed.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if resolved_source.is_none()
+                        && let Some(serde_json::Value::String(s)) = obj.remove("source")
+                    {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            resolved_source = Some(trimmed.to_owned());
+                        }
+                    }
+                    if resolved_data.is_none() {
+                        resolved_data =
+                            Some(obj.remove("data").unwrap_or(serde_json::Value::Object(obj)));
+                    }
+                }
+                other => {
+                    if resolved_data.is_none() {
+                        resolved_data = Some(other);
+                    }
+                }
+            }
+        }
+
+        let resolved_name =
+            resolved_name.ok_or_else(|| Response::err("event requires a non-empty `name`"))?;
+        let resolved_source = resolved_source.unwrap_or_else(|| "external".to_owned());
+        let resolved_data = resolved_data.unwrap_or_else(|| serde_json::json!({}));
+        Ok((resolved_name, resolved_source, resolved_data))
+    }
+
+    async fn handle_event(
+        self: &Arc<Self>,
+        name: Option<String>,
+        source: Option<String>,
+        data: Option<serde_json::Value>,
+        event: Option<serde_json::Value>,
+        peer_uid: u32,
+    ) -> Response {
+        if let Err(resp) = require_daemon_admin_authorized(peer_uid, "event") {
+            return resp;
+        }
+        let (resolved_name, resolved_source, resolved_data) =
+            match Self::normalize_event_payload(name, source, data, event) {
+                Ok(parts) => parts,
+                Err(resp) => return resp,
+            };
+
+        let mut device_dispatched = false;
+        let mut net_dispatched = false;
+        #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_mut))]
+        let mut chains_evaluated = 0usize;
+        #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_mut))]
+        let mut outputs: Vec<serde_json::Value> = Vec::new();
+        #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_mut))]
+        let mut mutations: std::collections::BTreeMap<String, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        #[cfg_attr(not(feature = "advanced-hooks"), allow(unused_mut))]
+        let mut verdict = mesh::hooks::HookVerdict::Continue;
+
+        let dev_event = if resolved_name == "device.event" || resolved_name == "uevent" {
+            Some(
+                match crate::uevent::DeviceEvent::from_injected(&resolved_data, &resolved_source) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        return Response::err(format!("invalid device.event payload: {err}"));
+                    }
+                },
+            )
+        } else {
+            None
+        };
+
+        let net_event = if resolved_name == "net.event" {
+            Some(
+                match crate::netlink_route::NetEvent::from_injected(
+                    &resolved_data,
+                    &resolved_source,
+                ) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        return Response::err(format!("invalid net.event payload: {err}"));
+                    }
+                },
+            )
+        } else {
+            None
+        };
+
+        #[cfg(feature = "advanced-hooks")]
+        if let Some(ref dev_event) = dev_event
+            && self.hooks.has_triggers("device.event")
+        {
+            let outcome = self
+                .hooks
+                .fire("device.event", &dev_event.to_hook_fields())
+                .await;
+            chains_evaluated += outcome.reports.len();
+            outputs.extend(outcome.outputs.clone());
+            mutations.extend(outcome.mutations.clone());
+            verdict = verdict.combine(outcome.verdict.clone());
+            if outcome.is_denied() {
+                return Response::err(
+                    outcome
+                        .deny_reason()
+                        .unwrap_or("denied by device.event hook"),
+                );
+            }
+        }
+
+        #[cfg(feature = "advanced-hooks")]
+        if let Some(ref net_event) = net_event
+            && self.hooks.has_triggers("net.event")
+        {
+            let outcome = self
+                .hooks
+                .fire("net.event", &net_event.to_hook_fields())
+                .await;
+            chains_evaluated += outcome.reports.len();
+            outputs.extend(outcome.outputs.clone());
+            mutations.extend(outcome.mutations.clone());
+            verdict = verdict.combine(outcome.verdict.clone());
+            if outcome.is_denied() {
+                return Response::err(outcome.deny_reason().unwrap_or("denied by net.event hook"));
+            }
+        }
+
+        #[cfg(feature = "advanced-hooks")]
+        if self.hooks.has_triggers("event") {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("name".into(), serde_json::json!(resolved_name));
+            fields.insert("source".into(), serde_json::json!(resolved_source));
+            fields.insert("caller_uid".into(), serde_json::json!(peer_uid));
+            fields.insert("data".into(), resolved_data);
+            let outcome = self.hooks.fire("event", &fields).await;
+            chains_evaluated += outcome.reports.len();
+            outputs.extend(outcome.outputs.clone());
+            mutations.extend(outcome.mutations.clone());
+            verdict = verdict.combine(outcome.verdict.clone());
+            if outcome.is_denied() {
+                return Response::err(outcome.deny_reason().unwrap_or("denied by event hook"));
+            }
+        }
+        #[cfg(not(feature = "advanced-hooks"))]
+        let _ = &resolved_data;
+
+        if let Some(dev_event) = dev_event {
+            self.broadcast_device_event(dev_event);
+            device_dispatched = true;
+        }
+        if let Some(net_event) = net_event {
+            self.broadcast_net_event(net_event);
+            net_dispatched = true;
+        }
+
+        let verdict_str = match verdict {
+            mesh::hooks::HookVerdict::Continue => "continue",
+            mesh::hooks::HookVerdict::Accept => "accept",
+            mesh::hooks::HookVerdict::Deny { .. } => "deny",
+        };
+        Response::ok_with_data(serde_json::json!({
+            "name": resolved_name,
+            "source": resolved_source,
+            "verdict": verdict_str,
+            "chains_evaluated": chains_evaluated,
+            "outputs": outputs,
+            "mutations": mutations,
+            "device_dispatched": device_dispatched,
+            "net_dispatched": net_dispatched,
+        }))
+    }
+
     async fn handle_config_dir(
         self: &Arc<Self>,
         action: Option<String>,
@@ -2438,11 +3085,7 @@ impl Daemon {
                 if let Err(resp) = require_config_dir_authorized(peer_uid) {
                     return resp;
                 }
-                let raw_dir = match dir
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                let raw_dir = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(dir) => dir,
                     None => return Response::err("config_dir requires dir"),
                 };
@@ -2522,42 +3165,77 @@ impl Daemon {
         for name in &removed {
             replacement.remove(name);
         }
-        // Validate stop policy and capture stable process identities before
-        // changing any child, handler or configuration. Reload must not hand a
-        // listener to a new owner while an old process can still use its copy.
+        changed.sort();
+        let replacement_triggers = crate::hooks::collect_triggers(&replacement, new_dirs);
+        self.hooks
+            .validate_configs(&replacement_triggers)
+            .map_err(|e| format!("reload triggers: {e}"))?;
+        // Validate stop policy (including service.pre_stop hooks) and capture
+        // stable process identities before changing any child, handler or configuration.
+        // Reload must not stop earlier healthy services or pause watchers when a later
+        // service is denied, nor hand a listener to a new owner while an old process
+        // can still use its copy.
         let mut stopping = HashMap::new();
-        {
-            let services = self.services.lock();
-            for name in &changed {
-                let Some(proc) = services.get(name) else {
-                    continue;
-                };
-                let Some(pid) = proc.pid else {
-                    continue;
-                };
-                if proc.config.kill_mode == crate::config::KillMode::None
-                    || !proc.config.send_sigkill
-                {
-                    return Err(format!(
-                        "reload cannot replace running service '{name}' with KillMode=none or SendSIGKILL=false; stop it first"
-                    ));
+        let mut preflighted = HashSet::new();
+        loop {
+            let mut pending_pre_stop: Vec<(String, u32)> = Vec::new();
+            {
+                let services = self.services.lock();
+                for name in &changed {
+                    let Some(proc) = services.get(name) else {
+                        continue;
+                    };
+                    let Some(pid) = proc.pid else {
+                        continue;
+                    };
+                    if proc.config.kill_mode == crate::config::KillMode::None
+                        || !proc.config.send_sigkill
+                    {
+                        return Err(format!(
+                            "reload cannot replace running service '{name}' with KillMode=none or SendSIGKILL=false; stop it first"
+                        ));
+                    }
+                    if !preflighted.contains(name)
+                        && !matches!(proc.protocol_state(), ServiceState::Stopping)
+                        && self.hooks.has_triggers("service.pre_stop")
+                    {
+                        pending_pre_stop.push((name.clone(), pid));
+                    }
                 }
-                let fd = match proc.pidfd.as_ref() {
-                    Some(fd) => fd.try_clone().map_err(|e| e.to_string()),
-                    None => process::open_pidfd(pid).map_err(|e| e.to_string()),
-                };
-                match fd {
-                    Ok(fd) => {
-                        stopping.insert(name.clone(), (pid, fd));
+                if pending_pre_stop.is_empty() {
+                    for name in &changed {
+                        let Some(proc) = services.get(name) else {
+                            continue;
+                        };
+                        let Some(pid) = proc.pid else {
+                            continue;
+                        };
+                        let fd = match proc.pidfd.as_ref() {
+                            Some(fd) => fd.try_clone().map_err(|e| e.to_string()),
+                            None => process::open_pidfd(pid).map_err(|e| e.to_string()),
+                        };
+                        match fd {
+                            Ok(fd) => {
+                                stopping.insert(name.clone(), (pid, fd));
+                            }
+                            Err(e) => {
+                                return Err(format!("reload cannot track process '{name}': {e}"));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        return Err(format!("reload cannot track process '{name}': {e}"));
-                    }
+                    *self.reloading_services.lock() = changed.clone();
+                    break;
                 }
             }
+            for (name, pid) in pending_pre_stop {
+                if let Err(reason) = self.check_pre_stop_hook(&name, Some(pid), "reload").await {
+                    return Err(format!("reload stop {name}: {:?}", Some(reason)));
+                }
+                preflighted.insert(name);
+            }
         }
-        *self.reloading_services.lock() = changed.clone();
         self.activation_listeners.lock().await.pause(&changed).await;
+        let mut preserve_armed = self.tty_watchers.lock().await.pause(&changed).await;
 
         let mut restart = Vec::new();
         let mut stopped = Vec::new();
@@ -2571,7 +3249,7 @@ impl Daemon {
                 let mut reply = if matches!(state, ServiceState::Stopping) {
                     Response::ok()
                 } else {
-                    self.handle_stop(name, None, 0, 0).await
+                    self.handle_stop_inner(name, None, 0, 0, false).await
                 };
                 if reply.success {
                     if let Some((_, fd)) = stopping.get(name) {
@@ -2619,6 +3297,11 @@ impl Daemon {
                         .await
                         .reconcile(self.clone(), &configs)
                         .await;
+                    self.tty_watchers
+                        .lock()
+                        .await
+                        .reconcile(self.clone(), &configs, &preserve_armed)
+                        .await;
                     return Err(format!("reload stop {name}: {:?}", reply.error));
                 }
                 stopped.push(name.clone());
@@ -2642,6 +3325,9 @@ impl Daemon {
         }
         *self.config_dirs.lock() = new_dirs.to_vec();
         *self.configs.lock() = replacement.clone();
+        self.hooks
+            .load_configs(&replacement_triggers)
+            .map_err(|e| format!("reload triggers: {e}"))?;
         {
             let mut services = self.services.lock();
             for name in &changed {
@@ -2672,12 +3358,18 @@ impl Daemon {
             .await
             .reconcile(self.clone(), &configs)
             .await;
+        preserve_armed.extend(restart.iter().cloned());
+        self.tty_watchers
+            .lock()
+            .await
+            .reconcile(self.clone(), &configs, &preserve_armed)
+            .await;
 
         let mut to_start: Vec<AppConfig> = changed
             .iter()
             .filter_map(|name| replacement.get(name).cloned())
             .filter(|cfg| {
-                if cfg.name == "default" {
+                if cfg.name == "default" || cfg.tty_activate_on_input {
                     return false;
                 }
                 let autostart = cfg.activation.is_empty()
@@ -2700,7 +3392,11 @@ impl Daemon {
                 let fds = crate::activation::service_listener_fds(&name);
                 let activation =
                     (!fds.is_empty()).then_some(crate::process::ActivationFd::Listen(fds));
-                if let Err(e) = self.start_service_with_config(cfg, activation) {
+                let daemon_uid = unsafe { libc::geteuid() };
+                if let Err(e) = self
+                    .start_service_with_config_triggered(cfg, activation, daemon_uid, "reload")
+                    .await
+                {
                     errors.push(format!("{name}: start: {e}"));
                 }
             }
@@ -2726,6 +3422,19 @@ impl Daemon {
             }
         }
         if errors.is_empty() {
+            #[cfg(feature = "advanced-hooks")]
+            if self.hooks.has_triggers("config.reload") {
+                let mut fields = std::collections::BTreeMap::new();
+                fields.insert(
+                    "services_count".into(),
+                    serde_json::json!(replacement.len()),
+                );
+                fields.insert(
+                    "triggers_count".into(),
+                    serde_json::json!(replacement_triggers.len()),
+                );
+                let _ = self.hooks.fire("config.reload", &fields).await;
+            }
             Ok(ReconcileOutcome {
                 changed,
                 removed,
@@ -2740,7 +3449,7 @@ impl Daemon {
     // Internal Helpers
     // ========================================================================
 
-    fn handle_child_exit(&self, pid: u32, exit_code: i32) {
+    pub(crate) fn handle_child_exit(&self, pid: u32, exit_code: i32) {
         crate::activation::reclaim_inetd_permit(pid);
         // A service that exits releases its notify channel.
         if let Some(name) = {
@@ -2752,37 +3461,7 @@ impl Daemon {
         } {
             self.stop_notify_receiver(&name);
         }
-        let removed_terminals: Vec<String> = {
-            let mut terminals = self.terminal_sessions.lock();
-            let ids: Vec<String> = terminals
-                .iter()
-                .filter_map(|(id, session)| {
-                    if session.pid == pid {
-                        Some(id.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for id in &ids {
-                if let Some(session) = terminals.remove(id) {
-                    debug!(
-                        session_id = %id,
-                        service = %session.name,
-                        pid,
-                        "terminal_session_exited"
-                    );
-                }
-            }
-            ids
-        };
-        if !removed_terminals.is_empty() {
-            debug!(
-                pid,
-                removed_sessions = ?removed_terminals,
-                "removed_terminal_sessions"
-            );
-        }
+        self.reap_terminal_sessions(pid);
 
         let mut services = self.services.lock();
         for (name, proc) in services.iter_mut() {
@@ -2836,6 +3515,10 @@ impl Daemon {
 
                 self.notify_service_exit(name);
 
+                let uptime_ms = proc
+                    .started_at
+                    .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+
                 let should_restart = if intentionally_stopped {
                     false
                 } else if proc.config.oneshot {
@@ -2844,6 +3527,18 @@ impl Daemon {
                 } else {
                     should_restart_for_policy(proc.config.restart, exit_code)
                 };
+
+                let next_restart_count = if should_restart {
+                    let running_duration = proc.started_at.map(|t| t.elapsed()).unwrap_or_default();
+                    if running_duration >= std::time::Duration::from_secs(10) {
+                        1
+                    } else {
+                        proc.consecutive_failures.saturating_add(1)
+                    }
+                } else {
+                    proc.consecutive_failures
+                };
+                self.spawn_service_exit_hook(name, pid, exit_code, uptime_ms, next_restart_count);
 
                 if should_restart {
                     // crashed or was killed for restart!
@@ -2892,6 +3587,17 @@ impl Daemon {
 
                 return;
             }
+        }
+        if services
+            .values()
+            .any(|proc| proc.state == states::ServiceState::Starting && proc.pid.is_none())
+        {
+            let mut early = self.early_exits.lock();
+            if early.len() < 64 {
+                early.insert(pid, exit_code);
+            }
+            debug!(pid, exit_code, "deferred_early_child_exit");
+            return;
         }
         debug!(pid, exit_code, "unmanaged_child_exited");
     }
@@ -2975,7 +3681,7 @@ impl Daemon {
             .min()
     }
 
-    fn check_restarts(&self) {
+    async fn check_restarts(&self) {
         let now = std::time::Instant::now();
         let mut to_restart = Vec::new();
 
@@ -3112,7 +3818,11 @@ impl Daemon {
                 continue;
             }
 
-            match self.start_service_with_config(config.clone(), None) {
+            let daemon_uid = unsafe { libc::geteuid() };
+            match self
+                .start_service_with_config_triggered(config.clone(), None, daemon_uid, "restart")
+                .await
+            {
                 Ok(_) => {
                     let mut s = self.services.lock();
                     if let Some(proc) = s.get_mut(&config.name) {
@@ -3272,6 +3982,8 @@ impl Daemon {
         snapshot: &crate::pressure::PressureSnapshot,
         now: Instant,
     ) {
+        #[cfg(feature = "advanced-hooks")]
+        let prev_level_before = history.previous_level;
         let current_level = crate::pressure::classify(snapshot, policy);
         let actions = crate::pressure::plan(snapshot, policy, history, now);
         match actions.into_iter().next() {
@@ -3343,6 +4055,45 @@ impl Daemon {
         {
             history.level_since = Some(now);
             history.previous_level = current_level;
+        }
+        #[cfg(feature = "advanced-hooks")]
+        if history.previous_level != prev_level_before
+            && self.hooks.has_triggers("pressure.changed")
+        {
+            let level_label = |lvl: crate::pressure::PressureLevel| match lvl {
+                crate::pressure::PressureLevel::None => "none",
+                crate::pressure::PressureLevel::Low => "low",
+                crate::pressure::PressureLevel::Medium => "medium",
+                crate::pressure::PressureLevel::High => "high",
+                crate::pressure::PressureLevel::Critical => "critical",
+            };
+            let mem_avail_mb = snapshot.mem_available / (1024 * 1024);
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(
+                "level".into(),
+                serde_json::json!(level_label(history.previous_level)),
+            );
+            fields.insert(
+                "previous_level".into(),
+                serde_json::json!(level_label(prev_level_before)),
+            );
+            fields.insert(
+                "memory_available_mb".into(),
+                serde_json::json!(mem_avail_mb),
+            );
+            fields.insert(
+                "running_services".into(),
+                serde_json::json!(snapshot.services.len()),
+            );
+            fields.insert(
+                "cpu_avg10".into(),
+                serde_json::json!(snapshot.cpu_avg10.round().clamp(0.0, 100.0) as u32),
+            );
+            fields.insert(
+                "memory_avg10".into(),
+                serde_json::json!(snapshot.memory_avg10.round().clamp(0.0, 100.0) as u32),
+            );
+            let _ = self.hooks.fire("pressure.changed", &fields).await;
         }
     }
 
@@ -3691,7 +4442,7 @@ impl Daemon {
     }
 
     /// Start a service by name using the pre-loaded config.
-    fn start_service_internal(&self, name: &str) -> Result<u32> {
+    async fn start_service_internal(&self, name: &str, trigger: &str) -> Result<u32> {
         let config = self
             .configs
             .lock()
@@ -3699,7 +4450,9 @@ impl Daemon {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no config for '{}'", name))?;
 
-        self.start_service_with_config(config, None)
+        let daemon_uid = unsafe { libc::geteuid() };
+        self.start_service_with_config_triggered(config, None, daemon_uid, trigger)
+            .await
     }
 
     /// The single entry point for making a service run (phase 1).
@@ -3719,6 +4472,19 @@ impl Daemon {
         name: &str,
         config: Option<AppConfig>,
         passed_fd: Option<crate::process::ActivationFd>,
+    ) -> Result<EnsureRunningOutcome> {
+        let daemon_uid = unsafe { libc::geteuid() };
+        self.ensure_running_triggered(name, config, passed_fd, daemon_uid, "activation")
+            .await
+    }
+
+    pub(crate) async fn ensure_running_triggered(
+        &self,
+        name: &str,
+        config: Option<AppConfig>,
+        passed_fd: Option<crate::process::ActivationFd>,
+        fallback_uid: u32,
+        trigger: &str,
     ) -> Result<EnsureRunningOutcome> {
         loop {
             let (state, pid) = {
@@ -3740,14 +4506,40 @@ impl Daemon {
                             .ok_or_else(|| anyhow::anyhow!("no config for '{}'", name))?,
                     };
                     return self
-                        .start_service_with_config(config, passed_fd)
+                        .start_service_with_config_triggered(
+                            config,
+                            passed_fd,
+                            fallback_uid,
+                            trigger,
+                        )
+                        .await
                         .map(EnsureRunningOutcome::Started);
                 }
                 Some(states::ServiceState::Frozen { .. }) => {
+                    let mut hook_config = {
+                        let services = self.services.lock();
+                        let Some(proc) = services.get(name) else {
+                            continue;
+                        };
+                        if !matches!(proc.state, states::ServiceState::Frozen { .. }) {
+                            continue;
+                        }
+                        if proc.explicit_freeze {
+                            return Ok(EnsureRunningOutcome::ThawedRefused);
+                        }
+                        proc.config.clone()
+                    };
+                    self.run_pre_start_hook(&mut hook_config, fallback_uid, trigger)
+                        .await
+                        .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+
                     let mut services = self.services.lock();
                     let Some(proc) = services.get_mut(name) else {
                         continue;
                     };
+                    if !matches!(proc.state, states::ServiceState::Frozen { .. }) {
+                        continue;
+                    }
                     let effects = states::transition(
                         proc,
                         states::LifecycleEvent::Unfreeze {
@@ -3769,10 +4561,27 @@ impl Daemon {
                     return Ok(EnsureRunningOutcome::ThawedRefused);
                 }
                 Some(states::ServiceState::Freezing { .. }) => {
+                    let mut hook_config = {
+                        let services = self.services.lock();
+                        let Some(proc) = services.get(name) else {
+                            continue;
+                        };
+                        if !matches!(proc.state, states::ServiceState::Freezing { .. }) {
+                            continue;
+                        }
+                        proc.config.clone()
+                    };
+                    self.run_pre_start_hook(&mut hook_config, fallback_uid, trigger)
+                        .await
+                        .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+
                     let mut services = self.services.lock();
                     let Some(proc) = services.get_mut(name) else {
                         continue;
                     };
+                    if !matches!(proc.state, states::ServiceState::Freezing { .. }) {
+                        continue;
+                    }
                     states::transition(proc, states::LifecycleEvent::FreezeCancelled);
                     self.wake_scheduler();
                     return Ok(EnsureRunningOutcome::FreezeCancelled);
@@ -3793,17 +4602,53 @@ impl Daemon {
         }
     }
 
-    /// Start a service from a config.
-    pub fn start_service_with_config(
+    /// Start a service from a config, enforcing `service.pre_start` hooks.
+    pub async fn start_service_with_config(
+        &self,
+        config: AppConfig,
+        passed_fd: Option<crate::process::ActivationFd>,
+    ) -> Result<u32> {
+        let daemon_uid = unsafe { libc::geteuid() };
+        self.start_service_with_config_triggered(config, passed_fd, daemon_uid, "internal")
+            .await
+    }
+
+    pub(crate) async fn start_service_with_config_triggered(
         &self,
         mut config: AppConfig,
         passed_fd: Option<crate::process::ActivationFd>,
+        fallback_uid: u32,
+        trigger: &str,
     ) -> Result<u32> {
         if self.reloading_services.lock().contains(&config.name) {
             anyhow::bail!("service '{}' is being reloaded", config.name);
         }
 
         let name = config.name.clone();
+        {
+            let services = self.services.lock();
+            if let Some(proc) = services.get(&name) {
+                if proc.state == states::ServiceState::Starting && proc.pid.is_none() {
+                    return Err(anyhow::anyhow!(
+                        "service '{}' is already starting (double-spawn prevented)",
+                        name
+                    ));
+                }
+                if proc.protocol_state() == ServiceState::Running
+                    && let Some(pid) = proc.pid
+                {
+                    return Ok(pid);
+                }
+            }
+        }
+
+        if let Err(reason) = self
+            .run_pre_start_hook(&mut config, fallback_uid, trigger)
+            .await
+        {
+            anyhow::bail!("{reason}");
+        }
+
         // Keep socket-activated Accept=false services working on manual starts,
         // crash restarts, and internal restarts by attaching their registered
         // listener FDs whenever the caller did not supply an activation FD set.
@@ -3944,15 +4789,9 @@ impl Daemon {
             }
         };
 
-        // Register the spawned PID with the reaper (when not in catch-all mode)
-        // and update the service state to Running.
-        {
-            if let Some(ref tracked) = *self.tracked_child_pids.lock() {
-                tracked.lock().insert(pid);
-                if let Some(sidecar) = &network_sidecar {
-                    tracked.lock().insert(sidecar.pid);
-                }
-            }
+        // Update service state to Running before registering with the reaper so a
+        // fast-exiting child cannot slip past `services` before `proc.pid` is visible.
+        let early_exit = {
             let mut services = self.services.lock();
             if let Some(proc) = services.get_mut(&name) {
                 states::transition(proc, states::LifecycleEvent::Spawned);
@@ -3981,6 +4820,39 @@ impl Daemon {
                     ),
                 }
             }
+            let early = self.early_exits.lock().remove(&pid);
+            let any_starting = services
+                .values()
+                .any(|p| p.state == states::ServiceState::Starting && p.pid.is_none());
+            if !any_starting {
+                self.early_exits.lock().clear();
+            }
+            early
+        };
+        if let Some(exit_code) = early_exit {
+            if let Some(sidecar) = &network_sidecar
+                && let Some(ref tracked) = *self.tracked_child_pids.lock()
+            {
+                tracked.lock().insert(sidecar.pid);
+            }
+            self.handle_child_exit(pid, exit_code);
+        } else if let Some(ref tracked) = *self.tracked_child_pids.lock() {
+            {
+                let mut guard = tracked.lock();
+                guard.insert(pid);
+                if let Some(sidecar) = &network_sidecar {
+                    guard.insert(sidecar.pid);
+                }
+            }
+            if !process::is_reap_all() {
+                let mut status = 0;
+                let reaped =
+                    unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+                if reaped == pid as libc::pid_t {
+                    tracked.lock().remove(&pid);
+                    self.handle_child_exit(pid, process::exit_code_from_status(status));
+                }
+            }
         }
         info!(service = %name, pid, "service_started");
         self.wake_scheduler();
@@ -4005,7 +4877,20 @@ impl Daemon {
             return Err(error);
         }
 
+        self.fire_post_start_hook(&name, pid, trigger).await;
+
         Ok(pid)
+    }
+
+    /// Configure whether this daemon is running as VM PID 1 without `pivot` support.
+    pub fn set_vm_mode(&self, enabled: bool) {
+        self.vm_mode
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Return whether this daemon is running in VM PID 1 mode.
+    pub fn is_vm_mode(&self) -> bool {
+        self.vm_mode.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Set the original invocation argv used as the default for self re-exec.
@@ -4030,10 +4915,11 @@ impl Daemon {
         peer_uid: u32,
     ) -> Result<(Response, bool), Response> {
         require_exec_authorized(peer_uid)?;
+        if self.is_vm_mode() {
+            return Err(Response::err("pivot is not supported in VM mode"));
+        }
         if *self.shutdown_tx.borrow() || self.exec_target.lock().is_some() {
-            return Err(Response::err(
-                "daemon is already shutting down or pivoting",
-            ));
+            return Err(Response::err("daemon is already shutting down or pivoting"));
         }
         let self_argv = self.self_argv.lock().clone();
         let plan = crate::exec::build_exec_plan(req, &self_argv)
@@ -4072,9 +4958,7 @@ impl Daemon {
         {
             let mut slot = self.exec_target.lock();
             if *self.shutdown_tx.borrow() || slot.is_some() {
-                return Err(Response::err(
-                    "daemon is already shutting down or pivoting",
-                ));
+                return Err(Response::err("daemon is already shutting down or pivoting"));
             }
             *slot = Some(plan);
         }
@@ -4095,6 +4979,7 @@ impl Daemon {
 
     async fn shutdown_internal(&self, stop_services: bool) {
         info!(stop_services, "shutting_down_daemon");
+        self.tty_watchers.lock().await.shutdown().await;
         if stop_services {
             let names: Vec<_> = self.configs.lock().keys().cloned().collect();
             self.activation_listeners.lock().await.pause(&names).await;
@@ -4401,10 +5286,7 @@ static NETWORK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-    use std::io::Read;
     use std::os::fd::OwnedFd;
-    use std::sync::Arc;
 
     fn env_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -4964,252 +5846,6 @@ OOMScoreAdjust = -700
     }
 
     #[tokio::test]
-    async fn test_root_directory_terminal_policy_retained_for_pty_and_stdio() {
-        let daemon = Daemon::new(DaemonConfig {
-            config_dirs: vec![],
-            socket_path: "/tmp/mesh-init-root-policy-test.sock".into(),
-        });
-        let home = tempfile::tempdir().unwrap();
-        let marker = home.path().join("must-not-run-on-host");
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
-        daemon.configs.lock().insert(
-            "root-policy".into(),
-            AppConfig {
-                name: "root-policy".into(),
-                command: "/bin/sh".into(),
-                root_directory: Some("/definitely-missing-mesh-root".into()),
-                uid: Some(uid),
-                gid: Some(gid),
-                ..Default::default()
-            },
-        );
-        for pty in [false, true] {
-            let (child, _parent) = std::os::unix::net::UnixStream::pair().unwrap();
-            let response = daemon
-                .handle_request_with_fd(
-                    Request::StartTerminal {
-                        name: "root-policy".into(),
-                        home: home.path().display().to_string(),
-                        uid,
-                        gid: Some(gid),
-                        pty,
-                        env: HashMap::from([("RootDirectory".into(), "/".into())]),
-                        context: None,
-                        command: Some(format!("echo escaped > '{}'", marker.display())),
-                        fd_count: Some(1),
-                    },
-                    OwnedFd::from(child),
-                    0,
-                    0,
-                )
-                .await;
-            assert!(!response.success, "missing named root must fail closed");
-            assert!(!marker.exists(), "terminal command must not run on host");
-            assert_eq!(
-                daemon.configs.lock()["root-policy"]
-                    .root_directory
-                    .as_deref(),
-                Some("/definitely-missing-mesh-root")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_start_terminal_uses_named_config_and_passed_fd() {
-        let cfg = DaemonConfig {
-            config_dirs: vec![],
-            socket_path: "/tmp/mesh-init-test.sock".to_string(),
-        };
-        let daemon = Daemon::new(cfg);
-        let tracked = Arc::new(parking_lot::Mutex::new(HashSet::new()));
-        *daemon.tracked_child_pids.lock() = Some(tracked.clone());
-        let current_uid = unsafe { libc::getuid() };
-        let current_gid = unsafe { libc::getgid() };
-        let home = tempfile::tempdir().unwrap();
-
-        daemon.configs.lock().insert(
-            "alice".to_string(),
-            AppConfig {
-                name: "alice".to_string(),
-                command: "/bin/sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    "printf 'uid=%s home=%s user=%s\\n' \"$(id -u)\" \"$HOME\" \"$USER\""
-                        .to_string(),
-                ],
-                uid: Some(current_uid),
-                gid: Some(current_gid),
-                oneshot: true,
-                ..Default::default()
-            },
-        );
-
-        let (child_end, mut parent_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        let request = Request::StartTerminal {
-            name: "alice".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: current_uid,
-            gid: Some(current_gid),
-            pty: false,
-            env: HashMap::from([
-                (
-                    "HOME".to_string(),
-                    home.path().to_string_lossy().into_owned(),
-                ),
-                ("USER".to_string(), "alice".to_string()),
-            ]),
-            context: None,
-            command: None,
-            fd_count: None,
-        };
-
-        let response = daemon
-            .handle_request_with_fd(request, OwnedFd::from(child_end), 0, 0)
-            .await;
-        assert!(response.success, "{:?}", response.error);
-        let pid = response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("pid"))
-            .and_then(serde_json::Value::as_u64)
-            .expect("terminal response includes pid") as u32;
-        assert!(
-            tracked.lock().contains(&pid),
-            "terminal pid {pid} should be tracked for SIGCHLD reaping"
-        );
-
-        let mut output = String::new();
-        parent_end.read_to_string(&mut output).unwrap();
-        assert!(output.contains(&format!("uid={}", current_uid)), "{output}");
-        assert!(
-            output.contains(&format!("home={}", home.path().display())),
-            "{output}"
-        );
-        assert!(output.contains("user=alice"), "{output}");
-    }
-
-    #[tokio::test]
-    async fn test_start_terminal_maps_three_stdio_fds() {
-        let cfg = DaemonConfig {
-            config_dirs: vec![],
-            socket_path: "/tmp/mesh-init-test.sock".to_string(),
-        };
-        let daemon = Daemon::new(cfg);
-        let current_uid = unsafe { libc::getuid() };
-        let current_gid = unsafe { libc::getgid() };
-        let home = tempfile::tempdir().unwrap();
-
-        daemon.configs.lock().insert(
-            "alice".to_string(),
-            AppConfig {
-                name: "alice".to_string(),
-                command: "/bin/sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    "printf 'out\\n'; printf 'err\\n' >&2".to_string(),
-                ],
-                uid: Some(current_uid),
-                gid: Some(current_gid),
-                oneshot: true,
-                ..Default::default()
-            },
-        );
-
-        let (stdin_child, stdin_parent) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (stdout_child, mut stdout_parent) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (stderr_child, mut stderr_parent) = std::os::unix::net::UnixStream::pair().unwrap();
-        let request = Request::StartTerminal {
-            name: "alice".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: current_uid,
-            gid: Some(current_gid),
-            pty: false,
-            env: HashMap::new(),
-            context: None,
-            command: None,
-            fd_count: Some(3),
-        };
-
-        let response = daemon
-            .handle_request_with_fds(
-                request,
-                vec![
-                    OwnedFd::from(stdin_child),
-                    OwnedFd::from(stdout_child),
-                    OwnedFd::from(stderr_child),
-                ],
-                0,
-                0,
-            )
-            .await;
-        assert!(response.success, "{:?}", response.error);
-        drop(stdin_parent);
-
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        stdout_parent.read_to_string(&mut stdout).unwrap();
-        stderr_parent.read_to_string(&mut stderr).unwrap();
-
-        assert_eq!(stdout, "out\n");
-        assert_eq!(stderr, "err\n");
-    }
-
-    #[tokio::test]
-    async fn test_start_terminal_rejects_uid_mismatch_for_non_root_peer() {
-        let cfg = DaemonConfig {
-            config_dirs: vec![],
-            socket_path: "/tmp/mesh-init-test.sock".to_string(),
-        };
-        let daemon = Daemon::new(cfg);
-        let current_uid = unsafe { libc::getuid() };
-        let current_gid = unsafe { libc::getgid() };
-        let home = tempfile::tempdir().unwrap();
-
-        let (child_end, _parent_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        // Request a uid different from the peer's (current_uid).
-        let requested_uid = if current_uid == 0 {
-            // root peer is allowed to spawn as any uid; nothing to test here.
-            return;
-        } else if privileged_uids().contains(&current_uid) {
-            // Privileged mesh-init peers, such as the default system uid 1000,
-            // are also allowed to spawn as another uid.
-            return;
-        } else {
-            current_uid.saturating_add(1)
-        };
-        let request = Request::StartTerminal {
-            name: "dynamic-user".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: requested_uid,
-            gid: Some(current_gid.saturating_add(1)),
-            env: HashMap::new(),
-            pty: false,
-            context: None,
-            command: None,
-            fd_count: None,
-        };
-
-        // Pass peer_uid = current_uid (the actual non-root user).
-        let response = daemon
-            .handle_request_with_fd(request, OwnedFd::from(child_end), current_uid, current_gid)
-            .await;
-        assert!(
-            !response.success,
-            "non-root peer must not be able to spawn as a different uid; got success: {:?}",
-            response.data
-        );
-        assert!(
-            response
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("permission denied")),
-            "expected permission-denied error, got: {:?}",
-            response.error
-        );
-    }
-
-    #[tokio::test]
     async fn test_register_namespace_stores_netns_fd() {
         let cfg = DaemonConfig {
             config_dirs: vec![],
@@ -5596,7 +6232,7 @@ OOMScoreAdjust = -700
             .insert("watchdog-svc".to_string(), proc);
 
         // Run check_restarts. This should detect the watchdog timeout and kill the process.
-        daemon.check_restarts();
+        daemon.check_restarts().await;
 
         // In check_restarts, we kill via process::send_signal. Since PID 9999 doesn't exist, it won't crash the test.
         // Let's verify that last_watchdog_ping hasn't changed, but let's check that if we update last_watchdog_ping, check_restarts doesn't kill it.
@@ -5606,7 +6242,7 @@ OOMScoreAdjust = -700
             proc.last_watchdog_ping = Some(std::time::Instant::now());
         }
         // This time it shouldn't trigger watchdog (last_watchdog_ping is recent).
-        daemon.check_restarts();
+        daemon.check_restarts().await;
     }
 
     #[tokio::test]
@@ -5631,7 +6267,7 @@ OOMScoreAdjust = -700
         daemon.services.lock().insert("idle-svc".to_string(), proc);
 
         // First check_restarts tick: sets idle_since
-        daemon.check_restarts();
+        daemon.check_restarts().await;
 
         {
             let services = daemon.services.lock();
@@ -5647,13 +6283,64 @@ OOMScoreAdjust = -700
         }
 
         // Second check_restarts tick: triggers idle termination
-        daemon.check_restarts();
+        daemon.check_restarts().await;
 
         {
             let services = daemon.services.lock();
             let proc = services.get("idle-svc").unwrap();
             assert_eq!(proc.target_state, states::ServiceState::Stopped);
         }
+    }
+
+    #[tokio::test]
+    async fn check_restarts_enforces_service_pre_start_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("restarted_ran");
+        std::fs::write(
+            dir.path().join("policy.toml"),
+            r#"
+[Service]
+ExecStart = "/bin/true"
+
+[[Trigger]]
+name = "deny_restart"
+trigger = "service.pre_start"
+rules = [
+  { when = 'service == "restart-guarded" && trigger == "restart"', verdict = "deny", reason = "restart denied" }
+]
+"#,
+        )
+        .unwrap();
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![dir.path().to_string_lossy().into_owned()],
+            socket_path: dir.path().join("mesh.sock").display().to_string(),
+        });
+        assert!(daemon.handle_reload().await.success);
+
+        let mut cfg = AppConfig {
+            name: "restart-guarded".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), format!("printf ok > {}", marker.display())],
+            restart: crate::config::RestartPolicy::Always,
+            ..Default::default()
+        };
+        cfg.env.insert("NOTIFY_SOCKET".to_string(), "none".to_string());
+        let mut proc = ManagedProcess::new(cfg);
+        proc.state = states::ServiceState::Stopped;
+        proc.target_state = states::ServiceState::Running;
+        proc.pid = None;
+        proc.next_restart_at = None;
+        daemon
+            .services
+            .lock()
+            .insert("restart-guarded".to_string(), proc);
+
+        daemon.check_restarts().await;
+        assert!(!marker.exists());
+        let services = daemon.services.lock();
+        let proc = services.get("restart-guarded").unwrap();
+        assert_eq!(proc.pid, None);
+        assert_eq!(proc.consecutive_failures, 1);
     }
 }
 
@@ -6045,6 +6732,7 @@ mod reload_tests {
                     cfg.clone(),
                     Some(crate::process::ActivationFd::Listen(fds)),
                 )
+                .await
                 .unwrap();
             let pidfd = process::open_pidfd(pid).unwrap();
             std::fs::remove_file(path).unwrap();
@@ -6091,6 +6779,7 @@ mod reload_tests {
         let fds = crate::activation::service_listener_fds("reload-running");
         let pid = daemon
             .start_service_with_config(cfg, Some(crate::process::ActivationFd::Listen(fds)))
+            .await
             .unwrap();
         std::fs::remove_file(dir.path().join("reload-running.toml")).unwrap();
         let reply = daemon.handle_reload().await;
@@ -6158,7 +6847,10 @@ mod reload_tests {
         assert!(!stop_services);
         let data = resp.data.unwrap();
         assert_eq!(data["command"], target.display().to_string());
-        assert_eq!(data["args"], serde_json::json!(["--unit=multi-user.target"]));
+        assert_eq!(
+            data["args"],
+            serde_json::json!(["--unit=multi-user.target"])
+        );
         assert_eq!(data["pid"], std::process::id());
         assert_eq!(data["stop_services"], false);
         assert!(daemon.has_exec_target());
@@ -6173,6 +6865,30 @@ mod reload_tests {
         );
         assert!(second.is_err());
         assert!(daemon.take_exec_target().is_some());
+    }
+
+    #[test]
+    fn schedule_exec_rejects_pivot_in_vm_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: dir.path().join("control.sock").display().to_string(),
+        });
+        daemon.set_vm_mode(true);
+        let current_uid = unsafe { libc::getuid() };
+        let denied = daemon
+            .schedule_exec(crate::exec::ExecRequest::default(), current_uid)
+            .unwrap_err();
+        assert!(!denied.success);
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("VM mode")),
+            "{denied:?}"
+        );
+        assert!(!daemon.has_exec_target());
+        assert!(!*daemon.shutdown_tx.borrow());
     }
 
     #[tokio::test]
@@ -6222,7 +6938,10 @@ mod reload_tests {
         assert!(add_resp.success, "{add_resp:?}");
         let add_data = add_resp.data.unwrap();
         assert_eq!(add_data["action"], "add");
-        assert_eq!(add_data["services"], serde_json::json!(["dyn-runner", "dyn-sock"]));
+        assert_eq!(
+            add_data["services"],
+            serde_json::json!(["dyn-runner", "dyn-sock"])
+        );
 
         let pid = daemon
             .services
@@ -6259,7 +6978,10 @@ mod reload_tests {
             .collect();
         assert_eq!(
             listed_dirs,
-            vec![core_dir.display().to_string(), extra_dir.display().to_string()]
+            vec![
+                core_dir.display().to_string(),
+                extra_dir.display().to_string()
+            ]
         );
 
         std::fs::write(
@@ -6402,7 +7124,10 @@ WorkingDirectory = "/explicit"
             .await;
         assert!(update1.success, "{update1:?}");
         assert_eq!(daemon.config_dirs.lock().len(), 1);
-        assert_eq!(daemon.configs.lock().get("unit-default").unwrap().gid, Some(3456));
+        assert_eq!(
+            daemon.configs.lock().get("unit-default").unwrap().gid,
+            Some(3456)
+        );
 
         // Verify handle_start preserves directory policy when reloading source_path.
         std::fs::write(
@@ -6549,7 +7274,10 @@ WorkingDirectory = "/explicit"
             )
             .await;
         assert!(add_u1.success, "{add_u1:?}");
-        assert_eq!(add_u1.data.unwrap()["services"], serde_json::json!(["shared"]));
+        assert_eq!(
+            add_u1.data.unwrap()["services"],
+            serde_json::json!(["shared"])
+        );
 
         std::fs::write(
             uid_dir_2.join("shared.toml"),

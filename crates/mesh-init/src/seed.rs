@@ -318,7 +318,12 @@ mod tests {
         let dirs = crate::config::core_config_dirs();
         assert_eq!(dirs.len(), 2);
         assert!(dirs[0].is_dir());
-        seed_on_startup(&dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>());
+        seed_on_startup(
+            &dirs
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>(),
+        );
     }
 
     #[test]
@@ -357,7 +362,11 @@ mod tests {
         fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let operator = root.path().join("operator");
         let status = std::process::Command::new(executable)
-            .args(["--ignored", "--exact", "seed::tests::live_fallback_startup_child"])
+            .args([
+                "--ignored",
+                "--exact",
+                "seed::tests::live_fallback_startup_child",
+            ])
             .env("MESH_INIT_DIR", &operator)
             .env_remove("MESH_INIT_FALLBACK_DIR")
             .env_remove("MESH_INIT_DEFAULTS_DIR")

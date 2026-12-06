@@ -1069,5 +1069,53 @@
       "unavailable",
       "internal"
     ]
+  },
+  {
+    "description": "Inject a system or custom event into `mesh-init`'s event and trigger processor",
+    "inputSchema": {
+      "properties": {
+        "data": {
+          "type": "object",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "object"
+        },
+        "event": {
+          "type": "object",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "object"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "source": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "mesh-init.event",
+    "outputSchema": {
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "x-component-index": 3,
+    "x-method-index": 28,
+    "x-standard-errors": [
+      "unauthenticated",
+      "permission_denied",
+      "timeout",
+      "remote_exception",
+      "invalid_argument",
+      "not_found",
+      "conflict",
+      "unavailable",
+      "internal"
+    ]
   }
 ]

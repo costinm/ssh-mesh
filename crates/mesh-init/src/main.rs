@@ -20,6 +20,9 @@ use tracing::info;
 
 use mesh_init::daemon::{Daemon, DaemonConfig};
 
+#[cfg(target_os = "linux")]
+mod vm_boot;
+
 /// Wait for the termination signals used by service managers and interactive
 /// supervisors. Keeping this separate lets both daemon and command mode stop
 /// their managed children through `Daemon::shutdown`.
@@ -55,8 +58,32 @@ struct Args {
 // handle cgroups, etc. It is also using /home
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if vm_boot::enabled(
+        std::process::id(),
+        std::env::var_os("MESH_INIT_VM").as_deref(),
+    ) {
+        let result = vm_boot::setup().and_then(|()| supervisor_main(true));
+        vm_boot::poweroff(result);
+    }
+    supervisor_main(false)
+}
+
+fn supervisor_main(vm: bool) -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
-    let args = Args::parse();
+    let args = if vm {
+        // clap's normal parser exits the process even for --help.
+        match Args::try_parse() {
+            Ok(args) => args,
+            Err(error) if error.exit_code() == 0 => {
+                error.print()?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        Args::parse()
+    };
     // Operator commands keep their preview/help output on the invoking terminal.
     let operator_command = args
         .command
@@ -95,11 +122,12 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(async_main(args, raw_args.clone(), access));
+    let result = runtime.block_on(async_main(args, raw_args.clone(), access, vm));
     match result {
         Ok(Some(plan)) => {
             runtime.shutdown_timeout(std::time::Duration::from_millis(500));
             drop(capture);
+            anyhow::ensure!(!vm, "exec handoff is not supported in VM mode");
             mesh_init::exec::execute_plan(&plan, &raw_args)?;
             Ok(())
         }
@@ -123,6 +151,7 @@ async fn async_main(
     args: Args,
     self_argv: Vec<String>,
     access: mesh::logging::LogFileAccess,
+    vm: bool,
 ) -> Result<Option<mesh_init::exec::ExecPlan>> {
     let (_log_buffer, _trace_guard) = mesh::local_trace::init_with_log_access("mesh-init", access);
 
@@ -142,7 +171,7 @@ async fn async_main(
         return Ok(None);
     }
 
-    run(config_dirs, socket_path, command, self_argv).await
+    run(config_dirs, socket_path, command, self_argv, vm).await
 }
 
 /// Operator command: preview or copy newly shipped default configuration.
@@ -193,6 +222,7 @@ async fn run(
     socket_path: String,
     command: Option<Vec<String>>,
     self_argv: Vec<String>,
+    vm: bool,
 ) -> Result<Option<mesh_init::exec::ExecPlan>> {
     // Collect systemd socket activation file descriptors before the daemon
     // creates its own listeners. This must happen before start_background_tasks.
@@ -215,13 +245,14 @@ async fn run(
     );
 
     let daemon = Daemon::new(config);
+    daemon.set_vm_mode(vm);
     daemon.set_self_argv(self_argv);
 
     if let Some(command) = command {
         // Container mode remains a full supervisor. Configured services and
         // activation listeners are available while the main child runs, and
         // callers can start further on-demand services through mesh.sock.
-        daemon.start_background_tasks();
+        daemon.start_background_tasks().await?;
 
         // Preserve the setup sequencing guarantee: oneshot `init-*` services
         // are setup work (mounts, network, env) that must complete before the
@@ -253,7 +284,7 @@ async fn run(
         cfg.source_path = None;
 
         info!(command = %cfg.command, args = ?cfg.args, "executing_command");
-        let _pid = daemon.start_service_with_config(cfg, None)?;
+        let _pid = daemon.start_service_with_config(cfg, None).await?;
 
         let server = mesh_init::server::ControlServer::new(
             daemon.config.socket_path.clone(),
@@ -286,7 +317,7 @@ async fn run(
     } else {
         // Start all background tasks: load configs, start init-* services,
         // start regular services/activation listeners, resource manager, child reaper.
-        daemon.start_background_tasks();
+        daemon.start_background_tasks().await?;
 
         // Start job scheduler
         let jobs_dir = mesh::paths::AppPaths::for_app("system")

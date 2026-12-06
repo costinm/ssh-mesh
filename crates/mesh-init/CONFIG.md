@@ -113,6 +113,64 @@ Systemd-compatible fields:
   `kmsg+console`, `console`, `file:/path`, `append:/path`, and
   `truncate:/path`. Journal/kmsg/console values inherit mesh-init's own
   stdout/stderr destination. `StandardError = "stdout"` shares stdout.
+- `TTYPath` (absolute device path, Linux only; requires the default
+  `console-tty` Cargo feature, disableable via `--no-default-features`):
+  mesh-init opens a dedicated terminal for `ExecStart` and makes it the
+  controlling terminal for stdin, stdout, and stderr. The daemon needs
+  read/write access and the kernel must allow the terminal operations;
+  mesh-init never takes a terminal from another session. `User` and `Group`
+  follow normal service rules, and `PrivateDevices = true` is supported (the TTY
+  is opened and claimed before sandbox setup). Reserve the device for this
+  service alone, with no getty, display server, or other reader. Use an unused
+  text VT such as `/dev/tty8` and switch to it manually, or use a dedicated
+  serial port such as `/dev/ttyS0`, `/dev/ttyUSB0`, or its
+  `/dev/serial/by-id/...` symlink. When mesh-init runs as root, the service
+  config path must be absolute and resolve through root-owned directories and
+  symlinks without world-writable or non-sticky group-writable components (for
+  example `/etc/mesh-init/...` or symlinks into `/nix/store`).
+- `TTYActivateOnInput` (boolean, default `false`): With `Restart = "no"`,
+  mesh-init waits for a key before launching the program. Switching to the VT
+  alone does not start it. The wake byte is consumed, and queued input is
+  discarded on handoff and rearm. The terminal rearms when the program exits,
+  even on failure. Auto-start follows `Type`: set `Type = "exec"` to arm
+  automatically at boot/reload, or omit `Type` to keep the unit dormant until
+  explicitly started. Calling `start` on a `TTYActivateOnInput = true` unit
+  arms the watcher (even before a hotplug device like `/dev/ttyUSB0` exists);
+  missing or detached devices are not polled — a parked watcher wakes only on a
+  matching Linux `uevent` (via built-in `NETLINK_KOBJECT_UEVENT`, failing soft if
+  unavailable), an injected `device.event`, or an explicit `start`. Calling
+  `start` on a `TTYActivateOnInput = false` unit launches `ExecStart`
+  immediately on the device. Calling `stop` disarms the watcher and stops any
+  running process.
+
+  Boot-armed key-to-start VT service (use an existing non-root account and group):
+
+  ```toml
+  [Service]
+  Type = "exec"
+  ExecStart = "/usr/local/bin/console-frontend"
+  User = "console-locker"
+  Group = "console-locker"
+  TTYPath = "/dev/tty8"
+  TTYActivateOnInput = true
+  Restart = "no"
+
+  [Environment]
+  TERM = "linux"
+  ```
+
+  On-demand USB serial service (`Type` omitted — dormant until `start usb-console`,
+  e.g. triggered on device attach):
+
+  ```toml
+  [Service]
+  ExecStart = "/usr/local/bin/usb-console-app"
+  User = "console-locker"
+  Group = "console-locker"
+  TTYPath = "/dev/ttyUSB0"
+  TTYActivateOnInput = true
+  Restart = "no"
+  ```
 - `SupplementaryGroups` (string or string list): group names or numeric GID
   strings.
 - `OOMScoreAdjust` (integer, -1000..1000): applied as the Linux OOM score
@@ -249,6 +307,22 @@ mesh-init extension tables:
 - `[[Peer]]`: embedded auth peer. Supported fields are the same as `auth.toml`,
   including `uid`, `id`, `email`, and `delegate`.
 - `[[MeshImpersonation]]`: embedded impersonation rule with `from` and `to`.
+- `[[Trigger]]`: bounded CEL policy chains attached to admission hooks:
+  - Default builds evaluate pure synchronous predicates (no active calls) on
+    `control.request`, `service.pre_start`, and `service.pre_stop`.
+  - Schema: `name` (string), `trigger` (`on` / `hook` aliases), `enabled` (bool,
+    default `true`), `priority` (int, ascending), `policy` (`default` alias;
+    `"continue"`, `"accept"`/`"allow"`, or `"deny"`), `fail_closed` (bool),
+    `rules` (CEL strings or tables with `when`/`expr`/`if`, `verdict`/`action`
+    [`"continue"`, `"accept"`/`"allow"`, `"deny"`, `"return"`], `code`, `reason`,
+    `set`/`mutations`), and optional `[Trigger.limits]`.
+  - Optional `--features advanced-hooks` adds active lifecycle/event triggers
+    (`service.post_start`, `service.exit`, `pressure.changed`, `config.reload`,
+    `device.event` [`MESH_INIT_UEVENT_GROUP`], `net.event` [`MESH_INIT_RTNETLINK`],
+    and `event`), active host calls (`mesh_init.*` and local Unix/QMUX
+    `mesh.call`), `assign`, and `after_ms`.
+  - Triggers in non-root `uid != 0` `config_dir` directories are stripped by
+    `apply_config_dir_policy`.
 
 ### Job Fields
 

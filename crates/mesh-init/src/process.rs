@@ -1101,6 +1101,8 @@ pub fn spawn_process(
     cgroup_path: &str,
     passed_fd: Option<ActivationFd>,
 ) -> Result<(u32, Option<std::process::ChildStderr>), ProcessError> {
+    let prepared_tty = crate::console_tty::prepare_spawn(config, passed_fd.is_some())?;
+    let has_tty = prepared_tty.is_some();
     info!(
         service = %config.name,
         command = %config.command,
@@ -1112,6 +1114,10 @@ pub fn spawn_process(
 
     let mut cmd = std::process::Command::new(&config.command);
     cmd.args(&config.args);
+    let tty_claim = match prepared_tty {
+        Some(tty) => Some(tty.attach_stdio(&mut cmd)?),
+        None => None,
+    };
     let home = service_home(config);
     if config.root_directory.is_none() {
         cmd.current_dir(config.working_directory.as_deref().unwrap_or(&home));
@@ -1180,6 +1186,11 @@ pub fn spawn_process(
 
         unsafe {
             cmd.pre_exec(move || {
+                // Command has already wired fd 0/1/2 to the TTY. Acquire it
+                // before entering the sandbox or dropping user/group IDs.
+                if let Some(claim) = tty_claim {
+                    claim.claim_in_child()?;
+                }
                 apply_sandbox_before_identity(&sandbox)?;
                 // 2. Set supplementary groups (or clear them). Must run
                 //    while we still have CAP_SETGID, i.e. before setresgid.
@@ -1336,9 +1347,8 @@ pub fn spawn_process(
             // then closed when `_passed_fd_keepalive` drops at end of scope.
             _passed_fd_keepalive = fds.into_iter().map(|fd| fd.fd).collect();
         }
-        None => {
-            apply_standard_io(&mut cmd, config)?;
-        }
+        None if !has_tty => apply_standard_io(&mut cmd, config)?,
+        None => {}
     }
 
     let has_watchdog_or_ready = config.watchdog_sec.is_some()
@@ -1359,7 +1369,12 @@ pub fn spawn_process(
 
     let mut child = cmd.spawn().map_err(|e| {
         error!(service = %config.name, error = %e, "service_spawn_failed");
-        ProcessError::SpawnFailed(format!("{}: {}", config.command, e))
+        let terminal = config
+            .tty_path
+            .as_deref()
+            .map(|path| format!(" on {path}"))
+            .unwrap_or_default();
+        ProcessError::SpawnFailed(format!("{}{terminal}: {e}", config.command))
     })?;
 
     let pid = child.id();
@@ -1395,6 +1410,8 @@ pub fn run_service_command(
         hook.ready_match = None;
         hook.watchdog_sec = None;
         hook.idle_termination_sec = None;
+        hook.tty_path = None;
+        hook.tty_activate_on_input = false;
         let (pid, _) = spawn_process(&hook, "/sys/fs/cgroup", None)?;
         let deadline = timeout_secs
             .filter(|s| *s > 0)
@@ -1676,10 +1693,7 @@ pub fn start_child_reaper(
 ) -> std::sync::Arc<parking_lot::Mutex<std::collections::HashSet<u32>>> {
     let tracked_pids =
         std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
-    let reap_all = is_pid1()
-        || std::env::var("MESH_INIT_REAP_ALL")
-            .map(|v| v.trim().eq_ignore_ascii_case("1") || v.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let reap_all = is_reap_all();
     let tracked = tracked_pids.clone();
 
     tokio::spawn(async move {
@@ -1736,7 +1750,14 @@ pub fn start_child_reaper(
     tracked_pids
 }
 
-fn exit_code_from_status(status: libc::c_int) -> i32 {
+pub(crate) fn is_reap_all() -> bool {
+    is_pid1()
+        || std::env::var("MESH_INIT_REAP_ALL")
+            .map(|v| v.trim().eq_ignore_ascii_case("1") || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
+pub(crate) fn exit_code_from_status(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {

@@ -292,14 +292,13 @@ fn identify_fd(fd: &OwnedFd) -> FdIdentity {
     };
     if ret == 0 && sockaddr.sun_family == libc::AF_UNIX as libc::sa_family_t {
         use std::os::unix::ffi::OsStrExt;
-        let path_bytes: &[i8] = &sockaddr.sun_path;
+        let path_bytes = &sockaddr.sun_path;
         let path_len = path_bytes
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(path_bytes.len());
         if path_len > 0 && path_bytes[0] != 0 {
-            // SAFETY: casting i8 sun_path to u8 for OsStrExt::from_bytes.
-            // The path bytes are valid ASCII/UTF-8 filesystem paths.
+            // SAFETY: libc::c_char is one byte, and path_len is within sun_path.
             let bytes: &[u8] =
                 unsafe { std::slice::from_raw_parts(path_bytes.as_ptr() as *const u8, path_len) };
             let path = PathBuf::from(<std::ffi::OsStr as OsStrExt>::from_bytes(bytes));
@@ -527,13 +526,13 @@ async fn connect_or_start_activation_socket(
                 error = %first_error,
                 "activation_socket_not_ready_starting_target"
             );
-            start_activation_socket_target(service_name, activation_socket, daemon)?;
+            start_activation_socket_target(service_name, activation_socket, daemon).await?;
             connect_activation_socket(activation_socket).await
         }
     }
 }
 
-fn start_activation_socket_target(
+async fn start_activation_socket_target(
     service_name: &str,
     activation_socket: &str,
     daemon: Arc<Daemon>,
@@ -563,14 +562,18 @@ fn start_activation_socket_target(
     apply_activation_context_env(&mut config, context);
 
     let listener = bind_activation_socket(activation_socket)?;
+    let daemon_uid = unsafe { libc::geteuid() };
     daemon
-        .start_service_with_config(
+        .start_service_with_config_triggered(
             config,
             Some(ActivationFd::Listen(vec![ActivationListenFd {
                 fd: listener,
                 name: Some("activation".to_string()),
             }])),
+            daemon_uid,
+            "activation",
         )
+        .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("failed to start forward target {}: {}", service_name, e))
 }
@@ -1418,6 +1421,20 @@ async fn handle_listener(
                     continue;
                 }
 
+                let daemon_uid = unsafe { libc::geteuid() };
+                if let Err(reason) = daemon
+                    .run_pre_start_hook(&mut config, daemon_uid, "activation")
+                    .await
+                {
+                    warn!(
+                        service = %service_name,
+                        reason = %reason,
+                        "activation_spawn_denied_by_pre_start_hook"
+                    );
+                    drop(client_owned);
+                    continue;
+                }
+
                 let cg = crate::cgroup::create_cgroup(&service_name)
                     .unwrap_or_else(|_| "/sys/fs/cgroup".to_string());
 
@@ -1441,6 +1458,7 @@ async fn handle_listener(
                             tracked.lock().insert(pid);
                         }
                         register_inetd_permit(pid, permit);
+                        daemon.fire_post_start_hook(&service_name, pid, "activation").await;
                     }
                     Err(e) => {
                         error!(

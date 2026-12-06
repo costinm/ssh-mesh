@@ -50,6 +50,11 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {
     let content = std::fs::read_to_string(path)?;
     let service_name = path.file_stem().and_then(|s| s.to_str());
     let mut config = parse_service(&content, service_name)?;
+    crate::console_tty::validate_config(&config, Some(&content))?;
+    // A privileged daemon can open devices unavailable to the manifest owner.
+    if config.tty_path.is_some() && unsafe { libc::geteuid() } == 0 {
+        crate::console_tty::validate_source_path(path, &content)?;
+    }
     if config.root_directory.is_some() && unsafe { libc::geteuid() } == 0 {
         // App-writable manifests cannot authorize privileged host mounts.
         // Root policy belongs in an operator-owned config directory.
@@ -222,6 +227,7 @@ pub fn apply_config_dir_policy(cfg: &mut AppConfig, entry: &ConfigDirEntry) {
         if uid != 0 {
             cfg.supplementary_groups.clear();
             cfg.ambient_capabilities.clear();
+            cfg.triggers.clear();
         }
     } else if let Some(gid) = entry.gid {
         cfg.gid = Some(gid);
@@ -234,6 +240,144 @@ pub fn apply_config_dir_policy(cfg: &mut AppConfig, entry: &ConfigDirEntry) {
         && cfg.working_directory.is_none()
     {
         cfg.working_directory = Some(workdir.clone());
+    }
+}
+
+fn is_trusted_dir_mode(mode: u32) -> bool {
+    mode & 0o002 == 0 && (mode & 0o020 == 0 || mode & 0o1000 != 0)
+}
+
+fn owner_matches_euid(uid: u32, euid: u32) -> bool {
+    if euid == 0 {
+        mesh::auth::is_system_or_root(uid)
+    } else {
+        uid == 0 || uid == euid
+    }
+}
+
+/// Return true when `cfg`'s `[[Trigger]]` definitions originate from a trusted
+/// `config_dirs` entry rather than an app-owned or unprivileged manifest.
+pub fn manifest_triggers_trusted(cfg: &AppConfig, config_dirs: &[ConfigDirEntry]) -> bool {
+    // SAFETY: geteuid has no failure conditions or invariants.
+    manifest_triggers_trusted_with_euid(cfg, config_dirs, unsafe { libc::geteuid() })
+}
+
+pub(crate) fn manifest_triggers_trusted_with_euid(
+    cfg: &AppConfig,
+    config_dirs: &[ConfigDirEntry],
+    euid: u32,
+) -> bool {
+    let Some(source) = cfg.source_path.as_deref() else {
+        return false;
+    };
+    let matching: Vec<&ConfigDirEntry> = config_dirs
+        .iter()
+        .filter(|entry| dir_matches_source(&entry.dir, source))
+        .collect();
+    if matching.is_empty()
+        || matching
+            .iter()
+            .any(|entry| !matches!(entry.uid, None | Some(0)))
+    {
+        return false;
+    }
+    let entry = matching[0];
+
+    let path = Path::new(source);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(file_meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !file_meta.is_file() || !owner_matches_euid(file_meta.uid(), euid) {
+        return false;
+    }
+
+    if euid == 0 {
+        if file_meta.mode() & 0o022 != 0 {
+            return false;
+        }
+        for ancestor in path.ancestors() {
+            let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+                return false;
+            };
+            if !owner_matches_euid(meta.uid(), 0) {
+                return false;
+            }
+            if !meta.is_symlink() {
+                if ancestor == path {
+                    if !meta.is_file() || meta.mode() & 0o022 != 0 {
+                        return false;
+                    }
+                } else if !meta.is_dir() || !is_trusted_dir_mode(meta.mode()) {
+                    return false;
+                }
+            }
+        }
+        for ancestor in canonical.ancestors() {
+            if ancestor == canonical.as_path() {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(ancestor) else {
+                return false;
+            };
+            if !meta.is_dir()
+                || !owner_matches_euid(meta.uid(), 0)
+                || !is_trusted_dir_mode(meta.mode())
+            {
+                return false;
+            }
+        }
+    } else {
+        if file_meta.mode() & 0o002 != 0 {
+            return false;
+        }
+        let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !owner_matches_euid(link_meta.uid(), euid) {
+            return false;
+        }
+        if !link_meta.is_symlink() && (!link_meta.is_file() || link_meta.mode() & 0o002 != 0) {
+            return false;
+        }
+        let Ok(dir_meta) = std::fs::metadata(&entry.dir) else {
+            return false;
+        };
+        if !dir_meta.is_dir()
+            || !owner_matches_euid(dir_meta.uid(), euid)
+            || dir_meta.mode() & 0o002 != 0
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+pub(crate) fn strip_untrusted_triggers(
+    cfg: &mut AppConfig,
+    config_dirs: &[ConfigDirEntry],
+    reason: &str,
+) {
+    if !cfg.triggers.is_empty() && !manifest_triggers_trusted(cfg, config_dirs) {
+        warn!(
+            service = %cfg.name,
+            source = cfg.source_path.as_deref().unwrap_or("<none>"),
+            count = cfg.triggers.len(),
+            reason,
+            "untrusted_manifest_triggers_stripped"
+        );
+        cfg.triggers.clear();
     }
 }
 
@@ -292,6 +436,11 @@ fn load_entries_inner(
                 match load_app_config(&path) {
                     Ok(mut cfg) => {
                         apply_config_dir_policy(&mut cfg, entry);
+                        strip_untrusted_triggers(
+                            &mut cfg,
+                            std::slice::from_ref(entry),
+                            "config_dir_untrusted",
+                        );
                         claimed_names.insert(cfg.name.clone(), entry.dir.clone());
                         configs.push(cfg);
                     }
@@ -371,6 +520,11 @@ fn load_entries_inner(
                         continue;
                     }
                     apply_config_dir_policy(&mut cfg, entry);
+                    strip_untrusted_triggers(
+                        &mut cfg,
+                        std::slice::from_ref(entry),
+                        "uid_config_dir_untrusted",
+                    );
                     claimed_names.insert(cfg.name.clone(), entry.dir.clone());
                     configs.push(cfg);
                 }
@@ -847,9 +1001,12 @@ mod tests {
         let packaged = root.path().join("share/mesh-init/fallback");
         assert!(packaged_fallback_for(&executable).is_none());
         std::fs::create_dir_all(&packaged).unwrap();
-        let dirs = core_config_dirs_with_context(env_from(&[]), || None, 0, || {
-            packaged_fallback_for(&executable)
-        });
+        let dirs = core_config_dirs_with_context(
+            env_from(&[]),
+            || None,
+            0,
+            || packaged_fallback_for(&executable),
+        );
         assert_eq!(
             dirs,
             [packaged, PathBuf::from("/home/system/etc/mesh-init")]
@@ -862,7 +1019,10 @@ mod tests {
         );
         assert_eq!(
             dirs,
-            [PathBuf::from("/explicit"), PathBuf::from("/home/system/etc/mesh-init")]
+            [
+                PathBuf::from("/explicit"),
+                PathBuf::from("/home/system/etc/mesh-init")
+            ]
         );
     }
 
@@ -1160,6 +1320,9 @@ MeshGID = 1000
         assert!(config.constraints.is_some());
         assert_eq!(config.backoff.max_retries, Some(10));
         assert_eq!(config.trace_tag.as_deref(), Some("example.all-fields"));
+        assert_eq!(config.triggers.len(), 1);
+        assert_eq!(config.triggers[0].name, "example-pre-start");
+        assert_eq!(config.triggers[0].trigger, "service.pre_start");
     }
 
     #[test]
@@ -1497,8 +1660,8 @@ WorkingDirectory = "/custom"
             },
         ];
 
-        let loaded = load_configs_from_entries(&entries, Some(&user_dir.to_string_lossy()), None)
-            .unwrap();
+        let loaded =
+            load_configs_from_entries(&entries, Some(&user_dir.to_string_lossy()), None).unwrap();
         assert_eq!(loaded.len(), 2);
         let shared = loaded.iter().find(|c| c.name == "shared").unwrap();
         assert_eq!(shared.command, "/bin/true");
@@ -1523,5 +1686,82 @@ WorkingDirectory = "/custom"
         assert_eq!(reloaded.len(), 2);
         let shared_after = reloaded.iter().find(|c| c.name == "shared").unwrap();
         assert_eq!(shared_after.command, "/bin/true");
+    }
+
+    #[test]
+    fn manifest_triggers_trusted_checks_provenance_and_strips_on_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trusted_dir = tmp.path().join("trusted");
+        let outside_dir = tmp.path().join("outside");
+        let uid_dir = tmp.path().join("app-uid");
+        let world_dir = tmp.path().join("world-dir");
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&uid_dir).unwrap();
+        std::fs::create_dir_all(&world_dir).unwrap();
+
+        let toml = r#"
+[Service]
+ExecStart = "/bin/true"
+
+[[Trigger]]
+name = "hook"
+trigger = "control.request"
+rules = ["true"]
+"#;
+        let trusted_path = trusted_dir.join("trusted.toml");
+        let outside_path = outside_dir.join("outside.toml");
+        let uid_path = uid_dir.join("uid.toml");
+        let writable_file_path = trusted_dir.join("writable.toml");
+        let world_dir_file = world_dir.join("svc.toml");
+        for path in [
+            &trusted_path,
+            &outside_path,
+            &uid_path,
+            &writable_file_path,
+            &world_dir_file,
+        ] {
+            std::fs::write(path, toml).unwrap();
+        }
+        std::fs::set_permissions(&writable_file_path, std::fs::Permissions::from_mode(0o666))
+            .unwrap();
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let entries = vec![
+            ConfigDirEntry::plain(trusted_dir.to_string_lossy()),
+            ConfigDirEntry::plain(world_dir.to_string_lossy()),
+            ConfigDirEntry {
+                dir: uid_dir.to_string_lossy().into_owned(),
+                uid: Some(unsafe { libc::geteuid() }),
+                gid: None,
+                root_dir: None,
+                workdir: None,
+            },
+        ];
+
+        let mut cfg = load_app_config(&trusted_path).unwrap();
+        assert!(manifest_triggers_trusted(&cfg, &entries));
+
+        // In root mode, paths under world-writable /tmp must be rejected.
+        assert!(!manifest_triggers_trusted_with_euid(&cfg, &entries, 0));
+
+        // Missing source_path or source outside config_dirs must be rejected.
+        let mut no_source = cfg.clone();
+        no_source.source_path = None;
+        assert!(!manifest_triggers_trusted(&no_source, &entries));
+        cfg.source_path = Some(outside_path.to_string_lossy().into_owned());
+        assert!(!manifest_triggers_trusted(&cfg, &entries));
+
+        // Loaded snapshot retains trusted unit triggers and strips untrusted ones.
+        let loaded = load_configs_from_entries(&entries, None, None).unwrap();
+        let trusted_loaded = loaded.iter().find(|c| c.name == "trusted").unwrap();
+        assert_eq!(trusted_loaded.triggers.len(), 1);
+        for stripped in ["writable", "svc", "uid"] {
+            let entry = loaded.iter().find(|c| c.name == stripped).unwrap();
+            assert!(
+                entry.triggers.is_empty(),
+                "expected triggers stripped for {stripped}"
+            );
+        }
     }
 }

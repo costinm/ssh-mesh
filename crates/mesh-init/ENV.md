@@ -44,6 +44,15 @@ stderr and does not prevent the supervisor from starting.
 | `MESH_INIT_REAP_ALL` | `false` unless running as PID 1 | When `1` or `true`, the child reaper uses `waitpid(-1)` even when not PID 1. |
 | `MESH_INIT_MAX_CONTROL_CONNECTIONS` | `32` | Maximum concurrent control-socket connections. Excess connections wait for a slot to free up. Invalid, zero, or unset values use `32`. |
 
+## Direct VM boot (Linux prototype)
+
+Pass `MESH_INIT_VM=1` as a kernel init environment variable to opt in when
+mesh-init is PID 1. Stage `/dev`, `/proc`, `/sys`, `/run`, and `/tmp` as
+directories on the already-mounted virtiofs root. Pass a staged static
+executable as the init command to run it under the supervisor. No workspace
+or network setup is performed. Setup failure or supervisor exit powers off
+the guest; the VM path never hands off PID 1.
+
 ## Child environment
 
 | Variable | Set for | Effect |
@@ -147,6 +156,17 @@ Deprecated - use explicit socket/config envs:
 
 | `MESH_INIT_RUN` | `<system_home>/run/mesh-init` | Deprecated runtime directory override; socket path is `<MESH_INIT_RUN>/control.sock`. |
 
+
+## VM boot
+
+When running as Linux PID 1 with `MESH_INIT_VM=1`, mesh-init accepts
+`initos_ip=<IPv4>/<prefix>` and optional `initos_gw=<IPv4>` from the kernel's
+init environment. The launcher must present the guest NIC as `eth0` (vrun
+passes `net.ifnames=0`). With neither variable set, mesh-init leaves all
+interfaces untouched. With `initos_ip` set, it configures `eth0`, brings
+`lo` and `eth0` up, and installs a default route if `initos_gw` is set.
+Invalid values or configuration failures are reported as VM boot errors.
+No host tap or bridge is created by mesh-init.
 
 ## Generated Variables
 

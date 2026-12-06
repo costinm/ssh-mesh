@@ -656,6 +656,39 @@
       "type": "object",
       "x-component-index": 3,
       "x-method-index": 27
+    },
+    {
+      "properties": {
+        "data": {
+          "type": "object",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "object"
+        },
+        "event": {
+          "type": "object",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.event"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "source": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 28
     }
   ]
 }
