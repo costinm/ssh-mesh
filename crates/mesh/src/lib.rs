@@ -2,6 +2,8 @@ pub mod activity;
 /// Generated API data types from the normative mesh API.md catalog.
 #[doc(hidden)]
 pub mod api;
+pub mod api_schema;
+pub mod proto_import;
 pub mod auth;
 pub mod catalog;
 pub mod cbor;
@@ -14,6 +16,7 @@ pub mod config;
 pub mod framed_stream;
 /// Generated numeric IDs from the normative mesh API.md catalog.
 pub mod generated_api_ids;
+pub mod hooks;
 pub mod http_ids;
 pub mod jobs;
 pub mod jsonl;
@@ -31,7 +34,6 @@ pub mod registry;
 pub mod resolve;
 pub mod route;
 pub mod rpc;
-pub mod schema;
 pub mod seqpacket;
 pub mod server;
 pub mod tagged;

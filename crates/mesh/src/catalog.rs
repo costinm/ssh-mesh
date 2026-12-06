@@ -1,47 +1,47 @@
-//! Client-owned schema catalog discovery and process-lifetime caching.
+//! Client-owned schema catalog cache discovery, validation, and import.
 //!
-//! A service catalog is a set of MCP-style tool descriptors (`tools.json`
-//! shape: a JSON array of tools, or an object with a `tools` array). The
-//! resolver assembles one catalog per service from every JSON file found in
-//! the standard schema directories, searched in priority order:
+//! Runtime resolution searches roots in priority order:
 //!
-//! 1. `$MESH_SCHEMA_DIR/<service>/` when `MESH_SCHEMA_DIR` is set, plus its
-//!    `VERSION` subdirectory with the highest numeric name;
-//! 2. `$HOME/.cache/schemas/<service>/` — the default cache that projects
-//!    publish generated catalogs into, plus its highest numeric `VERSION`
-//!    subdirectory;
-//! 3. installed packages: `/opt/PACKAGE/etc/schemas/<service>/<VERSION>` and
-//!    `$HOME/opt/PACKAGE/etc/schemas/<service>/<VERSION>`; every package is
-//!    searched and the highest numeric `VERSION` wins;
-//! 4. `/opt/<service>/etc/schemas/`, `$HOME/opt/<service>/etc/schemas/` and
-//!    `$HOME/etc/schemas/` — the direct-file package and user layout.
+//! 1. `MESH_SCHEMA_DIR` (optional, colon-separated) — replaces the default
+//!    roots when set and non-empty;
+//! 2. `$HOME/var/schemas` — caller-private writable schema cache;
+//! 3. `/var/schemas` — machine-wide read-only/operator-managed schema cache.
 //!
-//! Within one directory, files load in sorted file-name order. A tool name
-//! that appears in more than one file keeps the definition from the
-//! higher-priority location, so a user file can extend but not shadow a
-//! packaged catalog. JSON Schema files (top-level objects with `$schema`)
-//! are inspection artifacts: they are skipped, not parsed as catalogs.
+//! Inside each root, schemas live under `<component>/<version>/` (or directly
+//! under `<component>/` when no version subdirectories contain schemas):
 //!
-//! The ssh-mesh admin gateway serves the same catalog for operator
-//! discovery: `GET /_m/mesh/services` lists the registered services and
-//! `GET /_m/mesh/services/<service>/tools` returns the catalog, where
-//! `?view=all` includes every entry and the default view shows only tools
-//! whose `x-ui-visibility` is `default` or unset. The visibility value is
-//! presentation metadata only: catalog methods remain callable through the
-//! policy-controlled record and named-call endpoints.
+//! - `api.cbor`: canonical `mesh-api/2` integer-tagged CBOR format (preferred when present; legacy `mesh-api/1` CBOR accepted on read)
+//! - `api.json`: optional `mesh-api/2` or `mesh-api/1` JSON form
+//! - `tools.json`: optional MCP/form projection (fallback if `api.*` is absent)
+//! - `API.md`, `schema.json`: optional documentation / inspection artifacts
+//!   (`$schema` JSON Schema files are skipped during catalog loading).
+//!
+//! Within one component, the first root containing the component (or requested
+//! version) wins. Within one component directory, the highest numeric version
+//! subdirectory wins (falling back to the highest lexicographical subdirectory,
+//! and only to unversioned top-level files when no version subdirectory has
+//! schema files).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
     ffi::OsString,
+    fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
     time::SystemTime,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::tagged::TaggedSchema;
+use crate::{api_schema::SchemaDoc, tagged::TaggedSchema};
+
+/// Maximum accepted size (4 MiB) for an imported or cached schema artifact.
+pub const MAX_SCHEMA_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+const COMPANION_ARTIFACTS: &[&str] = &["tools.json", "api.json", "schema.json", "API.md"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FileStamp {
@@ -55,7 +55,7 @@ impl FileStamp {
     /// a single filesystem timestamp tick keeps the same stamp and is not reloaded,
     /// which is an acceptable trade-off to avoid hashing every file on each lookup.
     fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = fs::metadata(path).ok()?;
         Some(Self {
             path: path.to_path_buf(),
             modified: meta.modified().ok(),
@@ -64,13 +64,47 @@ impl FileStamp {
     }
 }
 
-/// One parsed catalog together with the source used to load it.
+/// One parsed catalog together with its source provenance and optional
+/// full-fidelity `mesh-api/2` schema document.
 #[derive(Debug)]
 pub struct ResolvedCatalog {
     pub component: String,
+    pub version: Option<String>,
+    pub dir: PathBuf,
     pub path: PathBuf,
+    pub schema: Option<Arc<SchemaDoc>>,
+    pub api: Option<Arc<Value>>,
     pub tools: Arc<Value>,
     pub catalog: Arc<TaggedSchema>,
+}
+
+impl ResolvedCatalog {
+    /// Locate a companion artifact (for example `"API.md"` or `"tools.json"`)
+    /// inside this resolved schema directory.
+    pub fn artifact(&self, name: &str) -> Option<PathBuf> {
+        if !is_safe_segment(name) {
+            return None;
+        }
+        let path = self.dir.join(name);
+        path.is_file().then_some(path)
+    }
+
+    /// Encode this catalog as canonical integer-tagged `mesh-api/2` CBOR (`api.cbor`).
+    pub fn api_cbor_bytes(&self) -> Result<Vec<u8>> {
+        if let Some(schema) = &self.schema {
+            return schema.encode_cbor();
+        }
+        if let Some(api) = &self.api {
+            return SchemaDoc::from_json_value(api)?.encode_cbor();
+        }
+        let tools = self
+            .tools
+            .as_array()
+            .or_else(|| self.tools.get("tools").and_then(Value::as_array))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        SchemaDoc::from_tools_json(&self.component, tools).encode_cbor()
+    }
 }
 
 #[derive(Clone)]
@@ -88,7 +122,7 @@ struct CachedCatalog {
 /// cached catalog is retained until a valid replacement lands.
 #[derive(Clone, Default)]
 pub struct CatalogResolver {
-    cache: Arc<RwLock<HashMap<(String, Vec<PathBuf>), CachedCatalog>>>,
+    cache: Arc<RwLock<HashMap<(String, Option<String>, Vec<PathBuf>), CachedCatalog>>>,
 }
 
 impl CatalogResolver {
@@ -96,40 +130,245 @@ impl CatalogResolver {
     pub fn require(&self, component: &str) -> Result<Arc<ResolvedCatalog>> {
         self.resolve(component).ok_or_else(|| {
             anyhow!(
-                "no {component} catalog found; install a .cbor or .json schema under \
-                 $HOME/.cache/schemas/{component}/, /opt/PACKAGE/etc/schemas/{component}/VERSION, \
-                 $HOME/opt/PACKAGE/etc/schemas/{component}/VERSION, /opt/{component}/etc/schemas, \
-                 $HOME/opt/{component}/etc/schemas, or $HOME/etc/schemas, \
-                 or set MESH_SCHEMA_DIR/MESH_TOOLS"
+                "no {component} schema found in MESH_SCHEMA_DIR, $HOME/var/schemas, or /var/schemas; \
+                 run `mesh-schema import` or `mesh-schema get {component}`"
             )
         })?
     }
-    /// Resolve a component using the standard client-side schema locations.
-    ///
-    /// `MESH_TOOLS` is an exact override. If it is set, failure to load that
-    /// file is an error rather than permission to silently select another
-    /// catalog. Other locations are searched in order and may be absent.
+
+    /// Resolve a component using the standard schema cache roots.
     pub fn resolve(&self, component: &str) -> Option<Result<Arc<ResolvedCatalog>>> {
-        self.resolve_with(component, |key| std::env::var_os(key))
+        self.resolve_with(component, None, |key| std::env::var_os(key))
     }
 
-    fn resolve_with<F>(&self, component: &str, mut env: F) -> Option<Result<Arc<ResolvedCatalog>>>
+    /// Resolve an explicit `(component, version)` from the schema cache roots.
+    pub fn resolve_version(
+        &self,
+        component: &str,
+        version: &str,
+    ) -> Option<Result<Arc<ResolvedCatalog>>> {
+        if let Err(error) = validate_version(version) {
+            return Some(Err(error));
+        }
+        self.resolve_with(component, Some(version), |key| std::env::var_os(key))
+    }
+
+    /// Resolve a component (and optional version) from an explicit slice of roots.
+    pub fn resolve_in(
+        &self,
+        roots: &[PathBuf],
+        component: &str,
+        version: Option<&str>,
+    ) -> Option<Result<Arc<ResolvedCatalog>>> {
+        if let Err(error) = validate_component(component) {
+            return Some(Err(error));
+        }
+        if let Some(ver) = version
+            && let Err(error) = validate_version(ver)
+        {
+            return Some(Err(error));
+        }
+        let (resolved_ver, dir, files) = resolve_files_in_roots(component, version, roots)?;
+        Some(self.load_files_with_meta(component, resolved_ver, dir, files))
+    }
+
+    fn resolve_with<F>(
+        &self,
+        component: &str,
+        version: Option<&str>,
+        mut env: F,
+    ) -> Option<Result<Arc<ResolvedCatalog>>>
     where
         F: FnMut(&str) -> Option<OsString>,
     {
         if let Err(error) = validate_component(component) {
             return Some(Err(error));
         }
-
-        if let Some(path) = env("MESH_TOOLS") {
-            return Some(self.load_path(component, PathBuf::from(path)));
+        if let Some(ver) = version
+            && let Err(error) = validate_version(ver)
+        {
+            return Some(Err(error));
         }
 
-        let files = catalog_files_with(component, env);
-        if files.is_empty() {
-            return None;
+        let roots = schema_roots_with(&mut env);
+        let (resolved_ver, dir, files) = resolve_files_in_roots(component, version, &roots)?;
+        Some(self.load_files_with_meta(component, resolved_ver, dir, files))
+    }
+
+    /// Resolve the catalog defining a dotted method name (for example `"flash.info"`
+    /// or `"test.ping"`).
+    ///
+    /// Checks `<prefix>` and `xip-<prefix>` first, then scans installed cache
+    /// components in sorted order.
+    pub fn resolve_method(&self, method: &str) -> Option<Result<Arc<ResolvedCatalog>>> {
+        let roots = schema_roots();
+        self.resolve_method_in(&roots, method)
+    }
+
+    /// Resolve the catalog defining `method` from explicit schema roots.
+    pub fn resolve_method_in(
+        &self,
+        roots: &[PathBuf],
+        method: &str,
+    ) -> Option<Result<Arc<ResolvedCatalog>>> {
+        let mut checked = HashSet::new();
+        let mut first_error = None;
+
+        if let Some((prefix, _)) = method.split_once('.') {
+            for candidate in [prefix.to_owned(), format!("xip-{prefix}")] {
+                if validate_component(&candidate).is_err() || !checked.insert(candidate.clone()) {
+                    continue;
+                }
+                match self.resolve_in(roots, &candidate, None) {
+                    Some(Ok(resolved)) if resolved.catalog.method(method).is_some() => {
+                        return Some(Ok(resolved));
+                    }
+                    Some(Err(err)) if first_error.is_none() => first_error = Some(err),
+                    _ => {}
+                }
+            }
         }
-        Some(self.load_files(component, files))
+
+        for component in self.list_components_in(roots) {
+            if !checked.insert(component.clone()) {
+                continue;
+            }
+            if let Some(Ok(resolved)) = self.resolve_in(roots, &component, None)
+                && resolved.catalog.method(method).is_some()
+            {
+                return Some(Ok(resolved));
+            }
+        }
+
+        first_error.map(Err)
+    }
+
+    #[cfg(test)]
+    fn resolve_method_with<F>(
+        &self,
+        method: &str,
+        mut env: F,
+    ) -> Option<Result<Arc<ResolvedCatalog>>>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let roots = schema_roots_with(&mut env);
+        self.resolve_method_in(&roots, method)
+    }
+
+    /// Resolve the catalog declaring numeric `component_id`.
+    pub fn resolve_by_component_id(
+        &self,
+        component_id: u32,
+    ) -> Option<Result<Arc<ResolvedCatalog>>> {
+        self.resolve_by_component_id_with(component_id, |key| std::env::var_os(key))
+    }
+
+    fn resolve_by_component_id_with<F>(
+        &self,
+        component_id: u32,
+        mut env: F,
+    ) -> Option<Result<Arc<ResolvedCatalog>>>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        for component in self.list_components_with(&mut env) {
+            if let Some(Ok(resolved)) = self.resolve_with(&component, None, &mut env)
+                && catalog_has_component_id(&resolved, component_id)
+            {
+                return Some(Ok(resolved));
+            }
+        }
+        None
+    }
+
+    /// List unique valid component names across active schema roots.
+    pub fn list_components(&self) -> Vec<String> {
+        let roots = schema_roots();
+        self.list_components_in(&roots)
+    }
+
+    /// List unique valid component names across explicit schema roots.
+    pub fn list_components_in(&self, roots: &[PathBuf]) -> Vec<String> {
+        let mut names = HashSet::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_component(&name).is_err() {
+                    continue;
+                }
+                if best_version_dir(&path).is_some()
+                    || !select_catalog_files_in_dir(&path).is_empty()
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        let mut sorted: Vec<String> = names.into_iter().collect();
+        sorted.sort();
+        sorted
+    }
+
+    fn list_components_with<F>(&self, mut env: F) -> Vec<String>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let roots = schema_roots_with(&mut env);
+        self.list_components_in(&roots)
+    }
+
+    /// List sorted valid version subdirectories for `component` across active roots.
+    pub fn list_versions(&self, component: &str) -> Vec<String> {
+        let roots = schema_roots();
+        self.list_versions_in(&roots, component)
+    }
+
+    /// List sorted valid version subdirectories for `component` across explicit roots.
+    pub fn list_versions_in(&self, roots: &[PathBuf], component: &str) -> Vec<String> {
+        if validate_component(component).is_err() {
+            return Vec::new();
+        }
+        let mut versions = HashSet::new();
+        for root in roots {
+            let comp_dir = root.join(component);
+            let Ok(entries) = fs::read_dir(&comp_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_version(&name).is_ok() && !select_catalog_files_in_dir(&path).is_empty()
+                {
+                    versions.insert(name);
+                }
+            }
+        }
+        let mut sorted: Vec<String> = versions.into_iter().collect();
+        sorted.sort_by(|a, b| compare_versions(a, b));
+        sorted
+    }
+
+    #[cfg(test)]
+    fn list_versions_with<F>(&self, component: &str, mut env: F) -> Vec<String>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let roots = schema_roots_with(&mut env);
+        self.list_versions_in(&roots, component)
     }
 
     /// Load and cache one explicit catalog path.
@@ -143,8 +382,23 @@ impl CatalogResolver {
 
     /// Load and cache the union of several catalog files, in priority order.
     pub fn load_files(&self, component: &str, files: Vec<PathBuf>) -> Result<Arc<ResolvedCatalog>> {
+        let dir = files
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        self.load_files_with_meta(component, None, dir, files)
+    }
+
+    fn load_files_with_meta(
+        &self,
+        component: &str,
+        version: Option<String>,
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+    ) -> Result<Arc<ResolvedCatalog>> {
         validate_component(component)?;
-        let key = (component.to_owned(), files.clone());
+        let key = (component.to_owned(), version.clone(), files.clone());
         let raw_stamps: Vec<Option<FileStamp>> = files.iter().map(|p| FileStamp::of(p)).collect();
         let existing = self
             .cache
@@ -158,7 +412,7 @@ impl CatalogResolver {
             return Ok(cached.resolved.clone());
         }
 
-        match parse_catalog_files(component, &files) {
+        match parse_catalog_files(component, version, dir, &files) {
             Ok(resolved) => {
                 let resolved = Arc::new(resolved);
                 let mut cache = self.cache.write().expect("schema catalog lock poisoned");
@@ -196,308 +450,185 @@ impl CatalogResolver {
     }
 }
 
-fn parse_catalog_files(component: &str, files: &[PathBuf]) -> Result<ResolvedCatalog> {
+fn catalog_has_component_id(resolved: &ResolvedCatalog, component_id: u32) -> bool {
+    if let Some(schema) = &resolved.schema
+        && (schema
+            .components
+            .iter()
+            .any(|c| c.index == Some(component_id))
+            || schema
+                .methods
+                .iter()
+                .any(|m| m.component_index == Some(component_id)))
+    {
+        return true;
+    }
+    if let Some(api) = &resolved.api
+        && api
+            .get("components")
+            .and_then(Value::as_array)
+            .is_some_and(|comps| {
+                comps
+                    .iter()
+                    .any(|c| c.get("index").and_then(Value::as_u64) == Some(u64::from(component_id)))
+            })
+    {
+        return true;
+    }
+    resolved.catalog.method_names().any(|method| {
+        resolved
+            .catalog
+            .method(method)
+            .is_some_and(|m| m.component == crate::tagged::NameOrTag::Tag(component_id))
+    })
+}
+
+fn parse_catalog_files(
+    component: &str,
+    version: Option<String>,
+    dir: PathBuf,
+    files: &[PathBuf],
+) -> Result<ResolvedCatalog> {
     let mut merged_tools: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut merged_schema = TaggedSchema::default();
+    let mut primary_schema: Option<Arc<SchemaDoc>> = None;
+    let mut primary_api: Option<Arc<Value>> = None;
+    let mut primary_path: Option<PathBuf> = None;
 
     for path in files {
+        let bytes = read_bounded_schema_bytes(path)?;
         let is_cbor = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cbor"));
-        let value: Value = if is_cbor {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read binary schema catalog {}", path.display()))?;
-            crate::cbor::decode_value_bytes(&bytes)
-                .with_context(|| format!("decode binary schema catalog {}", path.display()))?
-        } else {
-            let contents = std::fs::read_to_string(path)
-                .with_context(|| format!("read schema catalog {}", path.display()))?;
-            serde_json::from_str(&contents)
-                .with_context(|| format!("parse schema catalog {}", path.display()))?
-        };
-        // JSON Schema files (the full-fidelity `schema.json` artifacts)
-        // are not tool catalogs; they are inspection artifacts, skipped.
-        if value.get("$schema").is_some() {
-            continue;
-        }
-        let (file_tools, file_schema) =
-            if value.get("format").and_then(Value::as_str) == Some("mesh-api/1") {
-                let tools = tools_from_api_json(&value)
-                    .with_context(|| format!("parse {} mesh-api/1 catalog", path.display()))?;
-                let schema = TaggedSchema::from_tools_json(&Value::Array(tools.clone()))
-                    .with_context(|| format!("parse {} mesh-api/1 catalog", path.display()))?;
+
+        let (file_tools, file_schema) = if is_cbor {
+            if let Ok(doc) = SchemaDoc::decode_cbor(&bytes) {
+                if primary_path.is_none() {
+                    primary_path = Some(path.clone());
+                }
+                let tools = doc.to_tools_json();
+                let schema = TaggedSchema::from_schema_doc(&doc);
+                if primary_schema.is_none() {
+                    primary_api = Some(Arc::new(doc.to_json_value()));
+                    primary_schema = Some(Arc::new(doc));
+                }
                 (tools, schema)
             } else {
-                let tools = value
-                    .as_array()
-                    .cloned()
-                    .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
-                    .with_context(|| {
-                        format!(
-                            "{} is not a schema catalog \
-                             (mesh-api/1, tools array, or object with tools)",
-                            path.display()
-                        )
-                    })?;
+                let value = crate::cbor::decode_value_bytes(&bytes)
+                    .with_context(|| format!("decode binary schema catalog {}", path.display()))?;
+                if value.get("$schema").is_some() {
+                    continue;
+                }
+                if primary_path.is_none() {
+                    primary_path = Some(path.clone());
+                }
+                let tools = extract_tools_array(&value, path)?;
                 let schema = TaggedSchema::from_tools_json(&Value::Array(tools.clone()))
                     .with_context(|| format!("parse {} tools catalog", path.display()))?;
                 (tools, schema)
-            };
+            }
+        } else {
+            let value: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse schema catalog {}", path.display()))?;
+            // JSON Schema files (the full-fidelity `schema.json` artifacts)
+            // are not tool catalogs; they are inspection artifacts, skipped.
+            if value.get("$schema").is_some() {
+                continue;
+            }
+            if primary_path.is_none() {
+                primary_path = Some(path.clone());
+            }
+            if matches!(
+                value.get("format").and_then(Value::as_str),
+                Some("mesh-api/2" | "mesh-api/1")
+            ) {
+                let doc = SchemaDoc::from_json_value(&value)
+                    .with_context(|| format!("parse {} mesh-api catalog", path.display()))?;
+                let tools = doc.to_tools_json();
+                let schema = TaggedSchema::from_schema_doc(&doc);
+                if primary_schema.is_none() {
+                    primary_api = Some(Arc::new(doc.to_json_value()));
+                    primary_schema = Some(Arc::new(doc));
+                }
+                (tools, schema)
+            } else {
+                let tools = extract_tools_array(&value, path)?;
+                let schema = TaggedSchema::from_tools_json(&Value::Array(tools.clone()))
+                    .with_context(|| format!("parse {} tools catalog", path.display()))?;
+                (tools, schema)
+            }
+        };
+
         merged_schema.extend_missing(file_schema);
         for tool in file_tools {
-            if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                if !seen.insert(name.to_owned()) {
-                    continue;
-                }
+            if let Some(name) = tool.get("name").and_then(Value::as_str)
+                && !seen.insert(name.to_owned())
+            {
+                continue;
             }
             merged_tools.push(tool);
         }
     }
+    let path = primary_path
+        .or_else(|| files.first().cloned())
+        .ok_or_else(|| anyhow!("no catalog files provided for {component}"))?;
     Ok(ResolvedCatalog {
         component: component.to_owned(),
-        path: files
-            .first()
-            .cloned()
-            .expect("resolve() guarantees at least one file"),
+        version,
+        dir,
+        path,
+        schema: primary_schema,
+        api: primary_api,
         tools: Arc::new(Value::Array(merged_tools)),
         catalog: Arc::new(merged_schema),
     })
 }
 
-/// Project `mesh-api/1` (`api.json` / `api.cbor`) into the tool descriptor array
-/// served by HTTP `/tools` and CLI `help` surfaces.
-pub fn tools_from_api_json(api: &Value) -> Result<Vec<Value>> {
-    let format = api
-        .get("format")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("api catalog missing format"))?;
-    if format != "mesh-api/1" {
-        bail!("unsupported api catalog format {format:?}");
-    }
-    let mut comp_ids: BTreeMap<&str, u64> = BTreeMap::new();
-    if let Some(comps) = api.get("components").and_then(Value::as_array) {
-        for c in comps {
-            if let (Some(name), Some(idx)) = (
-                c.get("name").and_then(Value::as_str),
-                c.get("index").and_then(Value::as_u64),
-            ) {
-                comp_ids.insert(name, idx);
-            }
-        }
-    }
-    let mut records: BTreeMap<&str, &[Value]> = BTreeMap::new();
-    let mut enums: BTreeMap<&str, Vec<(String, u64)>> = BTreeMap::new();
-    if let Some(types) = api.get("types").and_then(Value::as_array) {
-        for ty in types {
-            let Some(kind) = ty.get("kind").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(name) = ty.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            match kind {
-                "record" | "row" => {
-                    if let Some(fields) = ty.get("fields").and_then(Value::as_array) {
-                        records.insert(name, fields.as_slice());
-                    }
-                }
-                "enum" => {
-                    if let Some(vals) = ty.get("values").and_then(Value::as_array) {
-                        let pairs = vals
-                            .iter()
-                            .filter_map(|v| {
-                                Some((
-                                    v.get("name")?.as_str()?.to_owned(),
-                                    v.get("value")?.as_u64()?,
-                                ))
-                            })
-                            .collect();
-                        enums.insert(name, pairs);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let shape_to_schema = |shape: Option<&Value>| -> Value {
-        let mut properties = Map::new();
-        let mut required = Vec::new();
-        if let Some(shape) = shape {
-            let fields = if let Some(tname) = shape.get("type").and_then(Value::as_str) {
-                records.get(tname).copied()
-            } else {
-                shape
-                    .get("fields")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-            };
-            if let Some(fields) = fields {
-                for f in fields {
-                    let Some(fname) = f.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(tag) = f.get("tag").and_then(Value::as_u64) else {
-                        continue;
-                    };
-                    let raw_type = f.get("type").and_then(Value::as_str).unwrap_or("");
-                    let ftype = if raw_type.is_empty() {
-                        "string"
-                    } else {
-                        raw_type
-                    };
-                    let mut prop = Map::new();
-                    prop.insert(
-                        "type".to_owned(),
-                        Value::String(api_json_type(ftype).to_owned()),
-                    );
-                    prop.insert("x-protobuf-index".to_owned(), Value::from(tag));
-                    if !raw_type.is_empty() {
-                        prop.insert(
-                            "x-protobuf-type".to_owned(),
-                            Value::String(raw_type.to_owned()),
-                        );
-                    }
-                    if let Some(enum_vals) = enums.get(ftype) {
-                        prop.insert(
-                            "enum".to_owned(),
-                            Value::Array(
-                                enum_vals
-                                    .iter()
-                                    .map(|(n, _)| Value::String(n.clone()))
-                                    .collect(),
-                            ),
-                        );
-                        let mut val_map = Map::new();
-                        for (n, v) in enum_vals {
-                            val_map.insert(n.clone(), Value::from(*v));
-                        }
-                        prop.insert(
-                            "x-mesh-cbor-type".to_owned(),
-                            Value::String("enum".to_owned()),
-                        );
-                        prop.insert("x-mesh-values".to_owned(), Value::Object(val_map));
-                    }
-                    if let Some(desc) = f
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .filter(|d| !d.is_empty())
-                    {
-                        prop.insert("description".to_owned(), Value::String(desc.to_owned()));
-                    }
-                    if let Some(def) = f.get("default") {
-                        prop.insert("default".to_owned(), def.clone());
-                    }
-                    if let Some(max) = f.get("max") {
-                        prop.insert("x-max".to_owned(), max.clone());
-                    }
-                    if f.get("required").and_then(Value::as_bool) == Some(true) {
-                        required.push(Value::String(fname.to_owned()));
-                    }
-                    properties.insert(fname.to_owned(), Value::Object(prop));
-                }
-            }
-        }
-        let mut out = json!({"type": "object", "properties": properties, "required": required});
-        if let Some(max) = shape.and_then(|s| s.get("max_encoded_size")) {
-            out["x-max-encoded-size"] = max.clone();
-        }
-        out
-    };
-
-    let methods = api
-        .get("methods")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("api catalog missing methods array"))?;
-    let mut tools = Vec::new();
-    for m in methods {
-        if m.get("visibility")
-            .and_then(Value::as_str)
-            .is_some_and(|v| v != "public")
-        {
-            continue;
-        }
-        let Some(name) = m.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let (default_comp, default_meth) = name.split_once('.').unwrap_or(("", name));
-        let comp = m
-            .get("component")
-            .and_then(Value::as_str)
-            .unwrap_or(default_comp);
-        let meth = m
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or(default_meth);
-        let mut tool = Map::new();
-        tool.insert("name".to_owned(), Value::String(name.to_owned()));
-        tool.insert(
-            "description".to_owned(),
-            Value::String(
-                m.get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
+fn read_bounded_schema_bytes(path: &Path) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path).with_context(|| format!("stat schema {}", path.display()))?;
+    if meta.len() > MAX_SCHEMA_FILE_BYTES as u64 {
+        bail!(
+            "schema file {} exceeds {} byte limit ({} bytes)",
+            path.display(),
+            MAX_SCHEMA_FILE_BYTES,
+            meta.len()
         );
-        if let Some(&cidx) = comp_ids.get(comp).filter(|&&v| u32::try_from(v).is_ok()) {
-            tool.insert("x-component-index".to_owned(), Value::from(cidx));
-        } else if comp != default_comp {
-            tool.insert(
-                "x-component-index".to_owned(),
-                Value::String(comp.to_owned()),
-            );
-        }
-        if let Some(midx) = m
-            .get("index")
-            .and_then(Value::as_u64)
-            .filter(|&v| u32::try_from(v).is_ok())
-        {
-            tool.insert("x-method-index".to_owned(), Value::from(midx));
-        } else if meth != default_meth {
-            tool.insert("x-method-index".to_owned(), Value::String(meth.to_owned()));
-        }
-        for (src, dst) in [
-            ("ui", "x-ui-visibility"),
-            ("execution", "x-execution"),
-            ("recommended_timeout", "x-recommended-timeout"),
-            ("access", "x-access"),
-            ("tier", "x-tier"),
-        ] {
-            if let Some(val) = m.get(src) {
-                tool.insert(dst.to_owned(), val.clone());
-            }
-        }
-        if let Some(extra) = m.get("x-dmesh-device") {
-            tool.insert("x-dmesh-device".to_owned(), extra.clone());
-        }
-        if let Some(errs) = m.get("errors") {
-            tool.insert("x-errors".to_owned(), errs.clone());
-        }
-        tool.insert("inputSchema".to_owned(), shape_to_schema(m.get("request")));
-        tool.insert(
-            "outputSchema".to_owned(),
-            shape_to_schema(m.get("response")),
-        );
-        tools.push(Value::Object(tool));
     }
-    Ok(tools)
+    let bytes = fs::read(path).with_context(|| format!("read schema catalog {}", path.display()))?;
+    if bytes.len() > MAX_SCHEMA_FILE_BYTES {
+        bail!(
+            "schema file {} exceeds {} byte limit ({} bytes)",
+            path.display(),
+            MAX_SCHEMA_FILE_BYTES,
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
-fn api_json_type(value_type: &str) -> &'static str {
-    if value_type.ends_with("[]") || value_type == "array" {
-        return "array";
-    }
-    if value_type.starts_with("map<") || matches!(value_type, "object" | "encoded") {
-        return "object";
-    }
-    match value_type {
-        "bool" => "boolean",
-        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => "integer",
-        "f32" | "f64" => "number",
-        _ => "string",
-    }
+fn extract_tools_array(value: &Value, path: &Path) -> Result<Vec<Value>> {
+    value
+        .as_array()
+        .cloned()
+        .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
+        .with_context(|| {
+            format!(
+                "{} is not a schema catalog (mesh-api/2, mesh-api/1, tools array, or object with tools)",
+                path.display()
+            )
+        })
+}
+
+/// Project `mesh-api/1` or `mesh-api/2` (`api.json` / `api.cbor`) into the tool
+/// descriptor array served by HTTP `/tools` and CLI `help` surfaces.
+pub fn tools_from_api_json(api: &Value) -> Result<Vec<Value>> {
+    Ok(SchemaDoc::from_json_value(api)?.to_tools_json())
+}
+
+/// Convert a legacy `tools.json` tool array into a canonical `mesh-api/2` document.
+pub fn tools_to_api_json(component: &str, tools: &[Value]) -> Value {
+    SchemaDoc::from_tools_json(component, tools).to_json_value()
 }
 
 /// Process-wide resolver used by compatibility helpers and gateway registries.
@@ -506,279 +637,973 @@ pub fn service_catalog_resolver() -> &'static CatalogResolver {
     RESOLVER.get_or_init(CatalogResolver::default)
 }
 
-fn validate_component(component: &str) -> Result<()> {
-    let mut parts = Path::new(component).components();
-    if component.is_empty()
-        || !matches!(parts.next(), Some(Component::Normal(_)))
-        || parts.next().is_some()
-        || component == "."
-        || component == ".."
-    {
+fn is_safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('.')
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && {
+            let mut parts = Path::new(value).components();
+            matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+        }
+}
+
+/// Validate a schema component name (single normal path segment, no leading dot).
+pub fn validate_component(component: &str) -> Result<()> {
+    if !is_safe_segment(component) {
         bail!("invalid schema component {component:?}");
     }
     Ok(())
 }
 
-fn catalog_dirs_with<F>(component: &str, env: &mut F) -> Vec<PathBuf>
+/// Validate a schema version directory name (single normal path segment, no leading dot).
+pub fn validate_version(version: &str) -> Result<()> {
+    if !is_safe_segment(version) {
+        bail!("invalid schema version {version:?}");
+    }
+    Ok(())
+}
+
+/// Active schema cache roots in lookup order (`MESH_SCHEMA_DIR`, or `[$HOME/var/schemas, /var/schemas]`).
+pub fn schema_roots() -> Vec<PathBuf> {
+    schema_roots_with(&mut |key| std::env::var_os(key))
+}
+
+fn schema_roots_with<F>(env: &mut F) -> Vec<PathBuf>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let home = env("HOME").map(PathBuf::from);
-    let mut dirs = Vec::new();
-    if let Some(root) = env("MESH_SCHEMA_DIR") {
-        let root = PathBuf::from(root).join(component);
-        dirs.push(root.clone());
-        dirs.extend(highest_version_dir(&root));
-    }
-    if let Some(home) = &home {
-        let cache = home.join(".cache").join("schemas").join(component);
-        dirs.push(cache.clone());
-        dirs.extend(highest_version_dir(&cache));
-    }
-    for base in [
-        Some(PathBuf::from("/opt")),
-        home.as_ref().map(|h| h.join("opt")),
-    ] {
-        let Some(base) = base else { continue };
-        dirs.extend(best_package_version_dir(&base, component));
-    }
-    dirs.push(PathBuf::from("/opt").join(component).join("etc/schemas"));
-    if let Some(home) = &home {
-        dirs.push(
-            PathBuf::from(home)
-                .join("opt")
-                .join(component)
-                .join("etc/schemas"),
-        );
-        dirs.push(PathBuf::from(home).join("etc/schemas"));
-    }
-    dirs
-}
-
-/// The `VERSION` subdirectory of one schema root with the highest numeric name.
-fn highest_version_dir(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let Ok(version) = entry.file_name().to_string_lossy().parse::<u64>() else {
-            continue;
-        };
-        let path = entry.path();
-        if path.is_dir() && best.as_ref().is_none_or(|(v, _)| version > *v) {
-            best = Some((version, path));
+    if let Some(dir) = env("MESH_SCHEMA_DIR").filter(|val| !val.is_empty()) {
+        let roots: Vec<PathBuf> = std::env::split_paths(&dir)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !roots.is_empty() {
+            return roots;
         }
     }
-    best.map(|(_, path)| path)
+    let mut roots = Vec::new();
+    if let Some(home) = env("HOME").filter(|val| !val.is_empty()) {
+        roots.push(PathBuf::from(home).join("var").join("schemas"));
+    }
+    roots.push(PathBuf::from("/var/schemas"));
+    roots
 }
 
-/// `BASE/PACKAGE/etc/schemas/COMPONENT/VERSION`, searching every installed
-/// package under `BASE` and keeping only the highest numeric `VERSION`.
-fn best_package_version_dir(base: &Path, component: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(base) else {
+/// Default writable cache root (`MESH_SCHEMA_DIR`'s first entry, else `$HOME/var/schemas`).
+pub fn default_writable_cache_dir() -> Result<PathBuf> {
+    default_writable_cache_dir_with(&mut |key| std::env::var_os(key))
+}
+
+fn default_writable_cache_dir_with<F>(env: &mut F) -> Result<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    if let Some(dir) = env("MESH_SCHEMA_DIR").filter(|val| !val.is_empty())
+        && let Some(first) = std::env::split_paths(&dir).find(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(first);
+    }
+    if let Some(home) = env("HOME").filter(|val| !val.is_empty()) {
+        return Ok(PathBuf::from(home).join("var").join("schemas"));
+    }
+    bail!("cannot determine writable schema cache directory: set MESH_SCHEMA_DIR or HOME");
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
+        (Some(an), Some(bn)) => an.cmp(&bn).then_with(|| a.cmp(b)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+fn best_version_dir(comp_dir: &Path) -> Option<(String, PathBuf)> {
+    let entries = fs::read_dir(comp_dir).ok()?;
+    let mut best: Option<(String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if validate_version(&name).is_err() || select_catalog_files_in_dir(&path).is_empty() {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_name, _)| compare_versions(&name, best_name) == Ordering::Greater)
+        {
+            best = Some((name, path));
+        }
+    }
+    best
+}
+
+fn select_catalog_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let api_cbor = dir.join("api.cbor");
+    if api_cbor.is_file() {
+        return vec![api_cbor];
+    }
+    let api_json = dir.join("api.json");
+    if api_json.is_file() {
+        return vec![api_json];
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let package = entry.path();
-        if !package.is_dir() {
-            continue;
-        }
-        let dir = highest_version_dir(&package.join("etc").join("schemas").join(component));
-        let Some(dir) = dir else { continue };
-        let version = dir
-            .file_name()
-            .and_then(|name| name.to_string_lossy().parse::<u64>().ok())
-            .unwrap_or(0);
-        if best.as_ref().is_none_or(|(v, _)| version > *v) {
-            best = Some((version, dir));
-        }
-    }
-    best.map(|(_, dir)| vec![dir]).unwrap_or_default()
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.file_name().and_then(|n| n.to_str()) != Some("schema.json")
+                && path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("cbor") || ext.eq_ignore_ascii_case("json")
+                })
+        })
+        .collect();
+    files.sort();
+    files
 }
 
-fn catalog_files_with<F>(component: &str, env: F) -> Vec<PathBuf>
-where
-    F: FnMut(&str) -> Option<OsString>,
-{
-    let mut env = env;
-    let mut files = Vec::new();
-    for dir in catalog_dirs_with(component, &mut env) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+fn resolve_files_in_roots(
+    component: &str,
+    version: Option<&str>,
+    roots: &[PathBuf],
+) -> Option<(Option<String>, PathBuf, Vec<PathBuf>)> {
+    for root in roots {
+        let comp_dir = root.join(component);
+        if !comp_dir.is_dir() {
+            continue;
+        }
+        if let Some(ver) = version {
+            let ver_dir = comp_dir.join(ver);
+            if ver_dir.is_dir() {
+                let files = select_catalog_files_in_dir(&ver_dir);
+                if !files.is_empty() {
+                    return Some((Some(ver.to_owned()), ver_dir, files));
+                }
+            }
+            continue;
+        }
+        if let Some((ver, ver_dir)) = best_version_dir(&comp_dir) {
+            let files = select_catalog_files_in_dir(&ver_dir);
+            if !files.is_empty() {
+                return Some((Some(ver), ver_dir, files));
+            }
+        }
+        let files = select_catalog_files_in_dir(&comp_dir);
+        if !files.is_empty() {
+            return Some((None, comp_dir, files));
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Cache Config & Passive Importer
+// ============================================================================
+
+/// Configuration loaded from `<schema-root>/config.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaCacheConfig {
+    #[serde(default, rename = "source")]
+    pub sources: Vec<SchemaSource>,
+}
+
+/// One on-demand schema source entry in `<schema-root>/config.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SchemaSource {
+    /// Passive local directory (for example `/opt/*/share/mesh/schemas`).
+    Dir {
+        path: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+    /// Remote HTTP mesh discovery/gateway schema endpoint.
+    Discovery {
+        url: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+    /// Raw GitHub content path mapping with `{name}` and `{version}` placeholders.
+    Github {
+        repo: String,
+        #[serde(default = "default_git_ref", rename = "ref")]
+        git_ref: String,
+        path: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+}
+
+fn default_git_ref() -> String {
+    "main".to_owned()
+}
+
+/// Glob match supporting `*` wildcards against a schema component name.
+pub fn pattern_matches(pattern: Option<&str>, component: &str) -> bool {
+    let Some(pat) = pattern else {
+        return true;
+    };
+    glob_match(pat.as_bytes(), component.as_bytes())
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && pat[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Load `<root>/config.toml` if present.
+pub fn load_cache_config(root: &Path) -> Result<Option<SchemaCacheConfig>> {
+    let path = root.join("config.toml");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.len() > MAX_SCHEMA_FILE_BYTES as u64 {
+        bail!("config {} exceeds {} byte limit", path.display(), MAX_SCHEMA_FILE_BYTES);
+    }
+    let contents = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let cfg: SchemaCacheConfig =
+        toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(cfg))
+}
+
+/// Load every `config.toml` present across active schema roots, in priority order.
+pub fn load_active_configs() -> Result<Vec<(PathBuf, SchemaCacheConfig)>> {
+    let mut configs = Vec::new();
+    for root in schema_roots() {
+        if let Some(cfg) = load_cache_config(&root)? {
+            configs.push((root, cfg));
+        }
+    }
+    Ok(configs)
+}
+
+/// Options controlling [`import_path_to_cache`].
+#[derive(Clone, Debug, Default)]
+pub struct ImportOptions {
+    pub component: Option<String>,
+    pub version: Option<String>,
+    pub force: bool,
+}
+
+/// Summary of one imported schema version in a cache root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedSchema {
+    pub component: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub api_cbor: PathBuf,
+    pub updated: bool,
+}
+
+fn ensure_contained(root_canon: &Path, path: &Path) -> Result<u64> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let target_meta = if meta.file_type().is_symlink() {
+        let resolved =
+            fs::canonicalize(path).with_context(|| format!("resolve symlink {}", path.display()))?;
+        if !resolved.starts_with(root_canon) {
+            bail!(
+                "refusing symlink {} escaping source root {}",
+                path.display(),
+                root_canon.display()
+            );
+        }
+        fs::metadata(&resolved).with_context(|| format!("stat {}", resolved.display()))?
+    } else {
+        meta
+    };
+    if target_meta.is_file() && target_meta.len() > MAX_SCHEMA_FILE_BYTES as u64 {
+        bail!(
+            "schema file {} exceeds {} byte limit ({} bytes)",
+            path.display(),
+            MAX_SCHEMA_FILE_BYTES,
+            target_meta.len()
+        );
+    }
+    Ok(target_meta.len())
+}
+
+fn normalize_schema_payload(
+    component: &str,
+    format_hint: &str,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    if bytes.len() > MAX_SCHEMA_FILE_BYTES {
+        bail!(
+            "schema payload for {component} exceeds {} byte limit",
+            MAX_SCHEMA_FILE_BYTES
+        );
+    }
+    let lower_hint = format_hint.to_ascii_lowercase();
+    let is_proto = matches!(lower_hint.as_str(), "proto" | "pb" | "desc")
+        || lower_hint.ends_with(".pb")
+        || lower_hint.ends_with(".pb.bin")
+        || lower_hint.ends_with(".desc");
+    if is_proto {
+        let doc = crate::proto_import::schema_doc_from_descriptor_set(bytes, Some(component))
+            .with_context(|| format!("decode protobuf descriptor set for {component}"))?;
+        let _ = TaggedSchema::from_schema_doc(&doc);
+        return Ok((doc.encode_cbor()?, None));
+    }
+
+    let is_cbor = format_hint.eq_ignore_ascii_case("cbor")
+        || lower_hint.ends_with(".cbor");
+    if is_cbor {
+        if let Ok(doc) = SchemaDoc::decode_cbor(bytes) {
+            let _ = TaggedSchema::from_schema_doc(&doc);
+            return Ok((doc.encode_cbor()?, None));
+        }
+        let value = crate::cbor::decode_value_bytes(bytes)
+            .with_context(|| format!("decode CBOR schema for {component}"))?;
+        if value.get("$schema").is_some() {
+            bail!("JSON Schema inspection document cannot be imported as a catalog");
+        }
+        let tools = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
+            .with_context(|| {
+                format!("{component}: expected mesh-api/2, mesh-api/1, tools array, or {{\"tools\": [...]}}")
+            })?;
+        TaggedSchema::from_tools_json(&Value::Array(tools.clone()))?;
+        let doc = SchemaDoc::from_tools_json(component, &tools);
+        return Ok((doc.encode_cbor()?, Some(serde_json::to_vec_pretty(&tools)?)));
+    }
+
+    let value: Value = serde_json::from_slice(bytes)
+        .with_context(|| format!("parse JSON schema for {component}"))?;
+    if value.get("$schema").is_some() {
+        bail!("JSON Schema inspection document cannot be imported as a catalog");
+    }
+    if matches!(
+        value.get("format").and_then(Value::as_str),
+        Some("mesh-api/2" | "mesh-api/1")
+    ) {
+        let doc = SchemaDoc::from_json_value(&value)?;
+        let _ = TaggedSchema::from_schema_doc(&doc);
+        return Ok((doc.encode_cbor()?, None));
+    }
+
+    let tools = value
+        .as_array()
+        .cloned()
+        .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
+        .with_context(|| {
+            format!("{component}: expected mesh-api/2, mesh-api/1, tools array, or {{\"tools\": [...]}}")
+        })?;
+    TaggedSchema::from_tools_json(&Value::Array(tools.clone()))?;
+    let doc = SchemaDoc::from_tools_json(component, &tools);
+    let cbor = doc.encode_cbor()?;
+    Ok((cbor, Some(bytes.to_vec())))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent directory for {}", path.display()))?;
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid target filename {}", path.display()))?;
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).with_context(|| format!("write temporary {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+}
+
+/// Validate and import an in-memory schema payload into `<cache_root>/<component>/<version>/`.
+pub fn import_bytes_to_cache(
+    component: &str,
+    version: &str,
+    format_hint: &str,
+    bytes: &[u8],
+    companions: &[(&str, &[u8])],
+    cache_root: &Path,
+    force: bool,
+) -> Result<ImportedSchema> {
+    validate_component(component)?;
+    validate_version(version)?;
+
+    let (cbor, generated_tools) = normalize_schema_payload(component, format_hint, bytes)?;
+    let dst_dir = cache_root.join(component).join(version);
+    let dst_cbor = dst_dir.join("api.cbor");
+    let mut updated = true;
+
+    if dst_cbor.exists() {
+        let existing = fs::read(&dst_cbor)
+            .with_context(|| format!("read existing {}", dst_cbor.display()))?;
+        if existing == cbor {
+            updated = false;
+        } else if !force {
+            bail!(
+                "schema {component}@{version} already exists in {} with different content (use --force to overwrite)",
+                dst_dir.display()
+            );
+        }
+    }
+
+    if updated || !dst_cbor.exists() {
+        write_atomic(&dst_cbor, &cbor)?;
+    }
+
+    let mut wrote_tools = false;
+    for (name, data) in companions {
+        if !is_safe_segment(name) || *name == "api.cbor" {
+            continue;
+        }
+        if data.len() > MAX_SCHEMA_FILE_BYTES {
+            bail!("companion artifact {name} exceeds {} byte limit", MAX_SCHEMA_FILE_BYTES);
+        }
+        if *name == "tools.json" {
+            wrote_tools = true;
+        }
+        let dst = dst_dir.join(name);
+        if updated || !dst.exists() {
+            write_atomic(&dst, data)?;
+        }
+    }
+    if !wrote_tools && let Some(tools_bytes) = generated_tools {
+        let dst_tools = dst_dir.join("tools.json");
+        if updated || !dst_tools.exists() {
+            write_atomic(&dst_tools, &tools_bytes)?;
+        }
+    }
+
+    Ok(ImportedSchema {
+        component: component.to_owned(),
+        version: version.to_owned(),
+        dir: dst_dir,
+        api_cbor: dst_cbor,
+        updated,
+    })
+}
+
+fn infer_component_from_file(path: &Path) -> Option<String> {
+    if let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        && !matches!(parent, "schemas" | "resources" | "." | "")
+        && validate_component(parent).is_ok()
+    {
+        return Some(parent.to_owned());
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let stem = stem
+        .strip_suffix(".api")
+        .or_else(|| stem.strip_suffix(".pb"))
+        .unwrap_or(stem);
+    validate_component(stem).ok()?;
+    Some(stem.to_owned())
+}
+
+fn import_one_dir(
+    root_canon: &Path,
+    src_dir: &Path,
+    component: &str,
+    version: &str,
+    cache_root: &Path,
+    force: bool,
+) -> Result<ImportedSchema> {
+    ensure_contained(root_canon, src_dir)?;
+    let files = select_catalog_files_in_dir(src_dir);
+    let primary = files
+        .first()
+        .ok_or_else(|| anyhow!("no schema files in {}", src_dir.display()))?;
+    ensure_contained(root_canon, primary)?;
+    let primary_bytes =
+        fs::read(primary).with_context(|| format!("read {}", primary.display()))?;
+    let format_hint = primary
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("json");
+
+    let mut owned_companions: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    for &name in COMPANION_ARTIFACTS {
+        let cand = src_dir.join(name);
+        if cand == *primary || !cand.exists() {
+            continue;
+        }
+        ensure_contained(root_canon, &cand)?;
+        if cand.is_file() {
+            owned_companions.push((name, fs::read(&cand)?));
+        }
+    }
+    let companion_refs: Vec<(&str, &[u8])> = owned_companions
+        .iter()
+        .map(|(n, b)| (*n, b.as_slice()))
+        .collect();
+    import_bytes_to_cache(
+        component,
+        version,
+        format_hint,
+        &primary_bytes,
+        &companion_refs,
+        cache_root,
+        force,
+    )
+}
+
+/// Safely validate and import passive schemas from a file, component directory,
+/// or schema root directory into `cache_root`.
+pub fn import_path_to_cache(
+    src: &Path,
+    cache_root: &Path,
+    opts: &ImportOptions,
+) -> Result<Vec<ImportedSchema>> {
+    if !src.exists() {
+        bail!("import source does not exist: {}", src.display());
+    }
+    let src_canon =
+        fs::canonicalize(src).with_context(|| format!("canonicalize {}", src.display()))?;
+    if let Some(comp) = &opts.component {
+        validate_component(comp)?;
+    }
+    if let Some(ver) = &opts.version {
+        validate_version(ver)?;
+    }
+
+    if src.is_file() {
+        ensure_contained(&src_canon, src)?;
+        let component = opts
+            .component
+            .clone()
+            .or_else(|| infer_component_from_file(src))
+            .ok_or_else(|| {
+                anyhow!(
+                    "cannot infer component name for {}; pass --component",
+                    src.display()
+                )
+            })?;
+        let version = opts.version.clone().unwrap_or_else(|| "1".to_owned());
+        let bytes = fs::read(src).with_context(|| format!("read {}", src.display()))?;
+        let file_lower = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let format_hint = if file_lower.ends_with(".pb.bin") {
+            "pb"
+        } else {
+            src.extension().and_then(|e| e.to_str()).unwrap_or("json")
+        };
+        let imported = import_bytes_to_cache(
+            &component,
+            &version,
+            format_hint,
+            &bytes,
+            &[],
+            cache_root,
+            opts.force,
+        )?;
+        return Ok(vec![imported]);
+    }
+
+    if !src.is_dir() {
+        bail!("import source must be a file or directory: {}", src.display());
+    }
+
+    let mut imported = Vec::new();
+    let direct_files = select_catalog_files_in_dir(src);
+    if !direct_files.is_empty() {
+        let dir_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("cannot determine name of {}", src.display()))?;
+        let (component, version) = if opts.component.is_none()
+            && opts.version.is_none()
+            && dir_name.parse::<u64>().is_ok()
+            && let Some(parent_name) = src
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|name| validate_component(name).is_ok() && name.parse::<u64>().is_err())
+        {
+            (parent_name.to_owned(), dir_name.to_owned())
+        } else {
+            (
+                opts.component.clone().unwrap_or_else(|| dir_name.to_owned()),
+                opts.version.clone().unwrap_or_else(|| "1".to_owned()),
+            )
+        };
+        validate_component(&component)?;
+        validate_version(&version)?;
+        imported.push(import_one_dir(
+            &src_canon,
+            src,
+            &component,
+            &version,
+            cache_root,
+            opts.force,
+        )?);
+        return Ok(imported);
+    }
+
+    let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        ensure_contained(&src_canon, &path)?;
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let mut dir_files: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("cbor") || ext.eq_ignore_ascii_case("json")
-                    })
-            })
-            .collect();
-        dir_files.sort();
-        files.extend(dir_files);
+        if validate_component(&name).is_ok() {
+            child_dirs.push((name, path));
+        }
     }
-    files
+    child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let looks_like_versioned_component = opts.component.is_some()
+        || (!child_dirs.is_empty()
+            && child_dirs.iter().all(|(name, p)| {
+                name.parse::<u64>().is_ok() && !select_catalog_files_in_dir(p).is_empty()
+            }));
+
+    if looks_like_versioned_component {
+        let component = match &opts.component {
+            Some(c) => c.clone(),
+            None => src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow!("cannot determine component name of {}", src.display()))?
+                .to_owned(),
+        };
+        validate_component(&component)?;
+        for (ver_name, ver_dir) in &child_dirs {
+            if let Some(only_ver) = &opts.version
+                && ver_name != only_ver
+            {
+                continue;
+            }
+            if !select_catalog_files_in_dir(ver_dir).is_empty() {
+                imported.push(import_one_dir(
+                    &src_canon,
+                    ver_dir,
+                    &component,
+                    ver_name,
+                    cache_root,
+                    opts.force,
+                )?);
+            }
+        }
+    } else {
+        for (comp_name, comp_dir) in child_dirs {
+            if !select_catalog_files_in_dir(&comp_dir).is_empty() {
+                let version = opts.version.clone().unwrap_or_else(|| "1".to_owned());
+                imported.push(import_one_dir(
+                    &src_canon,
+                    &comp_dir,
+                    &comp_name,
+                    &version,
+                    cache_root,
+                    opts.force,
+                )?);
+            }
+            let mut ver_dirs: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&comp_dir)? {
+                let entry = entry?;
+                let vpath = entry.path();
+                ensure_contained(&src_canon, &vpath)?;
+                if !vpath.is_dir() {
+                    continue;
+                }
+                let Some(vname) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_version(&vname).is_ok()
+                    && !select_catalog_files_in_dir(&vpath).is_empty()
+                {
+                    ver_dirs.push((vname, vpath));
+                }
+            }
+            ver_dirs.sort_by(|a, b| compare_versions(&a.0, &b.0));
+            for (vname, vdir) in ver_dirs {
+                if let Some(only_ver) = &opts.version
+                    && &vname != only_ver
+                {
+                    continue;
+                }
+                imported.push(import_one_dir(
+                    &src_canon,
+                    &vdir,
+                    &comp_name,
+                    &vname,
+                    cache_root,
+                    opts.force,
+                )?);
+            }
+        }
+    }
+
+    if imported.is_empty() {
+        bail!("no schemas found to import under {}", src.display());
+    }
+    Ok(imported)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn catalog_dirs_use_schema_root_then_cache_then_opt_then_home() {
-        let dirs = catalog_dirs_with("demo", &mut |key| match key {
-            "MESH_SCHEMA_DIR" => Some(OsString::from("/schemas")),
-            "HOME" => Some(OsString::from("/home/client")),
-            _ => None,
-        });
+    fn schema_roots_use_env_override_or_home_var_and_system_var() {
         assert_eq!(
-            dirs,
+            schema_roots_with(&mut |key| match key {
+                "MESH_SCHEMA_DIR" => Some(OsString::from("/custom/a:/custom/b")),
+                "HOME" => Some(OsString::from("/home/client")),
+                _ => None,
+            }),
+            vec![PathBuf::from("/custom/a"), PathBuf::from("/custom/b")]
+        );
+        assert_eq!(
+            schema_roots_with(&mut |key| match key {
+                "HOME" => Some(OsString::from("/home/client")),
+                _ => None,
+            }),
             vec![
-                PathBuf::from("/schemas/demo"),
-                PathBuf::from("/home/client/.cache/schemas/demo"),
-                PathBuf::from("/opt/demo/etc/schemas"),
-                PathBuf::from("/home/client/opt/demo/etc/schemas"),
-                PathBuf::from("/home/client/etc/schemas"),
+                PathBuf::from("/home/client/var/schemas"),
+                PathBuf::from("/var/schemas"),
             ]
+        );
+        assert_eq!(
+            schema_roots_with(&mut |_| None),
+            vec![PathBuf::from("/var/schemas")]
         );
     }
 
     #[test]
-    fn catalog_files_scan_all_json_in_priority_order() {
+    fn api_cbor_takes_precedence_over_tools_and_companion_artifacts() {
         let temp = tempfile::tempdir().unwrap();
-        let opt = temp.path().join("opt");
-        let home = temp.path().join("home");
-        for dir in [
-            opt.join("demo/etc/schemas"),
-            home.join("opt/demo/etc/schemas"),
-            home.join("etc/schemas"),
-        ] {
-            std::fs::create_dir_all(&dir).unwrap();
-        }
-        std::fs::write(opt.join("demo/etc/schemas/zz-late.json"), "[]").unwrap();
-        std::fs::write(opt.join("demo/etc/schemas/aa-first.json"), "[]").unwrap();
-        std::fs::write(home.join("opt/demo/etc/schemas/extra.json"), "[]").unwrap();
-        std::fs::write(home.join("etc/schemas/user.json"), "[]").unwrap();
-        std::fs::write(home.join("etc/schemas/notes.txt"), "not json").unwrap();
-
-        let files = catalog_files_with("demo", |key| match key {
-            "HOME" => Some(home.as_os_str().to_os_string()),
-            _ => None,
+        let ver_dir = temp.path().join("demo").join("2");
+        fs::create_dir_all(&ver_dir).unwrap();
+        let api = json!({
+            "format": "mesh-api/1",
+            "components": [{"name": "demo", "index": 42}],
+            "types": [],
+            "methods": [{
+                "name": "demo.from_cbor",
+                "component": "demo",
+                "method": "from_cbor",
+                "index": 7,
+                "summary": "From CBOR",
+                "visibility": "public",
+                "request": {"fields": []},
+                "response": {"fields": []}
+            }]
         });
-        // /opt/demo/etc/schemas does not exist in this temp tree, so only the
-        // HOME directories contribute, each in sorted file-name order.
-        assert_eq!(
-            files,
-            vec![
-                home.join("opt/demo/etc/schemas/extra.json"),
-                home.join("etc/schemas/user.json"),
-            ]
-        );
-    }
+        fs::write(
+            ver_dir.join("api.cbor"),
+            crate::cbor::encode_plain_value_bytes(&api).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            ver_dir.join("tools.json"),
+            r#"[{"name":"demo.from_tools","x-component-index":1,"x-method-index":1}]"#,
+        )
+        .unwrap();
+        fs::write(ver_dir.join("API.md"), "# `demo` API (42)\n").unwrap();
+        fs::write(
+            ver_dir.join("schema.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema"}"#,
+        )
+        .unwrap();
 
-    #[test]
-    fn versioned_schema_root_keeps_the_highest_numeric_version() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("schemas");
-        for version in ["1", "7", "20", "abc"] {
-            std::fs::create_dir_all(root.join("demo").join(version)).unwrap();
-        }
-        std::fs::write(root.join("demo").join("7").join("tools.json"), "[]").unwrap();
-        std::fs::write(root.join("demo").join("20").join("tools.json"), "[]").unwrap();
-        std::fs::write(root.join("demo").join("direct.json"), "[]").unwrap();
-        let files = catalog_files_with("demo", |key| match key {
-            "MESH_SCHEMA_DIR" => Some(root.as_os_str().to_os_string()),
-            _ => None,
-        });
-        // Direct files first, then the highest numeric VERSION directory.
-        assert_eq!(
-            files,
-            vec![
-                root.join("demo").join("direct.json"),
-                root.join("demo").join("20").join("tools.json"),
-            ]
-        );
-    }
-
-    #[test]
-    fn package_int_version_search_keeps_the_highest_version() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        for (package, version) in [("dmesh", "3"), ("ssh-mesh", "11"), ("esp-xip-modules", "8")] {
-            let pkg_root = home.join("opt").join(package).join("etc/schemas/demo");
-            std::fs::create_dir_all(pkg_root.join("7")).unwrap();
-            std::fs::create_dir_all(pkg_root.join(version)).unwrap();
-            std::fs::write(
-                pkg_root.join(version).join("tools.json"),
-                format!(
-                    "[{{\"name\":\"demo.{package}\",\
-                     \"x-component-index\":1,\"x-method-index\":2}}]"
-                ),
-            )
-            .unwrap();
-        }
         let resolver = CatalogResolver::default();
         let resolved = resolver
-            .resolve_with("demo", |key| match key {
-                "HOME" => Some(home.as_os_str().to_os_string()),
+            .resolve_with("demo", None, |key| match key {
+                "MESH_SCHEMA_DIR" => Some(temp.path().as_os_str().to_os_string()),
                 _ => None,
             })
             .unwrap()
             .unwrap();
-        // Only the highest numeric VERSION (11, ssh-mesh) contributes.
-        assert!(resolved.catalog.method("demo.ssh-mesh").is_some());
-        assert!(resolved.catalog.method("demo.dmesh").is_none());
-        assert!(resolved.catalog.method("demo.esp-xip-modules").is_none());
+        assert_eq!(resolved.version.as_deref(), Some("2"));
+        assert_eq!(resolved.path, ver_dir.join("api.cbor"));
+        assert!(resolved.api.is_some());
+        assert!(resolved.catalog.method("demo.from_cbor").is_some());
+        assert!(resolved.catalog.method("demo.from_tools").is_none());
+        assert_eq!(resolved.artifact("API.md"), Some(ver_dir.join("API.md")));
+        assert_eq!(resolved.artifact("../API.md"), None);
+    }
+
+    #[test]
+    fn versioned_subdir_does_not_merge_stale_top_level_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for version in ["1", "20", "abc"] {
+            fs::create_dir_all(root.join("demo").join(version)).unwrap();
+        }
+        fs::write(
+            root.join("demo/1/tools.json"),
+            r#"[{"name":"demo.v1","x-component-index":1,"x-method-index":1}]"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("demo/20/tools.json"),
+            r#"[{"name":"demo.v20","x-component-index":1,"x-method-index":20}]"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("demo/stale.json"),
+            r#"[{"name":"demo.stale","x-component-index":1,"x-method-index":99}]"#,
+        )
+        .unwrap();
+
+        let resolver = CatalogResolver::default();
+        let resolved = resolver
+            .resolve_with("demo", None, |key| match key {
+                "MESH_SCHEMA_DIR" => Some(root.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.version.as_deref(), Some("20"));
+        assert!(resolved.catalog.method("demo.v20").is_some());
+        assert!(resolved.catalog.method("demo.stale").is_none());
+        assert!(resolved.catalog.method("demo.v1").is_none());
+    }
+
+    #[test]
+    fn resolver_supports_versions_listing_method_and_id_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("xip-rtest/1")).unwrap();
+        fs::create_dir_all(root.join("xip-rtest/2")).unwrap();
+        fs::write(
+            root.join("xip-rtest/1/tools.json"),
+            r#"[{"name":"test.old","x-component-index":45,"x-method-index":1}]"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("xip-rtest/2/tools.json"),
+            r#"[{"name":"test.ping","x-component-index":45,"x-method-index":2}]"#,
+        )
+        .unwrap();
+
+        let resolver = CatalogResolver::default();
+        let mut env = |key: &str| match key {
+            "MESH_SCHEMA_DIR" => Some(root.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolver.list_components_with(&mut env),
+            vec!["xip-rtest".to_owned()]
+        );
+        assert_eq!(
+            resolver.list_versions_with("xip-rtest", &mut env),
+            vec!["1".to_owned(), "2".to_owned()]
+        );
+        let v1 = resolver
+            .resolve_with("xip-rtest", Some("1"), &mut env)
+            .unwrap()
+            .unwrap();
+        assert!(v1.catalog.method("test.old").is_some());
+
+        let by_method = resolver
+            .resolve_method_with("test.ping", &mut env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_method.component, "xip-rtest");
+
+        let by_id = resolver
+            .resolve_by_component_id_with(45, &mut env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_id.component, "xip-rtest");
     }
 
     #[test]
     fn json_schema_files_are_skipped_as_inspection_artifacts() {
         let temp = tempfile::tempdir().unwrap();
         let schema = temp.path().join("schema.json");
-        std::fs::write(
+        fs::write(
             &schema,
             r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[]}"#,
         )
         .unwrap();
         let tools = temp.path().join("tools.json");
-        std::fs::write(
+        fs::write(
             &tools,
             r#"[{"name":"demo.ping","x-component-index":1,"x-method-index":2}]"#,
         )
         .unwrap();
         let resolver = CatalogResolver::default();
-        let resolved = resolver.load_files("demo", vec![schema, tools]).unwrap();
+        let resolved = resolver.load_files("demo", vec![schema, tools.clone()]).unwrap();
+        assert_eq!(resolved.path, tools);
         assert!(resolved.catalog.method("demo.ping").is_some());
     }
 
     #[test]
-    fn component_cannot_escape_schema_root() {
-        for component in ["", ".", "..", "../demo", "demo/other", "/demo"] {
-            assert!(
-                validate_component(component).is_err(),
-                "accepted {component:?}"
-            );
+    fn component_and_version_cannot_escape_schema_root() {
+        for bad in ["", ".", "..", ".hidden", "../demo", "demo/other", "/demo"] {
+            assert!(validate_component(bad).is_err(), "accepted {bad:?}");
+            assert!(validate_version(bad).is_err(), "accepted {bad:?}");
         }
         assert!(validate_component("mesh-init").is_ok());
+        assert!(validate_version("1.2.3").is_ok());
     }
 
     #[test]
-    fn successful_catalog_is_cached_by_component_and_path() {
+    fn successful_catalog_is_cached_and_recovers_on_invalid_reload() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("tools.json");
-        std::fs::write(
+        fs::write(
             &path,
             r#"[{"name":"demo.ping","x-component-index":1,"x-method-index":2}]"#,
         )
         .unwrap();
         let resolver = CatalogResolver::default();
         let first = resolver.load_path("demo", &path).unwrap();
-        std::fs::write(&path, "not json").unwrap();
+
+        fs::write(&path, "not json").unwrap();
+        let broken_stamp = FileStamp::of(&path);
         let second = resolver.load_path("demo", &path).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
-        assert!(first.catalog.method("demo.ping").is_some());
+        {
+            let cache = resolver.cache.read().unwrap();
+            let cached = cache
+                .get(&("demo".to_owned(), None, vec![path.clone()]))
+                .unwrap();
+            assert_eq!(cached.stamps, vec![broken_stamp]);
+        }
+
+        fs::write(
+            &path,
+            r#"[{"name":"demo.pong","x-component-index":1,"x-method-index":3}]"#,
+        )
+        .unwrap();
+        let fourth = resolver.load_path("demo", &path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &fourth));
+        assert!(fourth.catalog.method("demo.pong").is_some());
     }
 
     #[test]
@@ -786,12 +1611,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let high = temp.path().join("high.json");
         let low = temp.path().join("low.json");
-        std::fs::write(
+        fs::write(
             &high,
             r#"[{"name":"demo.ping","x-component-index":1,"x-method-index":2}]"#,
         )
         .unwrap();
-        std::fs::write(
+        fs::write(
             &low,
             r#"[{"name":"demo.ping","x-component-index":9,"x-method-index":9},
                 {"name":"demo.pong","x-component-index":1,"x-method-index":3}]"#,
@@ -815,156 +1640,220 @@ mod tests {
     }
 
     #[test]
-    fn resolve_uses_home_user_schemas_when_system_opt_is_absent() {
+    fn tools_to_api_cbor_round_trips_tags_kinds_and_enums() {
+        let tools = vec![
+            json!({
+                "name": "wifi.set",
+                "description": "Configure wifi",
+                "x-component-index": 4,
+                "x-method-index": 2,
+                "x-dmesh-device": true,
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["ssid"],
+                    "properties": {
+                        "ssid": {"type": "string", "x-protobuf-index": 6, "x-dmesh-kind": "text"},
+                        "frame": {"type": "string", "x-protobuf-index": 8, "x-dmesh-kind": "hex"},
+                        "mode": {
+                            "type": "string",
+                            "x-protobuf-index": 9,
+                            "x-dmesh-kind": "enum",
+                            "x-dmesh-values": {"sta": 1, "ap": 2}
+                        }
+                    }
+                },
+                "outputSchema": {"type": "object", "properties": {}}
+            }),
+            json!({
+                "name": "wifi.interface.list",
+                "description": "List interfaces",
+                "x-component-index": 5,
+                "x-method-index": 30,
+                "inputSchema": {"type": "object", "properties": {}},
+                "outputSchema": {"type": "object", "properties": {}}
+            }),
+        ];
+        let api = tools_to_api_json("lmesh", &tools);
+        let cbor = crate::cbor::encode_plain_value_bytes(&api).unwrap();
+        let schema = TaggedSchema::from_api_cbor(&cbor).unwrap();
+
+        let rec = schema
+            .parse_argv(
+                "wifi.set",
+                &[
+                    "--ssid=00123".into(),
+                    "--frame=0a0b".into(),
+                    "--mode=ap".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(rec.component, crate::tagged::NameOrTag::Tag(4));
+        assert_eq!(rec.env[&crate::tagged::NameOrTag::Tag(6)], json!("00123"));
+        assert_eq!(
+            rec.env[&crate::tagged::NameOrTag::Tag(8)],
+            json!("hex:0a0b")
+        );
+        assert_eq!(rec.env[&crate::tagged::NameOrTag::Tag(9)], json!(2));
+
+        let iface = schema.parse_argv("wifi.interface.list", &[]).unwrap();
+        assert_eq!(iface.component, crate::tagged::NameOrTag::Tag(5));
+        assert_eq!(iface.method, crate::tagged::NameOrTag::Tag(30));
+    }
+
+    #[test]
+    fn cache_config_parses_dir_discovery_and_github_sources() {
         let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        std::fs::create_dir_all(home.join("etc/schemas")).unwrap();
-        std::fs::write(
-            home.join("etc/schemas/lmesh.json"),
-            r#"[{"name":"demo.ping","x-component-index":1,"x-method-index":2}]"#,
+        fs::write(
+            temp.path().join("config.toml"),
+            r#"
+[[source]]
+type = "dir"
+path = "/opt/*/share/mesh/schemas"
+
+[[source]]
+type = "discovery"
+url = "http://127.0.0.1:8080/_m/mesh/schemas"
+
+[[source]]
+type = "github"
+repo = "costinm/esp-xip-modules"
+ref = "main"
+path = "api/{name}.API.md"
+match = "xip-*"
+"#,
         )
         .unwrap();
+        let cfg = load_cache_config(temp.path()).unwrap().unwrap();
+        assert_eq!(cfg.sources.len(), 3);
+        assert!(pattern_matches(Some("xip-*"), "xip-flash"));
+        assert!(!pattern_matches(Some("xip-*"), "lmesh"));
+    }
+
+    #[test]
+    fn import_validates_converts_preserves_companions_and_guards_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(src.join("demo/1")).unwrap();
+        fs::write(
+            src.join("demo/1/tools.json"),
+            r#"[{"name":"demo.ping","x-component-index":12,"x-method-index":3}]"#,
+        )
+        .unwrap();
+        fs::write(src.join("demo/1/API.md"), "# `demo` API (12)\n").unwrap();
+
+        let imported = import_path_to_cache(&src, &cache, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].updated);
+        assert!(cache.join("demo/1/api.cbor").is_file());
+        assert!(cache.join("demo/1/tools.json").is_file());
+        assert!(cache.join("demo/1/API.md").is_file());
+
+        // Re-importing identical data is an idempotent no-op.
+        let again = import_path_to_cache(&src, &cache, &ImportOptions::default()).unwrap();
+        assert!(!again[0].updated);
+
+        // Conflicting content is refused unless --force is passed.
+        fs::write(
+            src.join("demo/1/tools.json"),
+            r#"[{"name":"demo.pong","x-component-index":12,"x-method-index":4}]"#,
+        )
+        .unwrap();
+        assert!(import_path_to_cache(&src, &cache, &ImportOptions::default()).is_err());
+        let forced = import_path_to_cache(
+            &src,
+            &cache,
+            &ImportOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(forced[0].updated);
+
         let resolver = CatalogResolver::default();
         let resolved = resolver
-            .resolve_with("demo", |key| match key {
-                "HOME" => Some(home.as_os_str().to_os_string()),
+            .resolve_with("demo", None, |key| match key {
+                "MESH_SCHEMA_DIR" => Some(cache.as_os_str().to_os_string()),
                 _ => None,
             })
             .unwrap()
             .unwrap();
-        assert!(resolved.catalog.method("demo.ping").is_some());
+        assert!(resolved.catalog.method("demo.pong").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_symlink_escaping_source_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("secret.json");
+        fs::write(&outside, r#"[]"#).unwrap();
+        let src = temp.path().join("src/demo/1");
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("tools.json")).unwrap();
+        let cache = temp.path().join("cache");
+        assert!(import_path_to_cache(&temp.path().join("src"), &cache, &ImportOptions::default()).is_err());
     }
 
     #[test]
-    fn api_json_and_api_cbor_resolve_and_reload_dynamically() {
+    fn importing_legacy_tools_and_api_v1_writes_integer_tagged_cbor_v2() {
         let temp = tempfile::tempdir().unwrap();
-        let cbor_path = temp.path().join("api.cbor");
-        let api_v1 = json!({
+        let cache = temp.path().join("cache");
+        let tools_bytes = br#"[{"name":"demo.ping","x-component-index":12,"x-method-index":1}]"#;
+        let imp1 =
+            import_bytes_to_cache("demo", "1", "json", tools_bytes, &[], &cache, false).unwrap();
+        let cbor1 = fs::read(&imp1.api_cbor).unwrap();
+        // Verify first CBOR map key is uint(1), not text("format").
+        let mut dec = minicbor::Decoder::new(&cbor1);
+        assert!(dec.map().unwrap().is_some());
+        assert_eq!(dec.u64().unwrap(), 1);
+        assert_eq!(dec.str().unwrap(), "mesh-api/2");
+
+        let v1_json = serde_json::to_vec(&json!({
             "format": "mesh-api/1",
-            "components": [{"name": "demo", "index": 42}],
+            "components": [{"name": "demo", "index": 12}],
             "types": [{
                 "kind": "enum",
-                "name": "Mode",
-                "values": [{"name": "fast", "value": 3}]
+                "name": "ErrCode",
+                "values": [{"value": -2, "name": "ERR_IO"}]
             }],
             "methods": [{
-                "name": "demo.run",
+                "name": "demo.check",
                 "component": "demo",
-                "method": "run",
-                "index": 1,
-                "summary": "Run demo",
+                "method": "check",
+                "index": 2,
+                "summary": "Check",
                 "visibility": "public",
-                "ui": "default",
-                "tier": "core",
-                "request": {
-                    "fields": [
-                        {"tag": 1, "name": "mode", "type": "Mode", "required": true},
-                        {"tag": 2, "name": "payload", "type": "bytes"}
-                    ]
-                },
-                "response": {
-                    "fields": [
-                        {"tag": 7, "name": "elapsed_us", "type": "u64"}
-                    ]
-                }
+                "request": {"fields": [{"tag": 1, "name": "code", "type": "ErrCode"}]},
+                "response": {"fields": []}
             }]
-        });
-        std::fs::write(
-            &cbor_path,
-            crate::cbor::encode_value_bytes(&api_v1).unwrap(),
-        )
+        }))
         .unwrap();
+        let imp2 =
+            import_bytes_to_cache("demo", "2", "json", &v1_json, &[], &cache, false).unwrap();
+        let cbor2 = fs::read(&imp2.api_cbor).unwrap();
+        let mut dec2 = minicbor::Decoder::new(&cbor2);
+        assert!(dec2.map().unwrap().is_some());
+        assert_eq!(dec2.u64().unwrap(), 1);
+        assert_eq!(dec2.str().unwrap(), "mesh-api/2");
+
         let resolver = CatalogResolver::default();
-        let first = resolver.load_path("demo", &cbor_path).unwrap();
-        assert_eq!(
-            first.catalog.method("demo.run").unwrap().component,
-            crate::tagged::NameOrTag::Tag(42)
-        );
-        let parsed = first
-            .catalog
-            .parse_argv("demo.run", &["--mode=fast".into(), "--payload=0a0b".into()])
+        let resolved = resolver
+            .resolve_with("demo", Some("2"), |key| match key {
+                "MESH_SCHEMA_DIR" => Some(cache.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap()
             .unwrap();
+        assert!(resolved.schema.is_some());
         assert_eq!(
-            parsed.env.get(&crate::tagged::NameOrTag::Tag(1)),
-            Some(&json!(3))
+            resolved.api.as_ref().unwrap().get("format").and_then(Value::as_str),
+            Some("mesh-api/2")
         );
-        assert_eq!(
-            parsed.env.get(&crate::tagged::NameOrTag::Tag(2)),
-            Some(&json!("hex:0a0b"))
-        );
-
-        // Update file with an extra method and different length; resolver reloads dynamically.
-        let api_v2 = json!({
-            "format": "mesh-api/1",
-            "components": [{"name": "demo", "index": 42}],
-            "types": [],
-            "methods": [
-                {
-                    "name": "demo.run",
-                    "component": "demo",
-                    "method": "run",
-                    "index": 1,
-                    "summary": "Run demo",
-                    "visibility": "public",
-                    "request": {"fields": []},
-                    "response": {"fields": []}
-                },
-                {
-                    "name": "demo.stop",
-                    "component": "demo",
-                    "method": "stop",
-                    "index": 2,
-                    "summary": "Stop demo",
-                    "visibility": "public",
-                    "request": {"fields": []},
-                    "response": {"fields": []}
-                }
-            ]
-        });
-        std::fs::write(
-            &cbor_path,
-            crate::cbor::encode_value_bytes(&api_v2).unwrap(),
-        )
-        .unwrap();
-        let second = resolver.load_path("demo", &cbor_path).unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert!(second.catalog.method("demo.stop").is_some());
-    }
-
-    #[test]
-    fn invalid_reload_updates_stamps_and_recovers_on_valid_edit() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("tools.json");
-        std::fs::write(
-            &path,
-            r#"[{"name":"demo.ping","x-component-index":1,"x-method-index":2}]"#,
-        )
-        .unwrap();
-        let resolver = CatalogResolver::default();
-        let first = resolver.load_path("demo", &path).unwrap();
-
-        std::fs::write(&path, "not json").unwrap();
-        let broken_stamp = FileStamp::of(&path);
-        let second = resolver.load_path("demo", &path).unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        {
-            let cache = resolver.cache.read().unwrap();
-            let cached = cache.get(&("demo".to_owned(), vec![path.clone()])).unwrap();
-            assert_eq!(cached.stamps, vec![broken_stamp.clone()]);
-        }
-
-        // Subsequent call sees matching broken stamp and avoids re-parsing until fixed.
-        let third = resolver.load_path("demo", &path).unwrap();
-        assert!(Arc::ptr_eq(&first, &third));
-
-        // Writing valid JSON with different size/mtime triggers a real reload.
-        std::fs::write(
-            &path,
-            r#"[{"name":"demo.pong","x-component-index":1,"x-method-index":3}]"#,
-        )
-        .unwrap();
-        let fourth = resolver.load_path("demo", &path).unwrap();
-        assert!(!Arc::ptr_eq(&first, &fourth));
-        assert!(fourth.catalog.method("demo.pong").is_some());
+        let rec = resolved
+            .catalog
+            .parse_argv("demo.check", &["code=ERR_IO".into()])
+            .unwrap();
+        assert_eq!(rec.env.get(&crate::tagged::NameOrTag::Tag(1)), Some(&json!(-2)));
     }
 }

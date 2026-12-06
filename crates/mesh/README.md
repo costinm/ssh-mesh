@@ -111,12 +111,12 @@ The core catalog is checked in at `resources/tools.json`, with matching
 gate runs `mesh-api-gen --check` against all three artifacts.
 During local development,
 `MESH_RES_DIR` can point at a crate's `resources/` directory for service-owned
-runtime resources. Client-side schema resolution is separate: `MESH_TOOLS` is
-an exact override, `MESH_SCHEMA_DIR` is a multi-service root, and the shared
-resolver scans `/opt/<service>/etc/schemas/`, `$HOME/opt/<service>/etc/schemas/`,
-and `$HOME/etc/schemas/`, loading every `.json` file it finds. The directory
-order, merge rules, and the gateway's `?view=all`/default catalog views are
-documented in `src/catalog.rs`. Packaged services use the normal
+runtime resources. Client-side schema resolution uses a unified cache layout:
+`MESH_SCHEMA_DIR` (colon-separated override) or `$HOME/var/schemas` followed by
+`/var/schemas`. Inside each root, schemas live under `<component>/<version>/`
+with canonical `api.cbor` plus optional `tools.json`, `API.md`, and `schema.json`;
+`config.toml` at the cache root configures on-demand sources for `mesh-schema get`.
+See `src/catalog.rs` and `docs/schemas.md`. Packaged services use the normal
 `MESH_OPT_BASE`/`MESH_APP_OPT` resource lookup.
 
 If the app is exposing HTTP over TCP without TLS - ideally localhost

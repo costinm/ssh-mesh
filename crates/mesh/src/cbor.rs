@@ -261,6 +261,53 @@ pub fn encode_value_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Encode a JSON value as definite-length CBOR keeping all JSON object keys as
+/// CBOR text strings (no numeric-key or `_hex`/`_b64` translation), matching
+/// `mesh-api-gen`'s `api.cbor` encoding.
+pub fn encode_plain_value_bytes(value: &Value) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes);
+    encode_plain_value(&mut encoder, value)?;
+    Ok(bytes)
+}
+
+pub(crate) fn encode_plain_value(encoder: &mut Encoder<&mut Vec<u8>>, value: &Value) -> Result<()> {
+    match value {
+        Value::Null => {
+            encoder.null()?;
+        }
+        Value::Bool(value) => {
+            encoder.bool(*value)?;
+        }
+        Value::Number(value) => {
+            if let Some(value) = value.as_u64() {
+                encoder.u64(value)?;
+            } else if let Some(value) = value.as_i64() {
+                encoder.i64(value)?;
+            } else {
+                encoder.f64(value.as_f64().unwrap())?;
+            }
+        }
+        Value::String(value) => {
+            encoder.str(value)?;
+        }
+        Value::Array(values) => {
+            encoder.array(values.len() as u64)?;
+            for value in values {
+                encode_plain_value(encoder, value)?;
+            }
+        }
+        Value::Object(values) => {
+            encoder.map(values.len() as u64)?;
+            for (key, value) in values {
+                encoder.str(key)?;
+                encode_plain_value(encoder, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_value_bytes(bytes: &[u8]) -> Result<Value> {
     let mut decoder = Decoder::new(bytes);
     let value = decode_value(&mut decoder)?;
@@ -628,7 +675,7 @@ fn decode_key(decoder: &mut Decoder<'_>) -> Result<Key> {
     }
 }
 
-fn decode_value(decoder: &mut Decoder<'_>) -> Result<Value> {
+pub(crate) fn decode_value(decoder: &mut Decoder<'_>) -> Result<Value> {
     Ok(match decoder.datatype()? {
         Type::Null => {
             decoder.null()?;

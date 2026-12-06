@@ -51,6 +51,9 @@ pub struct AppConfigFile {
     /// Identity impersonation entries. Same shape as standalone auth.
     #[serde(default, rename = "MeshImpersonation")]
     pub impersonation: Vec<ImpersonationRule>,
+    /// CEL trigger chains attached to mesh-init lifecycle/policy hooks.
+    #[serde(default, rename = "Trigger")]
+    pub triggers: Vec<crate::hooks::TriggerConfig>,
 
     // Job-specific metadata
     #[serde(default = "default_true", rename = "MeshPersisted")]
@@ -174,6 +177,11 @@ pub struct ServiceSection {
     pub standard_output: Option<String>,
     #[serde(rename = "StandardError")]
     pub standard_error: Option<String>,
+    /// Absolute path of the dedicated Linux controlling terminal used by ExecStart.
+    #[serde(rename = "TTYPath")]
+    pub tty_path: Option<String>,
+    #[serde(default, rename = "TTYActivateOnInput")]
+    pub tty_activate_on_input: bool,
     #[serde(
         default,
         rename = "SupplementaryGroups",
@@ -537,6 +545,8 @@ pub struct AppConfig {
     pub umask: Option<u32>,
     pub standard_output: Option<String>,
     pub standard_error: Option<String>,
+    pub tty_path: Option<String>,
+    pub tty_activate_on_input: bool,
     pub supplementary_groups: Vec<u32>,
     pub env: HashMap<String, String>,
     pub allow_dangerous_env: Vec<String>,
@@ -574,6 +584,8 @@ pub struct AppConfig {
     pub source_path: Option<String>,
     /// Resolved authorization config from `[[peer]]` entries.
     pub auth: Option<AuthConfig>,
+    /// CEL trigger chains parsed from `[[Trigger]]` sections.
+    pub triggers: Vec<crate::hooks::TriggerConfig>,
 
     // Job optional sections
     pub schedule: Option<ScheduleConfig>,
@@ -1234,6 +1246,8 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
         umask,
         standard_output: file.service.standard_output,
         standard_error: file.service.standard_error,
+        tty_path: file.service.tty_path,
+        tty_activate_on_input: file.service.tty_activate_on_input,
         supplementary_groups,
         env: file.environment,
         allow_dangerous_env: file.service.allow_dangerous_env,
@@ -1283,6 +1297,7 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
                 impersonation: file.impersonation,
             })
         },
+        triggers: file.triggers,
 
         schedule: file.schedule,
         constraints: file.constraints,

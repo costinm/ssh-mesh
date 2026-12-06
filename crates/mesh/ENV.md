@@ -17,8 +17,7 @@ prefer the common helper when possible.
 | `MESH_APP_OPT` | `<opt_base>/<app>` | Overrides the full packaged/read-only app path used by `AppPaths::for_app`. |
 | `MESH_RUN_BASE` | `$HOME/.local/run` for non-root, `/run/mesh` for root | Base directory for public mesh IPC endpoints. App endpoints are `<MESH_RUN_BASE>/<app>/mesh.sock`. An explicit `MESH_HOME` retains the pseudo-root layout at `<MESH_HOME>/run/mesh`. |
 | `MESH_RES_DIR` | `<app_home>/etc/resources`, then `<app_opt>/resources` | Replaces the normal resource lookup overlay with one explicit resource directory. |
-| `MESH_TOOLS` | unset | Exact client-owned `tools.json` override used by the shared catalog resolver. Failure to load an explicit override is an error. |
-| `MESH_SCHEMA_DIR` | unset | Common schema root; service `S` resolves all `.json` files under `$MESH_SCHEMA_DIR/S/`, then `/opt/S/etc/schemas/`, `$HOME/opt/S/etc/schemas/`, and `$HOME/etc/schemas/` (user-installed schemas). |
+| `MESH_SCHEMA_DIR` | `$HOME/var/schemas:/var/schemas` | Colon-separated schema cache root override. Inside each root, component `S` resolves `<root>/S/<highest_version>/` (`api.cbor`, `api.json`, or `tools.json`), falling back to `<root>/S/` if no version directory exists. |
 
 Deprecated:
 | `MESH_HOME_BASE` | `<MESH_HOME>/home` for non-root, `/home` for root | Base directory for mutable app homes when `MESH_APP_HOME` is unset. Takes precedence over `MESH_HOME`. |

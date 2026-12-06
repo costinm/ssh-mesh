@@ -114,6 +114,7 @@ impl JobConfig {
                 .as_ref()
                 .map(|a| a.impersonation.clone())
                 .unwrap_or_default(),
+            triggers: Vec::new(),
         };
 
         let content = toml::to_string_pretty(&file)?;

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 autobins = false
 
+[features]
+default = []
+advanced-hooks = []
+
 [[example]]
 name = "echo"
 path = "examples/echo/main.rs"

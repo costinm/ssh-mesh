@@ -270,9 +270,22 @@ pub enum Request {
         result: Option<serde_json::Value>,
     },
 
-    /// Deliver a system event to the job scheduler.
+    /// Inject a system or custom event into `mesh-init`'s event/trigger processor.
     #[serde(rename = "event")]
-    Event { event: serde_json::Value },
+    Event {
+        /// Event name or kind (for example `"high_load"` or `"device.event"`).
+        #[serde(default, alias = "type", alias = "kind")]
+        name: Option<String>,
+        /// Optional origin/producer label (defaults to `"external"`).
+        #[serde(default)]
+        source: Option<String>,
+        /// Optional structured event payload.
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+        /// Optional raw/envelope event payload (`{"event": ...}`).
+        #[serde(default)]
+        event: Option<serde_json::Value>,
+    },
 
     /// List observed processes from mesh-init's process observer.
     #[serde(rename = "processes", alias = "list_processes")]
