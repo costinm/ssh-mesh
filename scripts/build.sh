@@ -14,9 +14,6 @@ export CARGO_TARGET_DIR="${SSH_MESH_CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 export CARGO_NET_OFFLINE=true
 export RUSTUP_AUTO_INSTALL=0
 
-export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc 
-
 #RUST_FLAGS="-j 1"
 
 export DEST=${DEST:-/opt/ssh-mesh}
@@ -318,13 +315,17 @@ rust() {
         echo "Usage: scripts/build.sh rust [PACKAGE]" >&2
         return 2
     fi
-    ensure_musl_toolchain_profile "${NIX_PROFILE:-$(default_nix_profile)}"
+    case "$target" in
+        *-linux-musl|*-linux-musleabihf) ;;
+        *) echo "Unsupported release target (expected Linux musl): $target" >&2; return 2 ;;
+    esac
+    setup
     if [ "$#" -eq 1 ]; then
         echo "Building release package $1 with musl..."
-        cargo build --target "$target" --release -p "$1"
+        cargo zigbuild --target "$target" --release -p "$1"
     else
         echo "Building release binaries with musl..."
-        cargo build --target "$target" --release --workspace
+        cargo zigbuild --target "$target" --release --workspace --bins
     fi
 }
 
@@ -337,19 +338,20 @@ deploy_examples() {
 }
 
 default() {
-    rust
+    MESH_BUILD_TARGET=x86_64-unknown-linux-musl rust
     dist "$PWD/target/dist" "target/x86_64-unknown-linux-musl/release"
     stage_example_tree "$PWD/target/examples" "$PWD/target/dist/opt"
 }
 
 setup() {
-    ensure_musl_toolchain_profile "${NIX_PROFILE:-$(default_nix_profile)}"
+    if ! command -v zig >/dev/null || ! command -v cargo-zigbuild >/dev/null; then
+        echo "Missing Zig or cargo-zigbuild; refresh build-deps with scripts/setup-dev.sh" >&2
+        return 1
+    fi
 }
 debug() {
-    ensure_musl_toolchain_profile "${NIX_PROFILE:-$(default_nix_profile)}"
-    cargo build --target x86_64-unknown-linux-musl --workspace
-
-    #_all x86_64-unknown-linux-musl 
+    setup
+    cargo zigbuild --target x86_64-unknown-linux-musl --workspace --bins
 }
 
 release() {
@@ -365,16 +367,10 @@ _all() {
     local target=$1
     local mode=$2
 
-    if [ "$target" = "x86_64-unknown-linux-musl" ]; then
-        ensure_musl_toolchain_profile "${NIX_PROFILE:-$(default_nix_profile)}"
-    fi
-    
+    setup
     for bin in $CRATES; do
-        cargo build ${RUST_FLAGS:-} --target "$target" ${mode} -p "$bin"
+        cargo zigbuild ${RUST_FLAGS:-} --target "$target" ${mode} -p "$bin"
     done
-
-
-    #cargo build --target $target ${mode} -p ssh-mesh
 }
 
 # upstream unpfs
@@ -434,7 +430,7 @@ arm_release() {
     mkdir -p "$dest/bin" "$dest/lib/arm64-v8a"
 
     echo "Building aarch64 release (musl) for runtime crates..."
-    cargo build --target aarch64-unknown-linux-musl --release --workspace
+    MESH_BUILD_TARGET=aarch64-unknown-linux-musl rust
 
     echo "Copying aarch64 binaries..."
     for bin in $BIN_TARGETS; do

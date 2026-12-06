@@ -12,7 +12,7 @@ export SSH_MESH_DEV="${SSH_MESH_DEV:-$DEV_ROOT/ssh-mesh-dev}"
 export RUST_SDK_ROOT="${RUST_SDK_ROOT:-$DEV_ROOT/rust}"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 flake="${SSH_MESH_FLAKE:-github:costinm/ssh-mesh}"
-mkdir -p "$SSH_MESH_DEV"/{bin,cargo,etc/schemas,nix} "$RUST_SDK_ROOT/rustup/toolchains" "$REPO/target"
+mkdir -p "$SSH_MESH_DEV"/{bin,cargo,nix} "$HOME/var/schemas" "$RUST_SDK_ROOT/rustup/toolchains" "$REPO/target"
 # rust-sdk is a plain Rust distribution (bin/, lib/), NOT a rustup home.
 # Keep the SDK root writable for the optional ESP toolchain link.
 nix build "$flake#rust-sdk" --out-link "$SSH_MESH_DEV/nix/rust-sdk"
@@ -30,10 +30,6 @@ esp="${XIP_ESP_ROOT:-$DEV_ROOT/esp-idf}/rustup/toolchains/esp"
 if [[ -d "$esp" && ! -e "$RUST_SDK_ROOT/rustup/toolchains/esp" ]]; then
     ln -s "$esp" "$RUST_SDK_ROOT/rustup/toolchains/esp"
 fi
-# Copy old schemas/caches only when absent; never delete user config or caches.
-if [[ -d "$RUST_SDK_ROOT/etc/schemas" ]]; then
-    cp -an "$RUST_SDK_ROOT/etc/schemas/." "$SSH_MESH_DEV/etc/schemas/"
-fi
 for item in registry git .global-cache .package-cache .package-cache-mutate; do
     if [[ -e "$RUST_SDK_ROOT/cargo/$item" && ! -e "$SSH_MESH_DEV/cargo/$item" ]]; then
         cp -a "$RUST_SDK_ROOT/cargo/$item" "$SSH_MESH_DEV/cargo/$item"
@@ -42,14 +38,23 @@ done
 dmesh="${DMESH_DIR:-${DMESH_REPO:-$REPO/../../dmesh}}"
 if [[ ! -d "$dmesh" ]]; then dmesh="$REPO/../dmesh"; fi
 if [[ -f "$dmesh/crates/lmesh/resources/tools.json" ]]; then
-    mkdir -p "$SSH_MESH_DEV/etc/schemas/lmesh"
-    cp "$dmesh/crates/lmesh/resources/tools.json" "$SSH_MESH_DEV/etc/schemas/lmesh/tools.json"
+    mkdir -p "$HOME/var/schemas/lmesh/1"
+    cp "$dmesh/crates/lmesh/resources/tools.json" "$HOME/var/schemas/lmesh/1/tools.json"
 fi
 xip="${ESP_XIP_DIR:-${XIP_REPO:-$REPO/../../esp-xip-modules}}"
 if [[ ! -d "$xip" ]]; then xip="$REPO/../esp-xip-modules"; fi
-if [[ -d "$xip/target/nix/dmesh-cli/etc/schemas" ]]; then
-    cp -a "$xip/target/nix/dmesh-cli/etc/schemas/." "$SSH_MESH_DEV/etc/schemas/"
+if [[ -d "$xip/target/schemas" ]]; then
+    cp -a "$xip/target/schemas/." "$HOME/var/schemas/"
 fi
+for app in ssh-mesh mesh-init; do
+    if [[ -f "$REPO/crates/$app/resources/tools.json" ]]; then
+        mkdir -p "$HOME/var/schemas/$app/1"
+        cp "$REPO/crates/$app/resources/tools.json" "$HOME/var/schemas/$app/1/tools.json"
+        if [[ -f "$REPO/crates/$app/resources/schema.json" ]]; then
+            cp "$REPO/crates/$app/resources/schema.json" "$HOME/var/schemas/$app/1/schema.json"
+        fi
+    fi
+done
 {
     printf 'export DEV_ROOT=${DEV_ROOT:-%q}\n' "$DEV_ROOT"
     printf 'export SSH_MESH_DEV=${SSH_MESH_DEV:-%q}\n' "$SSH_MESH_DEV"

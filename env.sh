@@ -40,6 +40,9 @@ export XDG_STATE_HOME="${SSH_MESH_XDG_STATE_HOME:-${XDG_STATE_HOME:-${HOME}/.loc
 
 export NIX_PROFILE="${SSH_MESH_NIX_PROFILE:-${REPO_ROOT}/target/nix/profile}"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+export CARGO_ZIGBUILD_CACHE_DIR="${CARGO_ZIGBUILD_CACHE_DIR:-${REPO_ROOT}/target/cache/cargo-zigbuild}"
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${REPO_ROOT}/target/cache/zig}"
+export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-${REPO_ROOT}/target/cache/zig-local}"
 
 if [ "${MESH_HOME:-}" = "${REPO_ROOT}/target/mesh" ]; then unset MESH_HOME; fi
 if [ -n "${SSH_MESH_MESH_HOME:-}" ]; then export MESH_HOME="${SSH_MESH_MESH_HOME}"; fi
@@ -60,11 +63,6 @@ elif [ -d "${HOME:-}/opt/rust/cargo" ]; then
     export CARGO_HOME="${SSH_MESH_CARGO_HOME:-${HOME}/opt/rust/cargo}"
 else
     export CARGO_HOME="${SSH_MESH_CARGO_HOME:-${REPO_ROOT}/target/cargo}"
-fi
-if [ -d "${SSH_MESH_DEV}/etc/schemas" ] && [ -z "${MESH_SCHEMA_DIR:-}" ]; then
-    export MESH_SCHEMA_DIR="${SSH_MESH_DEV}/etc/schemas"
-elif [ -d "${HOME:-}/opt/rust/etc/schemas" ] && [ -z "${MESH_SCHEMA_DIR:-}" ]; then
-    export MESH_SCHEMA_DIR="${HOME}/opt/rust/etc/schemas"
 fi
 
 mkdir -p \
@@ -111,6 +109,15 @@ _path_force_prepend "${CARGO_HOME}/bin"
 _path_force_prepend "${SSH_MESH_DEV}/bin"
 _path_force_prepend "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release"
 export PATH
+
+# Let cargo-zigbuild select the target compiler and linker. Older profiles
+# without Zig can still use plain Cargo with their prefixed musl compiler.
+_musl_cc="${NIX_PROFILE}/bin/x86_64-unknown-linux-musl-gcc"
+if ! command -v cargo-zigbuild >/dev/null 2>&1 && [ -x "${_musl_cc}" ]; then
+    export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-${_musl_cc}}"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-${_musl_cc}}"
+fi
+unset _musl_cc
 
 unset _env_dir
 unset _xdg_pair _xdg_name _xdg_old

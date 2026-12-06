@@ -21,6 +21,11 @@
           inherit system overlays;
         };
 
+        # Both tools are pinned by flake.lock. Use the same Zig in the
+        # cargo-zigbuild wrapper and on PATH.
+        zig = pkgs.zig;
+        cargo-zigbuild = pkgs.cargo-zigbuild.override { inherit zig; };
+
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rustfmt" "clippy" ];
           targets = [ muslTarget ];
@@ -31,6 +36,8 @@
           targets = [
             "x86_64-unknown-linux-gnu"
             "x86_64-unknown-linux-musl"
+            "aarch64-unknown-linux-musl"
+            "armv7-unknown-linux-musleabihf"
             "aarch64-linux-android"
             "armv7-linux-androideabi"
             "i686-linux-android"
@@ -62,14 +69,20 @@
 
         # Common args for static MUSL builds
         commonArgs = {
-          inherit src nativeBuildInputs;
+          inherit src;
+          nativeBuildInputs = nativeBuildInputs ++ [ zig cargo-zigbuild ];
           version = "0.1.0";
           strictDeps = true;
           doCheck = false; # Tests require network/system resources
 
           CARGO_BUILD_TARGET = muslTarget;
-          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+          preBuild = ''
+            export CARGO_ZIGBUILD_CACHE_DIR="$TMPDIR/cargo-zigbuild"
+            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
+            export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+          '';
         };
+        zigBuildCommand = "cargoWithProfile zigbuild --target ${muslTarget}";
 
         # Native glibc build args for Python.
         # defaults and is intentionally kept out of the static MUSL aggregate.
@@ -87,6 +100,9 @@
         cargoArtifacts = craneLib.buildDepsOnly (commonArgs // {
           pname = "ssh-mesh";
           cargoExtraArgs = mainCargoExtraArgs;
+          cargoBuildCommand = zigBuildCommand;
+          # Plain cargo check would run target C build scripts without Zig.
+          cargoCheckCommand = "true";
         });
 
         # Helper to define a package with minimal boilerplate
@@ -94,6 +110,7 @@
           craneLib.buildPackage (commonArgs // {
             inherit pname cargoArtifacts;
             cargoExtraArgs = cargoExtraArgs;
+            cargoBuildCommand = zigBuildCommand;
             postInstall = ''
               mkdir -p "$out/share/ssh-mesh/nixos"
               cp ${./nixos/module.nix} "$out/share/ssh-mesh/nixos/module.nix"
@@ -102,11 +119,11 @@
               cp -rL ${./crates}/mesh-init/defaults/. "$out/share/mesh-init/defaults/"
               for app in ssh-mesh mesh-init; do
                 if [ -d "${./crates}/$app/resources" ]; then
-                  mkdir -p "$out/opt/$app/etc/schemas"
+                  mkdir -p "$out/share/mesh/schemas/$app/1"
                   for schema in tools.json schema.json; do
                     if [ -f "${./crates}/$app/resources/$schema" ]; then
                       cp -L "${./crates}/$app/resources/$schema" \
-                        "$out/opt/$app/etc/schemas/$schema"
+                        "$out/share/mesh/schemas/$app/1/$schema"
                     fi
                   done
                 fi
@@ -138,9 +155,40 @@
           done
         '';
 
+        # Cross musl gcc for Raspberry Pi 4/Orange Pi (aarch64) and old
+        # Kindles (armv7 hard-float). Tools are exposed under the names
+        # cargo/cc-rs expect: <rust-triple>-gcc.
+        mkCrossMusl = name: crossSystem: triple:
+          let
+            cross = import nixpkgs { inherit system overlays; inherit crossSystem; };
+            cc = cross.stdenv.cc;
+            prefix = cc.targetPrefix;
+          in pkgs.runCommand "ssh-mesh-${name}-toolchain" { } ''
+            mkdir -p "$out/bin"
+            for path in ${cc}/bin/*; do
+              ln -s "$path" "$out/bin/$(basename "$path")"
+            done
+            for tool in gcc g++ cc c++ cpp ar as ld nm objcopy objdump ranlib readelf size strings strip; do
+              if [ -e "$out/bin/${prefix}$tool" ] &&
+                 [ ! -e "$out/bin/${triple}-$tool" ]; then
+                ln -s "${prefix}$tool" "$out/bin/${triple}-$tool"
+              fi
+            done
+          '';
+        musl-aarch64-toolchain = mkCrossMusl "musl-aarch64"
+          { config = "aarch64-unknown-linux-musl"; } "aarch64-unknown-linux-musl";
+        musl-armv7-toolchain = mkCrossMusl "musl-armv7"
+          { config = "armv7l-unknown-linux-musleabihf"; }
+          "armv7-unknown-linux-musleabihf";
+
         build-deps = pkgs.symlinkJoin {
           name = "ssh-mesh-build-deps";
           paths = with pkgs; [
+            # Native compiler for host build scripts and proc macros only.
+            stdenv.cc
+            zig
+            cargo-zigbuild
+            # Keep the prefixed compiler available for plain Cargo callers.
             musl-toolchain
             rustToolchain
             pkg-config
@@ -237,7 +285,7 @@
       in
       {
         packages = {
-            inherit ssh-mesh mesh-api-gen sshm sshm-config musl-toolchain build-deps runtime-deps python-tools rust-sdk;
+            inherit ssh-mesh mesh-api-gen sshm sshm-config musl-toolchain musl-aarch64-toolchain musl-armv7-toolchain build-deps runtime-deps python-tools rust-sdk zig cargo-zigbuild;
             default = ssh-mesh;
         };
 
@@ -245,7 +293,9 @@
           inherit ssh-mesh;
           # Run clippy
           ssh-mesh-clippy = craneLib.cargoClippy (commonArgs // {
-            inherit cargoArtifacts;
+            # Clippy runs plain Cargo and does not reuse Zig-built artifacts.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${musl-toolchain}/bin/${muslTarget}-gcc";
+            CC_x86_64_unknown_linux_musl = "${musl-toolchain}/bin/${muslTarget}-gcc";
             pname = "ssh-mesh-clippy";
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           });

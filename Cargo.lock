@@ -2142,6 +2142,7 @@ dependencies = [
  "clap",
  "libc",
  "mesh",
+ "micro-cel",
  "mio 0.8.11",
  "nix 0.29.0",
  "parking_lot",
@@ -2193,9 +2194,16 @@ dependencies = [
 name = "micro-cel"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "mesh",
  "mesh-api",
+ "parking_lot",
  "serde",
+ "serde_json",
+ "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -4019,12 +4027,16 @@ dependencies = [
  "mesh-acme",
  "mesh-api",
  "mesh-mcp",
+ "micro-cel",
  "mime_guess",
  "nix 0.29.0",
  "once_cell",
  "openpty",
  "p256",
  "pkcs8",
+ "quic-link",
+ "quic-mux",
+ "quic-tools",
  "rand 0.10.1",
  "rcgen",
  "reqwest",
@@ -4045,6 +4057,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite",
+ "toml",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
