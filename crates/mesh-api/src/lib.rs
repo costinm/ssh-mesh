@@ -7,47 +7,82 @@
 //! platform dependency. QUIC-lite implements its association boundary here;
 //! the host `mesh` crate adds Tokio stream adapters above it.
 
+#[cfg(any(feature = "alloc", test))]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
 use alloc::string::String;
 
+/// Canonical C-visible ABI constants and the 64-byte portable [`Event`] descriptor.
+pub mod abi;
+pub use abi::*;
+
+/// Lock-free shared-memory event bus, O(1)-LUT router, and zero-alloc async coroutine slot.
+/// cbindgen:ignore
+pub mod bus;
+
 /// Transport-independent component call correlation table and envelope validation.
+/// cbindgen:ignore
+#[cfg(feature = "alloc")]
 #[deny(missing_docs)]
 pub mod call;
 
 /// Minimal definite-length CBOR shared by firmware and host implementations,
 /// with `minicbor`-compatible method names where signatures agree.
+/// cbindgen:ignore
 pub mod cbor;
 
 /// Passive, compile-time component and method descriptors (`ComponentSpec`, `MethodSpec`).
+/// cbindgen:ignore
 pub mod component;
+
+/// Typed CBOR field readers for component method requests (`get_uint`, `get_int`, `get_bool`, `get_bytes`).
+/// cbindgen:ignore
+pub mod fields;
+
+/// Portable hook and trigger contract shared across host apps, `micro-cel`, and embedded targets.
+/// cbindgen:ignore
+#[cfg(feature = "alloc")]
+#[warn(missing_docs)]
+pub mod hook;
 
 /// Borrowed single-pass request/response envelope codec (`Record`, `Envelope`, `Name`,
 /// and `decode_envelope_prefix`).
+/// cbindgen:ignore
 pub mod envelope;
 
 /// Transport-neutral link-layer traits and metadata (`PeerL2Address`, `LinkInfo`, `PacketLink`).
+/// cbindgen:ignore
 pub mod link;
 
 /// Zero-copy packet pool traits (`PoolPacket`, `PacketPool`), capacity policy (`PacketPoolPolicy`),
 /// and pool implementations (`StaticPacketPool`, `HeapPacketPool`, `XipLazyPool`).
+/// cbindgen:ignore
 pub mod pool;
 
 /// Zero-copy packet-borrow stream primitives (`RxStreamChunk`, `RxOutcome`, `TxStreamData`,
 /// and `PacketStreamHandler`).
+/// cbindgen:ignore
 pub mod stream;
 
 /// Compatibility re-export for callers migrating from the former `component-call` crate.
+#[cfg(feature = "alloc")]
 pub use call as component_call;
 pub use component::{ComponentSpec, MethodExecution, MethodSpec, find_component, resolve_method};
+#[cfg(feature = "alloc")]
+pub use hook::{
+    AsyncHook, AsyncHookFn, HookError, HookFuture, HookLimits, HookPolicy, HookPriority,
+    HookResponse, HookVerdict, TriggerSpec, async_hook_fn, find_trigger,
+};
 
 pub use envelope::{
     DevicePrefixDecode, DeviceRecord, Envelope, MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record,
     decode, decode_any, decode_device, decode_device_envelope_prefix, decode_device_prefix,
-    decode_envelope_prefix, decode_prefix, destination, encode_error_header,
-    encode_numeric_data_response, encode_numeric_empty_request, encode_numeric_error,
-    encode_numeric_response,
+    decode_envelope_prefix, decode_prefix, destination, encode_numeric_empty_request,
+    encode_numeric_error, encode_numeric_response,
 };
+#[cfg(feature = "alloc")]
+pub use envelope::{encode_error_header, encode_numeric_data_response};
 pub use link::{
     LinkInfo, LinkIngress, LinkMeta, LinkName, LinkTxOutcome, PacketLink, PeerL2Address,
 };
@@ -74,12 +109,15 @@ pub use stream::{PacketStreamHandler, RxOutcome, RxStreamChunk, TxStreamData};
 /// records against these constants instead of translating through the
 /// loaded public catalog. The generated catalog file stays the shared
 /// source of truth for regenerating both sides.
+/// cbindgen:ignore
 pub mod mesh_init_ids;
 
 /// Logical peer identity and an optional one-call egress-path request.
 ///
 /// `node` keys one reusable peer association. `path` selects a particular
 /// verified bearer path for one call without creating another association.
+/// cbindgen:ignore
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct MeshTarget {
@@ -91,6 +129,7 @@ pub struct MeshTarget {
     pub path: Option<String>,
 }
 
+#[cfg(feature = "alloc")]
 impl MeshTarget {
     pub fn node(node: impl Into<String>) -> Self {
         Self {
@@ -111,6 +150,7 @@ impl MeshTarget {
 /// must not inspect CIDs, packet numbers, stream IDs, or handler payloads.
 /// Association implementations retain those internals and choose the return
 /// path from the latest accepted packet.
+/// cbindgen:ignore
 pub trait MeshAssociation {
     type Error;
     type Path: Copy;
@@ -132,7 +172,7 @@ pub trait MeshAssociation {
 #[cfg(test)]
 extern crate std;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::MeshTarget;
 

@@ -14,7 +14,10 @@
 //! original DMesh forms for fixed-buffer, borrow-only callers.
 
 mod compat;
-pub use compat::{Item, Reader, Writer, get, get_int, get_text};
+pub use compat::{
+    DeviceEnvelope, DevicePrefix, Item, Reader, Writer, decode_envelope_prefix, get, get_int,
+    get_text,
+};
 
 /// Maximum nested container/tag frames accepted by [`Decoder::skip`].
 pub const DEFAULT_MAX_DEPTH: usize = 64;
@@ -408,6 +411,7 @@ impl<'a> Decoder<'a> {
 }
 
 /// Alloc-based helpers for callers that build nested values in a `Vec`.
+#[cfg(feature = "alloc")]
 pub mod encode {
     use alloc::vec::Vec;
 
@@ -571,6 +575,7 @@ mod tests {
         assert!(decoder.is_finished());
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn alloc_encode_helpers_match_fixed_buffer_output() {
         let mut dynamic = alloc::vec::Vec::new();

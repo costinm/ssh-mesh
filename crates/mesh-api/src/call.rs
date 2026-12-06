@@ -9,12 +9,7 @@
 use crate::cbor::{Item, Reader, Writer};
 use alloc::vec;
 
-/// Error when an envelope, response, token, or parameter payload is malformed or unmatched.
-pub const ERR_ARG: i32 = -1;
-/// Error returned when all correlation slots are occupied by unexpired calls.
-pub const ERR_BUSY: i32 = -5;
-/// Error returned when the caller's output buffer or encoded frame size capacity is insufficient.
-pub const ERR_SIZE: i32 = -8;
+pub use crate::abi::{ERR_ARG, ERR_BUSY, ERR_SIZE};
 
 /// One in-flight component call correlation slot.
 #[derive(Clone, Copy)]

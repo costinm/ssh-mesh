@@ -680,6 +680,7 @@ pub fn encode_numeric_response(
 }
 
 /// Encode a size-limited byte/text diagnostic as a correlated result.
+#[cfg(feature = "alloc")]
 pub fn encode_numeric_data_response(
     component: u64,
     method: u64,
@@ -739,6 +740,7 @@ pub fn encode_numeric_error(
 }
 
 /// Encode an error response header with optional correlation `id`.
+#[cfg(feature = "alloc")]
 pub fn encode_error_header(id: Option<u64>, message: &[u8]) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec![0u8; 64 + message.len()];
     let mut encoder = Encoder::new(&mut out);

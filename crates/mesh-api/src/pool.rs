@@ -21,14 +21,15 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering,
 };
 
-/// Default headroom matching `XIP_PKT_HEADROOM` (144 bytes).
-pub const DEFAULT_HEADROOM: usize = 144;
-/// Default maximum payload matching `XIP_PKT_MAX` (1500 bytes).
-pub const DEFAULT_MAX_PAYLOAD: usize = 1500;
-/// Default tail space matching `XIP_PKT_SLOT_MIN - XIP_PKT_HEADROOM - XIP_PKT_MAX` (60 bytes).
-pub const DEFAULT_TAIL: usize = 60;
-/// Default full slot size (`144 + 1500 + 60 = 1704` bytes, matching `XIP_PKT_SLOT_MIN`).
-pub const DEFAULT_SLOT_SIZE: usize = DEFAULT_HEADROOM + DEFAULT_MAX_PAYLOAD + DEFAULT_TAIL;
+/// Default headroom matching `PKT_HEADROOM` (`144` bytes).
+pub const DEFAULT_HEADROOM: usize = crate::PKT_HEADROOM as usize;
+/// Default maximum payload matching `PKT_MAX` (`1500` bytes).
+pub const DEFAULT_MAX_PAYLOAD: usize = crate::PKT_MAX as usize;
+/// Default tail space matching `PKT_TAIL` (`60` bytes).
+pub const DEFAULT_TAIL: usize = crate::PKT_TAIL as usize;
+/// Default full slot size (`144 + 1500 + 60 = 1704` bytes, matching `PKT_SLOT_MIN`).
+pub const DEFAULT_SLOT_SIZE: usize = crate::PKT_SLOT_MIN as usize;
+const _: () = assert!(DEFAULT_SLOT_SIZE == DEFAULT_HEADROOM + DEFAULT_MAX_PAYLOAD + DEFAULT_TAIL);
 
 /// Capacity growth and idle-shrink policy for a shared packet pool.
 #[derive(Clone, Debug)]
