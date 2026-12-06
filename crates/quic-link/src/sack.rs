@@ -192,6 +192,8 @@ impl<P: PoolPacket> MultiLinkSackLedger<P> {
         links: &mut LinkMap<LinkId, LinkState>,
     ) -> Result<Vec<(AssociationId, StreamId)>, P> {
         let mut evicted_streams = Vec::new();
+        let meta_cap = self.max_retained_packets.saturating_mul(2).max(16);
+        while self.entries.len() >= meta_cap && self.prune_retired_metadata() {}
         if let Some(pkt) = packet {
             if self.max_retained_packets == 0 {
                 return Err(pkt);
@@ -224,9 +226,6 @@ impl<P: PoolPacket> MultiLinkSackLedger<P> {
         } else {
             // Non-retransmittable ack-eliciting packet (e.g. DATAGRAM or PING): track metadata for
             // RTT and in-flight byte accounting without retaining a PoolPacket lease.
-            if self.entries.len() >= self.max_retained_packets.saturating_mul(2).max(64) {
-                self.prune_retired_metadata();
-            }
             self.entries.push_back(SentPacketEntry {
                 pkt_num,
                 link_id,
@@ -662,13 +661,75 @@ impl<P: PoolPacket> MultiLinkSackLedger<P> {
         true
     }
 
-    fn prune_retired_metadata(&mut self) {
+    fn prune_retired_metadata(&mut self) -> bool {
         if let Some(idx) = self
             .entries
             .iter()
             .position(|e| e.packet.is_none() && (!e.in_flight || e.declared_lost))
         {
             self.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::congestion::{LinkId, LinkProfile, LinkState};
+    use quic_base::{AssociationId, ConnectionId, PacketPool, PoolPacket, StaticPacketPool, StreamId, StreamPriority, TxPacketMeta};
+
+    #[test]
+    fn retired_sent_entries_are_pruned_under_repeated_pto_retransmits() {
+        let pool: StaticPacketPool<16> = StaticPacketPool::new();
+        let mut ledger = MultiLinkSackLedger::new(6);
+        let mut links = LinkMap::new();
+        let lid = LinkId(1);
+        links.insert(
+            lid,
+            LinkState::new(lid, LinkProfile::udp_datagram(0, 1400, ConnectionId::new(1).unwrap())),
+        );
+
+        let mut pkt = (&pool).alloc().unwrap();
+        pkt.append(b"hello-world").unwrap();
+        let meta = TxPacketMeta {
+            association: AssociationId(1),
+            stream_id: Some(StreamId(0)),
+            priority: StreamPriority::NORMAL,
+            retransmittable: true,
+        };
+        ledger
+            .record_tx(1, lid, 1, 64, 1_000, 0..11, false, meta, false, Some(pkt), &mut links)
+            .unwrap();
+
+        let mut now_us = 1_000u64;
+        for step in 2u32..=300 {
+            now_us += 2_000_000;
+            let cands = ledger.collect_pto_retransmits(20_000, now_us, &mut links);
+            assert_eq!(cands.len(), 1);
+            let cand = cands.into_iter().next().unwrap();
+            ledger
+                .record_tx(
+                    step,
+                    lid,
+                    u64::from(step),
+                    64,
+                    now_us,
+                    cand.mux_range,
+                    false,
+                    cand.meta,
+                    false,
+                    Some(cand.packet),
+                    &mut links,
+                )
+                .unwrap();
+            assert!(
+                ledger.entries.len() <= 16,
+                "retired entries grew unboundedly to {} at step {step}",
+                ledger.entries.len()
+            );
         }
     }
 }

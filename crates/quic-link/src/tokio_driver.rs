@@ -18,7 +18,9 @@ use quic_base::{
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::{AssocConfig, LinkId, LinkProfile, QuicLinkAssoc, TokioUdpLink};
+use crate::{
+    AssocConfig, AssocCryptoConfig, HandshakeMode, LinkId, LinkProfile, QuicLinkAssoc, TokioUdpLink,
+};
 
 const MAX_TX_BATCH: usize = 8;
 const MAX_RX_BATCH: usize = 16;
@@ -64,6 +66,7 @@ impl Drop for AttachedLink {
 /// Multi-link Tokio driver bridging `TokioMux` byte-frame channels to [`QuicLinkAssoc`].
 pub struct TokioAssocDriver {
     assoc_config: AssocConfig,
+    crypto_config: Option<AssocCryptoConfig>,
     channel_capacity: usize,
     pool: XipLazyPool,
     rx_tx: mpsc::UnboundedSender<(LinkId, LinkMeta, XipLazyPacket)>,
@@ -78,6 +81,7 @@ impl TokioAssocDriver {
         let (rx_tx, rx_rx) = mpsc::unbounded_channel();
         Self {
             assoc_config,
+            crypto_config: None,
             channel_capacity: channel_capacity.max(16),
             pool: XipLazyPool::with_default_geometry(256),
             rx_tx,
@@ -85,6 +89,12 @@ impl TokioAssocDriver {
             tx_notify: Arc::new(Notify::new()),
             links: Vec::new(),
         }
+    }
+
+    /// Attach per-association authentication and encryption configuration.
+    pub fn with_crypto_config(mut self, crypto_config: Option<AssocCryptoConfig>) -> Self {
+        self.crypto_config = crypto_config;
+        self
     }
 
     /// Pool used by attached link drivers when allocating inbound packets.
@@ -305,6 +315,7 @@ impl TokioAssocDriver {
         let (link_to_mux_tx, link_to_mux_rx) = mpsc::channel::<Vec<u8>>(cap);
         let pool = self.pool;
         let assoc_config = self.assoc_config;
+        let crypto_config = self.crypto_config;
         let mut rx_rx = self.rx_rx;
         let tx_notify = self.tx_notify;
         let mut links: BTreeMap<LinkId, AttachedLink> =
@@ -314,6 +325,19 @@ impl TokioAssocDriver {
             let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(assoc_config);
             for link in links.values() {
                 assoc.upsert_link(link.id, link.profile);
+            }
+            if let Some(cfg) = crypto_config {
+                if let Err(err) = assoc.set_crypto_config(cfg) {
+                    tracing::error!(error = ?err, "TokioAssocDriver failed to apply AssocCryptoConfig");
+                    return;
+                }
+            }
+            if assoc.config().handshake_mode == HandshakeMode::Client {
+                let mut init_pool = pool.clone();
+                if let Err(err) = assoc.enqueue_initial(&mut init_pool) {
+                    tracing::error!(error = ?err, "TokioAssocDriver failed to enqueue Client Initial");
+                    return;
+                }
             }
             let start = Instant::now();
             let mut pending_mux_frame: Option<Vec<u8>> = None;
@@ -330,30 +354,33 @@ impl TokioAssocDriver {
                 assoc.set_now_us(now_us);
 
                 // Drain any pending mux frames one at a time while respecting association capacity.
-                if let Some(raw) = pending_mux_frame.take() {
-                    if let SubmitMuxOutcome::RetryLater(frame) =
-                        submit_mux_frame(&pool, &mut assoc, raw)
-                    {
-                        pending_mux_frame = Some(frame);
+                if assoc.is_handshake_complete() {
+                    if let Some(raw) = pending_mux_frame.take() {
+                        if let SubmitMuxOutcome::RetryLater(frame) =
+                            submit_mux_frame(&pool, &mut assoc, raw)
+                        {
+                            pending_mux_frame = Some(frame);
+                        }
                     }
-                }
-                if pending_mux_frame.is_none() && !mux_closed {
-                    for _ in 0..MAX_TX_BATCH {
-                        match mux_to_link_rx.try_recv() {
-                            Ok(raw) => {
-                                if let SubmitMuxOutcome::RetryLater(frame) =
-                                    submit_mux_frame(&pool, &mut assoc, raw)
-                                {
-                                    pending_mux_frame = Some(frame);
+                    if pending_mux_frame.is_none() && !mux_closed {
+                        for _ in 0..MAX_TX_BATCH {
+                            match mux_to_link_rx.try_recv() {
+                                Ok(raw) => {
+                                    if let SubmitMuxOutcome::RetryLater(frame) =
+                                        submit_mux_frame(&pool, &mut assoc, raw)
+                                    {
+                                        pending_mux_frame = Some(frame);
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    mux_closed = true;
+                                    close_deadline.get_or_insert_with(|| {
+                                        Instant::now() + SHUTDOWN_FLUSH_TIMEOUT
+                                    });
                                     break;
                                 }
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                mux_closed = true;
-                                close_deadline
-                                    .get_or_insert_with(|| Instant::now() + SHUTDOWN_FLUSH_TIMEOUT);
-                                break;
                             }
                         }
                     }
@@ -560,7 +587,7 @@ impl TokioAssocDriver {
                         }
                     }
                     maybe_frame = mux_to_link_rx.recv(),
-                        if !mux_closed && pending_mux_frame.is_none() =>
+                        if !mux_closed && pending_mux_frame.is_none() && assoc.is_handshake_complete() =>
                     {
                         match maybe_frame {
                             Some(raw) => pending_mux_frame = Some(raw),

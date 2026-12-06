@@ -20,16 +20,17 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use quic_base::{
-    AssociationEgress, DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, PacketPool, PoolPacket,
-    StreamPriority, TxPacketMeta, XipLazyPacket, XipLazyPool,
+    AEAD_TAG_LEN, ASSOCIATION_RANDOM_LEN, AssociationEgress, CryptoProvider, CryptoRole,
+    DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, PUBLIC_KEY_COMPRESSED_LEN, PacketPool, PoolPacket,
+    StreamPriority, TxPacketMeta, XipLazyPacket, XipLazyPool, is_initial_packet,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::{
-    AssocConfig, CongestionMode, ConnectionId, DEFAULT_QUIC_UDP_PORT, LinkId, LinkProfile,
-    LinkTxOutcome, PacingConfig, QuicLinkAssoc, ShortHeader, TokioAssocDriver, TokioUdpLink,
-    parse_udp_peer, wildcard_bind,
+    AssocConfig, AssocCryptoConfig, CongestionMode, ConnectionId, DEFAULT_QUIC_UDP_PORT,
+    HandshakeMode, LinkId, LinkProfile, LinkTxOutcome, PacingConfig, QuicLinkAssoc, ShortHeader,
+    TokioAssocDriver, TokioUdpLink, parse_udp_peer, wildcard_bind,
 };
 
 pub use quic_mux::tokio_mux::{MuxStream, TokioMux, TokioMuxAcceptor, TokioMuxConfig};
@@ -92,19 +93,60 @@ impl QuicUdpClient {
     /// Bind an ephemeral local UDP socket and initialize a `quic-mux` over `quic-link`
     /// association targeting `addr` (`host:port`, `[fe80::1%iface]:port`, `quic://...`, or `udp://...`).
     pub async fn connect(addr: &str) -> io::Result<(Self, TokioMuxAcceptor)> {
-        let stripped = addr.strip_prefix("quic://").unwrap_or(addr);
-        let peer = parse_udp_peer(stripped, DEFAULT_QUIC_UDP_PORT)?;
-        let bind_addr = wildcard_bind(peer, 0);
-        let udp_link = TokioUdpLink::bind(bind_addr).await?;
-        let (mux, acceptor) = TokioMux::spawn(true, TokioMuxConfig::default());
         let cid = ConnectionId::new(1).expect("non-zero CID");
         let assoc_config = AssocConfig {
             local_cid: None,
             default_peer_cid: cid,
             ..AssocConfig::default()
         };
-        let mut driver = TokioAssocDriver::new(assoc_config, 64);
-        let mut profile = LinkProfile::udp_datagram(1, DEFAULT_MAX_PAYLOAD, cid);
+        Self::connect_with_crypto(addr, assoc_config, None, TokioMuxConfig::default()).await
+    }
+
+    /// Connect with per-association authentication and encryption ([`AssocCryptoConfig`]).
+    ///
+    /// Uses RFC 9000 `Initial` handshake (`HandshakeMode::Client`) when
+    /// `crypto.local_public_key` is present, or pre-keyed encrypted `ShortHeader`
+    /// (`HandshakeMode::None`) otherwise.
+    pub async fn connect_encrypted(
+        addr: &str,
+        crypto: AssocCryptoConfig,
+    ) -> io::Result<(Self, TokioMuxAcceptor)> {
+        let cid = ConnectionId::new(1).expect("non-zero CID");
+        let handshake_mode = if crypto.local_public_key.is_some() {
+            HandshakeMode::Client
+        } else {
+            HandshakeMode::None
+        };
+        let assoc_config = AssocConfig {
+            local_cid: if handshake_mode == HandshakeMode::Client {
+                Some(cid)
+            } else {
+                None
+            },
+            default_peer_cid: cid,
+            handshake_mode,
+            ..AssocConfig::default()
+        };
+        Self::connect_with_crypto(addr, assoc_config, Some(crypto), TokioMuxConfig::default()).await
+    }
+
+    /// Connect with explicit [`AssocConfig`], optional [`AssocCryptoConfig`], and [`TokioMuxConfig`].
+    pub async fn connect_with_crypto(
+        addr: &str,
+        assoc_config: AssocConfig,
+        crypto: Option<AssocCryptoConfig>,
+        mux_config: TokioMuxConfig,
+    ) -> io::Result<(Self, TokioMuxAcceptor)> {
+        let stripped = addr.strip_prefix("quic://").unwrap_or(addr);
+        let peer = parse_udp_peer(stripped, DEFAULT_QUIC_UDP_PORT)?;
+        let bind_addr = wildcard_bind(peer, 0);
+        let udp_link = TokioUdpLink::bind(bind_addr).await?;
+        let (mux, acceptor) = TokioMux::spawn(true, mux_config);
+        let encrypted = crypto.is_some();
+        let mut driver = TokioAssocDriver::new(assoc_config, 64).with_crypto_config(crypto);
+        let mut profile =
+            LinkProfile::udp_datagram(1, DEFAULT_MAX_PAYLOAD, assoc_config.default_peer_cid);
+        profile.encrypt = encrypted;
         if let CongestionMode::NewRenoPaced {
             initial_window_bytes,
             ..
@@ -117,8 +159,9 @@ impl QuicUdpClient {
         }
         driver.add_udp_link(LinkId(1), udp_link, peer, profile);
         let (mux_to_link_tx, link_to_mux_rx, driver_task) = driver.spawn();
-        let mux_mtu = DEFAULT_MAX_PAYLOAD
-            .saturating_sub(QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD);
+        let overhead = QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD
+            + if encrypted { AEAD_TAG_LEN } else { 0 };
+        let mux_mtu = DEFAULT_MAX_PAYLOAD.saturating_sub(overhead);
         mux.add_packet_link(mux_to_link_tx, link_to_mux_rx, mux_mtu, 10);
         Ok((
             Self {
@@ -159,6 +202,26 @@ pub type VersionPacketFuture = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Se
 /// that `quic-link` wraps in a matching QUIC long-header packet back to `peer_addr`.
 pub type VersionPacketHandler = Arc<dyn Fn(SocketAddr, Vec<u8>) -> VersionPacketFuture + Send + Sync>;
 
+/// Server-side authentication and encryption policy for [`QuicUdpListener`].
+#[derive(Clone)]
+pub struct QuicUdpServerCrypto {
+    /// Cryptographic backend provider.
+    pub provider: CryptoProvider,
+    /// Server's 33-byte compressed SEC1 P-256 public key advertised in Server `Initial`.
+    pub local_public_key: Option<[u8; PUBLIC_KEY_COMPRESSED_LEN]>,
+    /// Server's 32-byte `node_secret` used to derive per-caller `api_key`s during `Initial`
+    /// and owner static keys for pre-keyed `ShortHeader`.
+    pub node_secret: Option<[u8; 32]>,
+    /// Optional explicit 32-byte `api_key` when not deriving from `node_secret`.
+    pub send_api_key: Option<[u8; 32]>,
+    /// When `true`, non-`Initial` `ShortHeader` packets must also decrypt under static keys;
+    /// when `false`, `Initial` handshakes are still authenticated and encrypted while legacy
+    /// plaintext `ShortHeader` packets remain accepted.
+    pub require_auth: bool,
+    /// Generator supplying a fresh 32-byte random nonce per incoming `Initial` session.
+    pub random_source: Arc<dyn Fn() -> [u8; ASSOCIATION_RANDOM_LEN] + Send + Sync>,
+}
+
 const MAX_UDP_PEER_SESSIONS: usize = 64;
 const UDP_PEER_CHANNEL_CAPACITY: usize = 64;
 const UDP_REINJECT_MIN_QUIET_MS: u64 = 20;
@@ -189,9 +252,13 @@ impl UdpPeerSession {
         if self.driver_task.is_finished() || self.accept_task.is_finished() {
             return true;
         }
-        if self.active_streams.load(Ordering::Acquire) > 0
-            || self.handled_streams.load(Ordering::Acquire) == 0
-        {
+        if self.active_streams.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        if is_initial_packet(data) {
+            return self.first_pkt.as_slice() != data;
+        }
+        if self.handled_streams.load(Ordering::Acquire) == 0 {
             return false;
         }
         let Ok((hdr, hdr_len)) = ShortHeader::decode_with_expected(data, 1) else {
@@ -214,6 +281,8 @@ fn spawn_udp_peer_session<F, Fut>(
     peer: SocketAddr,
     first_pkt: Vec<u8>,
     created_at_ms: u64,
+    server_cid: ConnectionId,
+    server_crypto: Option<QuicUdpServerCrypto>,
     handle_stream: F,
 ) -> UdpPeerSession
 where
@@ -225,8 +294,44 @@ where
     let (link_to_mux_tx, link_to_mux_rx) = mpsc::channel::<Vec<u8>>(UDP_PEER_CHANNEL_CAPACITY);
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<Vec<u8>>(UDP_PEER_CHANNEL_CAPACITY);
 
-    let mux_mtu =
-        DEFAULT_MAX_PAYLOAD.saturating_sub(QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD);
+    let incoming_initial = is_initial_packet(&first_pkt);
+    let session_crypto = server_crypto.and_then(|cfg| {
+        if cfg.node_secret.is_none() && cfg.send_api_key.is_none() {
+            return None;
+        }
+        if incoming_initial {
+            Some((
+                HandshakeMode::Server,
+                AssocCryptoConfig {
+                    provider: cfg.provider,
+                    role: CryptoRole::Server,
+                    local_public_key: cfg.local_public_key,
+                    local_random: (cfg.random_source)(),
+                    send_api_key: cfg.send_api_key,
+                    node_secret: cfg.node_secret,
+                },
+            ))
+        } else if cfg.require_auth {
+            Some((
+                HandshakeMode::None,
+                AssocCryptoConfig {
+                    provider: cfg.provider,
+                    role: CryptoRole::Server,
+                    local_public_key: None,
+                    local_random: [0u8; ASSOCIATION_RANDOM_LEN],
+                    send_api_key: cfg.send_api_key,
+                    node_secret: cfg.node_secret,
+                },
+            ))
+        } else {
+            None
+        }
+    });
+    let encrypted = session_crypto.is_some();
+
+    let overhead = QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD
+        + if encrypted { AEAD_TAG_LEN } else { 0 };
+    let mux_mtu = DEFAULT_MAX_PAYLOAD.saturating_sub(overhead);
     mux.add_packet_link(mux_to_link_tx, link_to_mux_rx, mux_mtu, 10);
 
     let active_streams = Arc::new(AtomicUsize::new(0));
@@ -237,14 +342,24 @@ where
     let driver_task = tokio::spawn(async move {
         let pool = XipLazyPool::with_default_geometry(256);
         let cid = ConnectionId::new(1).expect("non-zero CID");
+        let (handshake_mode, crypto_cfg) = match session_crypto {
+            Some((mode, cfg)) => (mode, Some(cfg)),
+            None => (HandshakeMode::None, None),
+        };
         let assoc_config = AssocConfig {
-            local_cid: None,
+            local_cid: if handshake_mode == HandshakeMode::Server {
+                Some(server_cid)
+            } else {
+                None
+            },
             default_peer_cid: cid,
+            handshake_mode,
             ..AssocConfig::default()
         };
         let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(assoc_config);
         let link_id = LinkId(1);
         let mut profile = LinkProfile::udp_datagram(1, DEFAULT_MAX_PAYLOAD, cid);
+        profile.encrypt = encrypted;
         if let CongestionMode::NewRenoPaced {
             initial_window_bytes,
             ..
@@ -256,6 +371,12 @@ where
             };
         }
         assoc.upsert_link(link_id, profile);
+        if let Some(cfg) = crypto_cfg {
+            if let Err(err) = assoc.set_crypto_config(cfg) {
+                tracing::warn!(peer = %peer, error = ?err, "failed to set server AssocCryptoConfig");
+                return;
+            }
+        }
         let mut pending_mux_frames: VecDeque<Vec<u8>> = VecDeque::new();
 
         loop {
@@ -399,6 +520,7 @@ where
 pub struct QuicUdpListener {
     udp_link: TokioUdpLink,
     version_handlers: HashMap<u32, VersionPacketHandler>,
+    server_crypto: Option<QuicUdpServerCrypto>,
 }
 
 impl QuicUdpListener {
@@ -408,6 +530,7 @@ impl QuicUdpListener {
         Ok(Self {
             udp_link,
             version_handlers: HashMap::new(),
+            server_crypto: None,
         })
     }
 
@@ -418,6 +541,7 @@ impl QuicUdpListener {
             Ok(udp_link) => Ok(Self {
                 udp_link,
                 version_handlers: HashMap::new(),
+                server_crypto: None,
             }),
             Err(err) => {
                 let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
@@ -430,6 +554,7 @@ impl QuicUdpListener {
                 Ok(Self {
                     udp_link,
                     version_handlers: HashMap::new(),
+                    server_crypto: None,
                 })
             }
         }
@@ -441,7 +566,14 @@ impl QuicUdpListener {
         Ok(Self {
             udp_link,
             version_handlers: HashMap::new(),
+            server_crypto: None,
         })
+    }
+
+    /// Configure server-side QUIC authentication and packet encryption.
+    pub fn with_crypto(mut self, crypto: QuicUdpServerCrypto) -> Self {
+        self.server_crypto = Some(crypto);
+        self
     }
 
     /// Local bound socket address.
@@ -475,8 +607,10 @@ impl QuicUdpListener {
     {
         let udp_link = self.udp_link;
         let version_handlers = self.version_handlers;
+        let server_crypto = self.server_crypto;
         let mut buf = vec![0_u8; DEFAULT_MAX_PAYLOAD + 64];
         let mut peers: HashMap<SocketAddr, UdpPeerSession> = HashMap::new();
+        let mut next_server_cid: u64 = 2;
         let started = Instant::now();
 
         loop {
@@ -540,11 +674,19 @@ impl QuicUdpListener {
                         peers.remove(&evict_addr);
                     }
                 }
+                let server_cid = ConnectionId::new(next_server_cid).expect("non-zero server CID");
+                next_server_cid = if next_server_cid >= 0x7f {
+                    2
+                } else {
+                    next_server_cid + 1
+                };
                 let session = spawn_udp_peer_session(
                     udp_link.clone(),
                     from,
                     data.to_vec(),
                     now_ms,
+                    server_cid,
+                    server_crypto.clone(),
                     handle_stream.clone(),
                 );
                 peers.insert(from, session);
@@ -625,6 +767,138 @@ mod tests {
         .unwrap();
         assert_eq!(reply, b"ack:ping-dgram");
         assert_eq!(version_hits.load(Ordering::Acquire), 1);
+
+        server_task.abort();
+    }
+
+    #[cfg(feature = "rust-crypto")]
+    #[tokio::test]
+    async fn quic_udp_encrypted_initial_handshake_and_wrong_key_rejection() {
+        let control_secret = b"ssh-mesh-test-control-root-secret-32b";
+        let server_pub = [0x03u8; PUBLIC_KEY_COMPRESSED_LEN];
+        let client_pub = [0x02u8; PUBLIC_KEY_COMPRESSED_LEN];
+        let node_secret = quic_base::derive_device_secret(control_secret, &server_pub).unwrap();
+        let client_api_key = quic_base::derive_peer_api_key(&node_secret, &client_pub).unwrap();
+
+        let seq = Arc::new(AtomicU64::new(1));
+        let seq_cb = seq.clone();
+        let listener = QuicUdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap()
+            .with_crypto(QuicUdpServerCrypto {
+                provider: CryptoProvider::rust_crypto(),
+                local_public_key: Some(server_pub),
+                node_secret: Some(node_secret),
+                send_api_key: None,
+                require_auth: true,
+                random_source: Arc::new(move || {
+                    let n = seq_cb.fetch_add(1, Ordering::Relaxed);
+                    let mut out = [0xA5u8; ASSOCIATION_RANDOM_LEN];
+                    out[..8].copy_from_slice(&n.to_be_bytes());
+                    out
+                }),
+            });
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server_task = tokio::spawn(listener.serve_streams(|mut stream, _peer| async move {
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            stream.write_all(b"enc:").await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }));
+
+        // 1. Authenticated RFC 9000 Initial handshake + encrypted ShortHeader round-trip.
+        let (client, _acceptor) = QuicUdpClient::connect_encrypted(
+            &addr,
+            AssocCryptoConfig {
+                provider: CryptoProvider::rust_crypto(),
+                role: CryptoRole::Client,
+                local_public_key: Some(client_pub),
+                local_random: [0x11u8; ASSOCIATION_RANDOM_LEN],
+                send_api_key: Some(client_api_key),
+                node_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut stream = client.open_owned_stream().await.unwrap();
+        stream.write_all(b"hello-authenticated-quic").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut echoed))
+            .await
+            .expect("authenticated stream response")
+            .unwrap();
+        assert_eq!(echoed, b"enc:hello-authenticated-quic");
+
+        // 2. Pre-keyed encrypted ShortHeader (HandshakeMode::None, empty caller pubkey).
+        let owner_api_key = quic_base::derive_peer_api_key(&node_secret, &[]).unwrap();
+        let (prekey_client, _acceptor) = QuicUdpClient::connect_encrypted(
+            &addr,
+            AssocCryptoConfig {
+                provider: CryptoProvider::rust_crypto(),
+                role: CryptoRole::Client,
+                local_public_key: None,
+                local_random: [0u8; ASSOCIATION_RANDOM_LEN],
+                send_api_key: Some(owner_api_key),
+                node_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut pk_stream = prekey_client.open_owned_stream().await.unwrap();
+        pk_stream.write_all(b"hello-prekeyed").await.unwrap();
+        pk_stream.shutdown().await.unwrap();
+        let mut pk_echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), pk_stream.read_to_end(&mut pk_echoed))
+            .await
+            .expect("prekeyed stream response")
+            .unwrap();
+        assert_eq!(pk_echoed, b"enc:hello-prekeyed");
+
+        // 3. Wrong API key must be rejected (no response delivered).
+        let mut wrong_key = client_api_key;
+        wrong_key[0] ^= 0xff;
+        let (bad_client, _acceptor) = QuicUdpClient::connect_encrypted(
+            &addr,
+            AssocCryptoConfig {
+                provider: CryptoProvider::rust_crypto(),
+                role: CryptoRole::Client,
+                local_public_key: Some(client_pub),
+                local_random: [0x22u8; ASSOCIATION_RANDOM_LEN],
+                send_api_key: Some(wrong_key),
+                node_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut bad_stream = bad_client.open_owned_stream().await.unwrap();
+        bad_stream.write_all(b"must-fail").await.unwrap();
+        bad_stream.shutdown().await.unwrap();
+        let mut bad_echo = Vec::new();
+        let bad_res = tokio::time::timeout(
+            Duration::from_millis(250),
+            bad_stream.read_to_end(&mut bad_echo),
+        )
+        .await;
+        assert!(bad_res.is_err(), "wrong key should not receive a reply");
+
+        // 4. Plaintext client must also be rejected when require_auth=true.
+        let (plain_client, _acceptor) = QuicUdpClient::connect(&addr).await.unwrap();
+        let mut plain_stream = plain_client.open_owned_stream().await.unwrap();
+        plain_stream.write_all(b"plaintext-must-fail").await.unwrap();
+        plain_stream.shutdown().await.unwrap();
+        let mut plain_echo = Vec::new();
+        let plain_res = tokio::time::timeout(
+            Duration::from_millis(250),
+            plain_stream.read_to_end(&mut plain_echo),
+        )
+        .await;
+        assert!(
+            plain_res.is_err(),
+            "plaintext client should be rejected when require_auth=true"
+        );
 
         server_task.abort();
     }

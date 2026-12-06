@@ -158,6 +158,7 @@ pub use quic_base::{
 };
 
 pub mod assoc;
+pub mod circuit;
 pub mod congestion;
 pub mod datagram;
 #[cfg(feature = "mux")]
@@ -197,6 +198,11 @@ pub use sack::{AckProcessOutcome, LinkRetransmitCandidate, MultiLinkSackLedger};
 pub use transport_path::{
     EgressPolicy, PacketPath, PathBindingTable, PeerPathHandle, TransportId, TransportMask,
 };
+pub use circuit::{CIRCUIT_MAX_PACKET_SIZE, ViaParseError, ViaSpec, circuit_cid_len};
+#[cfg(feature = "mux")]
+pub use circuit::{QuicCircuitClient, QuicCircuitStream};
+#[cfg(feature = "tokio")]
+pub use circuit::{exchange_circuit_datagram, send_circuit_datagram};
 #[cfg(feature = "tokio")]
 pub use tokio_driver::{TokioAssocDriver, TokioLinkIngress};
 #[cfg(feature = "tokio")]

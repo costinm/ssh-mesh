@@ -7,7 +7,7 @@ publish = false
 [features]
 default = []
 std = ["tokio"]
-tokio = ["dep:tokio", "dep:quic-mux", "quic-mux/tokio"]
+tokio = ["dep:tokio", "dep:quic-mux", "quic-mux/tokio", "mesh-api/alloc"]
 
 [dependencies]
 mesh-api = { path = "../mesh-api", default-features = false }
