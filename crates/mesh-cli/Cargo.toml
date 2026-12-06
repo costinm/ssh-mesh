@@ -7,6 +7,10 @@ edition = "2024"
 name = "mesh"
 path = "src/main.rs"
 
+[[bin]]
+name = "mesh-schema"
+path = "src/mesh_schema.rs"
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }

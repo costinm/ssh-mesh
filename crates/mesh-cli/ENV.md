@@ -4,8 +4,7 @@
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `MESH_DEST_FORMAT` | `auto` | Encoding override. `auto` uses tagged-CBOR for a `.cbor` seqpacket endpoint and JSON-RPC for other current RPC endpoints. Catalog presence does not select the transport or encoding. `cbor` requires numeric tags; `mux` is a transport selector and is rejected here. |
-| `MESH_TOOLS` | unset | Exact `tools.json` override for numeric tags, documentation, and named field mapping. Failure to load an explicit override is an error. |
-| `MESH_SCHEMA_DIR` | unset | Common schema root. For logical service `S`, `mesh` checks all `.json` files under `$MESH_SCHEMA_DIR/S/` before installed package locations. |
+| `MESH_SCHEMA_DIR` | `$HOME/var/schemas:/var/schemas` | Colon-separated schema cache root override. For logical service `S`, `mesh` resolves `<root>/S/<highest_version>/` (`api.cbor` preferred over `api.json`/`tools.json`). |
 | `MESH_SERVICE_DIR` | unset | Common mesh service TOML file, or directory containing `<service>.toml`. A bare service name resolves its `[Mesh].Address` or standard mesh socket from this definition. |
 | `MESH_SSH_COMMAND` | `/usr/bin/ssh` | Real OpenSSH binary used for an unresolved bare host. This avoids recursion when `mesh` is symlinked as `ssh`. |
 
@@ -34,15 +33,13 @@ The same rule applies to every runtime directory. Longer names such as
 `service1.example.host.example` are reserved for remote
 namespace routing and are not treated as local sockets.
 
-`mesh FQDN help` is local discovery. It checks `MESH_TOOLS`, then
-`MESH_SCHEMA_DIR/FQDN/` (files and the highest numeric `VERSION/`
-subdirectory), `$HOME/.cache/schemas/FQDN/` (same), the numeric
-`VERSION/` directories under `/opt/PACKAGE/etc/schemas/FQDN/` and
-`$HOME/opt/PACKAGE/etc/schemas/FQDN/` for every installed package (highest
-version wins), the direct-file locations `/opt/FQDN/etc/schemas/`,
-`$HOME/opt/FQDN/etc/schemas/`, and `$HOME/etc/schemas/`. It does not connect
-to, activate, or query the service. `mesh FQDN help COMMAND` prints the
-complete static descriptor for one command.
+`mesh FQDN help` is local discovery. It searches `MESH_SCHEMA_DIR` (if set),
+otherwise `$HOME/var/schemas` then `/var/schemas`, resolving
+`<root>/FQDN/<highest_version>/` (`api.cbor` preferred, or `api.json`/`tools.json`).
+On cache miss, `mesh-schema get` consults `<root>/config.toml` to import from
+passive package directories, discovery servers, or mapped Git repositories. `mesh`
+does not connect to, activate, or query the service for `help`. `mesh FQDN help COMMAND`
+prints the complete static descriptor for one command.
 
 `mesh` is intentionally not an interactive text gateway. Use an explicit
 command for typed tagged-CBOR RPC; use `dmesh-cli` for UART/device interaction
