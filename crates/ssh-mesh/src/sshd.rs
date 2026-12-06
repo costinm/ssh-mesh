@@ -138,6 +138,60 @@ struct MeshInitTerminal {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mesh_init_request_encodes_stop_with_generated_ids() {
+        use mesh::tagged::NameOrTag;
+
+        let with_signal = mesh_init_request_to_tagged_record(&mesh::protocol::Request::Stop {
+            name: "lmesh".to_owned(),
+            signal: Some(15),
+        })
+        .unwrap()
+        .expect("stop should encode to tagged record");
+        assert_eq!(
+            with_signal.component,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+        );
+        assert_eq!(
+            with_signal.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+        );
+        assert_eq!(
+            with_signal
+                .env
+                .get(&NameOrTag::Tag(mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
+            Some(&serde_json::json!("lmesh"))
+        );
+        assert_eq!(
+            with_signal.env.get(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
+            )),
+            Some(&serde_json::json!(15))
+        );
+
+        let without_signal = mesh_init_request_to_tagged_record(&mesh::protocol::Request::Stop {
+            name: "lmesh".to_owned(),
+            signal: None,
+        })
+        .unwrap()
+        .expect("stop without signal should encode to tagged record");
+        assert_eq!(
+            without_signal.method,
+            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+        );
+        assert_eq!(
+            without_signal
+                .env
+                .get(&NameOrTag::Tag(mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
+            Some(&serde_json::json!("lmesh"))
+        );
+        assert!(
+            !without_signal.env.contains_key(&NameOrTag::Tag(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
+            ))
+        );
+    }
+
     #[tokio::test]
     async fn bracketed_ipv6_cannot_bypass_shared_route_policy() {
         use crate::router::{RouteEntry, RouteMatch, RoutePolicy, RouteSource, RouteTarget};
@@ -1353,7 +1407,7 @@ pub(crate) async fn mesh_init_request(
     mesh_init_request_on_socket(&mesh_init_socket_path(), request).await
 }
 
-async fn mesh_init_request_on_socket(
+pub(crate) async fn mesh_init_request_on_socket(
     socket_path: &str,
     request: &mesh::protocol::Request,
 ) -> Result<(), anyhow::Error> {
@@ -1403,6 +1457,19 @@ fn mesh_init_request_to_tagged_record(
                 ));
             }
             (mesh_api::mesh_init_ids::METHOD_MESH_INIT_START, fields)
+        }
+        mesh::protocol::Request::Stop { name, signal } => {
+            let mut fields = vec![(
+                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME,
+                serde_json::json!(name),
+            )];
+            if let Some(signal) = signal {
+                fields.push((
+                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL,
+                    serde_json::json!(signal),
+                ));
+            }
+            (mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP, fields)
         }
         mesh::protocol::Request::PrepareActivation { name, context } => (
             mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION,
@@ -1889,6 +1956,20 @@ impl server::Handler for SshHandler {
             }
 
             if user_part.is_some() {
+                if !crate::hooks::check_ssh_auth_hook(
+                    &self.server.hooks,
+                    &user_str,
+                    "none",
+                    None,
+                    None,
+                )
+                .await
+                {
+                    return Ok(server::Auth::Reject {
+                        proceed_with_methods: None,
+                        partial_success: false,
+                    });
+                }
                 self.user = user_str.clone();
                 self.authenticated_with_certificate = false;
                 self.cert_user = None;
@@ -1991,6 +2072,31 @@ impl server::Handler for SshHandler {
             match auth_result {
                 Ok(auth_res) => {
                     if let server::Auth::Accept = auth_res.status {
+                        let method_name = if is_certificate {
+                            "certificate"
+                        } else {
+                            "publickey"
+                        };
+                        let principals: Vec<String> = if is_certificate && !auth_res.user.is_empty()
+                        {
+                            vec![auth_res.user.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        if !crate::hooks::check_ssh_auth_hook(
+                            &self.server.hooks,
+                            &user_str,
+                            method_name,
+                            Some(&keyfp),
+                            is_certificate.then_some(principals.as_slice()),
+                        )
+                        .await
+                        {
+                            return Ok(server::Auth::Reject {
+                                proceed_with_methods: None,
+                                partial_success: false,
+                            });
+                        }
                         // B15: Apply identity only after auth is confirmed.
                         self.user = user_str.clone();
                         let mut clients = connected_clients.lock().await;
@@ -2085,6 +2191,25 @@ impl server::Handler for SshHandler {
             match auth_result {
                 Ok(auth_res) => {
                     if let server::Auth::Accept = auth_res.status {
+                        let principals: Vec<String> = if !auth_res.user.is_empty() {
+                            vec![auth_res.user.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        if !crate::hooks::check_ssh_auth_hook(
+                            &self.server.hooks,
+                            &user_str,
+                            "certificate",
+                            None,
+                            Some(principals.as_slice()),
+                        )
+                        .await
+                        {
+                            return Ok(server::Auth::Reject {
+                                proceed_with_methods: None,
+                                partial_success: false,
+                            });
+                        }
                         // B15: Apply identity only after auth is confirmed.
                         self.user = user_str.clone();
                         let mut clients = connected_clients.lock().await;
@@ -2213,6 +2338,22 @@ impl server::Handler for SshHandler {
         let channel = channel;
 
         async move {
+            if !crate::hooks::check_ssh_channel_open_hook(
+                &me.server.hooks,
+                &me.user,
+                &host,
+                port,
+                &originator_ip,
+                originator_port,
+            )
+            .await
+            {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+
             // UDS support: the host field carries the socket path.
             if port == UDS_FORWARD_PORT {
                 return me.connect_uds(channel, &host, reply, session_handle).await;
@@ -2474,6 +2615,22 @@ impl server::Handler for SshHandler {
         let handle = session.handle();
 
         async move {
+            if !crate::hooks::check_ssh_channel_open_hook(
+                &me.server.hooks,
+                &me.user,
+                &socket_path,
+                0,
+                "",
+                0,
+            )
+            .await
+            {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+
             if let Some(route) = me.matching_ssh_route(None) {
                 let channel_id = channel.id();
                 let context = me.activation_context(None);
@@ -3146,8 +3303,28 @@ impl server::Handler for SshHandler {
         };
         let context = self.activation_context(Some(command.clone()));
         let server = self.server.clone();
+        let hook_user = self.user.clone();
+        let hook_route = route.as_ref().map(|r| r.name.clone());
 
         async move {
+            if let Some(reason) = crate::hooks::check_ssh_exec_hook(
+                &server.hooks,
+                &hook_user,
+                Some(&command),
+                false,
+                hook_route.as_deref(),
+            )
+            .await
+            {
+                let _ = session_handle
+                    .extended_data(channel, 1, Bytes::from(format!("{reason}\n")))
+                    .await;
+                let _ = session_handle.exit_status_request(channel, 126).await;
+                let _ = session_handle.eof(channel).await;
+                let _ = session_handle.close(channel).await;
+                return Ok(());
+            }
+
             if let Some(future) = local_future {
                 return future.await;
             }
@@ -3209,10 +3386,30 @@ impl server::Handler for SshHandler {
         };
         let context = self.activation_context(None);
         let server = self.server.clone();
+        let hook_user = self.user.clone();
+        let hook_route = route.as_ref().map(|r| r.name.clone());
         let channel_writers = self.channel_writers.clone();
         let sessions = self.sessions.clone();
 
         async move {
+            if let Some(reason) = crate::hooks::check_ssh_exec_hook(
+                &server.hooks,
+                &hook_user,
+                None,
+                true,
+                hook_route.as_deref(),
+            )
+            .await
+            {
+                let _ = session_handle
+                    .extended_data(channel, 1, Bytes::from(format!("{reason}\n")))
+                    .await;
+                let _ = session_handle.exit_status_request(channel, 126).await;
+                let _ = session_handle.eof(channel).await;
+                let _ = session_handle.close(channel).await;
+                return Ok(());
+            }
+
             if let Some(future) = local_future {
                 return future.await;
             }

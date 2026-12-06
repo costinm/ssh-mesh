@@ -126,16 +126,42 @@ async fn proxy(State(state): State<Arc<ProxyState>>, request: Request) -> Respon
     let authority = request
         .uri()
         .authority()
-        .map(|a| a.as_str())
-        .or_else(|| request.headers().get(header::HOST)?.to_str().ok());
-    let destination = authority.and_then(Destination::from_authority);
-    let route = destination.map(|destination| {
-        state.router.check(&StreamRequest {
-            destination,
-            caller: caller(&request),
-            header: crate::http_ingress::header_record(&request),
-        })
-    });
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            request
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        });
+    let caller_info = caller(&request);
+    if let Some(resp) = crate::hooks::fire_http_request_hook(
+        &state.router.hooks,
+        authority.as_deref(),
+        request.uri().path(),
+        request.method().as_str(),
+        caller_info.identity.as_deref(),
+        request.uri().scheme_str().unwrap_or("https"),
+        None,
+    )
+    .await
+    {
+        return resp;
+    }
+    let destination = authority.as_deref().and_then(Destination::from_authority);
+    let route = match destination {
+        Some(destination) => Some(
+            state
+                .router
+                .check_async(&StreamRequest {
+                    destination,
+                    caller: caller_info,
+                    header: crate::http_ingress::header_record(&request),
+                })
+                .await,
+        ),
+        None => None,
+    };
     let entry = match route {
         Some(Ok(entry)) => entry,
         Some(Err(RouteError::Denied)) => return StatusCode::FORBIDDEN.into_response(),
@@ -198,6 +224,7 @@ mod tests {
                 local_names: vec![],
             }),
             activator: None,
+            hooks: Arc::new(mesh::hooks::HookRegistry::new(crate::hooks::SSH_MESH_TRIGGERS)),
         });
         configure(&router, hosts)?;
         Ok(routes(router, fallback))
@@ -237,6 +264,7 @@ mod tests {
                     local_names: vec![],
                 }),
                 activator: None,
+                hooks: Arc::new(mesh::hooks::HookRegistry::new(crate::hooks::SSH_MESH_TRIGGERS)),
             }),
             fallback: Router::new().fallback(|| async { "fallback" }),
         };

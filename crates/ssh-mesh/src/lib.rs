@@ -26,8 +26,11 @@ pub mod api;
 pub mod auth;
 pub mod certs;
 pub mod config_provider;
+pub mod discovery;
+pub mod files;
 pub mod generic_proxy;
 pub mod handlers;
+pub mod hooks;
 pub mod http_ingress;
 pub mod http_proxy;
 pub mod httpauth;
@@ -35,6 +38,8 @@ pub mod jsonl_proxy;
 pub mod mcp_proxy;
 pub mod mesh_rest;
 pub mod mux;
+pub mod peers;
+pub mod quic;
 pub mod route_ssh;
 pub mod router;
 pub mod sshc;
@@ -332,6 +337,60 @@ pub struct MeshNodeConfig {
     /// Routes use HTTPS listener authentication with per-host overrides; port 80 never proxies.
     #[serde(default)]
     pub http_proxies: HashMap<String, String>,
+
+    /// Optional UDP port for incoming QUIC-over-UDP (`quic-mux`/`quic-link` and
+    /// `0x444d_0002` CBOR datagram) listeners. Activated `quic`/`mesh-quic` UDP
+    /// file descriptors and `SSH_MESH_QUIC_PORT` take precedence when present.
+    #[serde(default)]
+    pub quic_port: Option<u16>,
+
+    /// Optional TCP port for incoming `quic-mux` over TCP (`qmux://HOST[:5229]`)
+    /// listeners. Activated `qmux`/`mesh-qmux` TCP listeners and `SSH_MESH_QMUX_PORT`
+    /// take precedence when present.
+    #[serde(default)]
+    pub qmux_port: Option<u16>,
+
+    /// Optional Unix-domain socket path for incoming `quic-mux` over UDS
+    /// (`qmux:///path` / `mux+unix:///path`) listeners. Activated `qmux`/`mesh-qmux`
+    /// UDS listeners and `SSH_MESH_QMUX_SOCKET` take precedence when present.
+    #[serde(default)]
+    pub qmux_socket: Option<PathBuf>,
+
+    /// Reject unauthenticated plaintext `ShortHeader` QUIC packets on the UDP listener
+    /// (`SSH_MESH_QUIC_REQUIRE_AUTH=1` also enables this). `Initial` handshakes are always
+    /// authenticated against this node's derived `node_secret`.
+    #[serde(default)]
+    pub quic_require_auth: bool,
+
+    /// Optional explicit 32-byte hex QUIC control root secret overriding `MasterSecret` PRF.
+    #[serde(default)]
+    pub quic_control_secret: Option<String>,
+
+    /// Optional explicit 32-byte hex QUIC node secret overriding derivation from control root.
+    #[serde(default)]
+    pub quic_node_secret: Option<String>,
+
+    /// Static peer definitions (merged with on-disk `peer_dirs` and discovery records).
+    #[serde(default)]
+    pub peers: Vec<peers::PeerConfig>,
+
+    /// Explicit directories scanned for peer records (`<id>/device.toml`, `*.toml`, `*.json`).
+    /// When empty, defaults to `<base_dir>/peers`, `<config_dir>/peers`, and standard user
+    /// config/discovery directories (`SSH_MESH_PEERS_DIR` overrides).
+    #[serde(default)]
+    pub peer_dirs: Vec<PathBuf>,
+
+    /// Control-plane discovery server and local peer database settings.
+    #[serde(default)]
+    pub discovery: discovery::DiscoveryConfig,
+
+    /// Generic versioned file store (`files`, component 15) settings.
+    #[serde(default)]
+    pub files: files::FilesConfig,
+
+    /// CEL trigger chains attached to node routing, HTTP ingress, and SSH policy hooks.
+    #[serde(default)]
+    pub triggers: Vec<mesh::hooks::TriggerConfig>,
 }
 
 pub trait MeshListener: Send + Sync {
@@ -370,6 +429,14 @@ pub struct MeshNode {
     pub server_handle:
         Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), anyhow::Error>>>>>,
     pub listeners: Arc<tokio::sync::Mutex<Vec<Arc<dyn MeshListener>>>>,
+    /// Shared asynchronous CEL hook registry for SSH, HTTP, and router events.
+    pub hooks: Arc<mesh::hooks::HookRegistry>,
+    /// Peer catalog, destination resolver, and QUIC credential derivation owned by `ssh-mesh`.
+    pub peers: Arc<peers::PeerRegistry>,
+    /// Local verified peer discovery database backed by `<files_root>/discovery/`.
+    pub discovery: Arc<discovery::DiscoveryInventory>,
+    /// Generic versioned file store and sync service (`files`, component 15).
+    pub files: Arc<files::FileStore>,
 }
 
 /// Information about a connected client
@@ -429,14 +496,14 @@ impl MeshNode {
         }
     }
 
-    /// Create a new MeshNode instance.
+    /// Create a new MeshNode instance, returning any invalid configuration or trigger error.
     ///
     /// # Arguments
     /// * `base_dir` - Optional base directory containing the .ssh subdirectory.
     ///   Defaults to cfg.base_dir, then current directory.
     /// * `cfg` - Optional configuration. If not provided, loads from
     ///   `mesh.yaml` or `mesh.json` in `base_dir`.
-    pub fn new(base_dir: Option<PathBuf>, cfg: Option<MeshNodeConfig>) -> Self {
+    pub fn try_new(base_dir: Option<PathBuf>, cfg: Option<MeshNodeConfig>) -> anyhow::Result<Self> {
         // Resolve base_dir: explicit arg > cfg.base_dir > cwd
         let effective_base_dir = base_dir
             .clone()
@@ -590,18 +657,74 @@ impl MeshNode {
         );
 
         let mesh_services = mesh_rest::MeshServiceRegistry::default();
+        let connected_clients = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let table = Arc::new(router::RouteTable::new());
+        let hooks = hooks::try_build_node_hooks(
+            table.clone(),
+            connected_clients.clone(),
+            mesh_services.clone(),
+            &cfg.triggers,
+        )?;
         let (_, _, cert_dir) = certs::acme_paths(cfg.acme_home.as_deref(), cfg.cert_dir.as_deref());
         let router = Arc::new(router::Router {
-            table: Arc::new(router::RouteTable::new()),
-            client: Arc::new(mesh::route::TcpClient),
+            table,
+            client: Arc::new(router::MultiTrailClient),
             locator: Arc::new(router::ConventionLocator {
                 services: mesh_services.clone(),
                 local_names: certs::cert_dir_names(&cert_dir),
             }),
             activator: Some(Arc::new(router::MeshInitActivator)),
+            hooks: hooks.clone(),
         });
 
-        MeshNode {
+        let config_dir = cfg
+            .config_dir
+            .clone()
+            .or_else(|| std::env::var("SSH_MESH_CONFIG").ok().map(PathBuf::from))
+            .unwrap_or_else(|| mesh::paths::AppPaths::for_accessible_app("ssh-mesh").etc);
+        let master_secret = match crate::auth::MasterSecret::load_or_generate(&base_dir) {
+            Ok(secret) => secret,
+            Err(err) => {
+                error!(
+                    "Failed to load or generate master secret in {}: {}; using ephemeral in-memory secret",
+                    base_dir.display(),
+                    err
+                );
+                let mut bytes = [0u8; 32];
+                let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+                crate::auth::MasterSecret::from_bytes(bytes)
+            }
+        };
+        let quic_require_auth = cfg.quic_require_auth
+            || matches!(
+                std::env::var("SSH_MESH_QUIC_REQUIRE_AUTH").ok().as_deref(),
+                Some("1" | "true" | "yes")
+            );
+        let quic_identity = peers::NodeQuicIdentity::new(
+            &keys,
+            &master_secret,
+            cfg.quic_control_secret.as_deref(),
+            cfg.quic_node_secret.as_deref(),
+            quic_require_auth,
+        )?;
+        let files = Arc::new(files::FileStore::new_in_base(&cfg.files, &base_dir));
+        let default_discovery_dir = files.root_dir().join("discovery");
+        let discovery = Arc::new(discovery::DiscoveryInventory::new_in_dir(
+            cfg.discovery.clone(),
+            &default_discovery_dir,
+        ));
+        let peers = Arc::new(
+            peers::PeerRegistry::new(
+                quic_identity,
+                cfg.peers.clone(),
+                cfg.peer_dirs.clone(),
+                &base_dir,
+                &config_dir,
+            )
+            .with_discovery(discovery.clone()),
+        );
+
+        Ok(MeshNode {
             cfg,
             router,
             mesh_services,
@@ -611,12 +734,26 @@ impl MeshNode {
             authorized_keys: Arc::new(authorized_keys_vec),
             ca_keys: Arc::new(ca_keys_vec),
             active_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            connected_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            connected_clients,
             route_client_manager,
             route_connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             server_handle: Arc::new(std::sync::Mutex::new(None)),
             listeners: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+            hooks,
+            peers,
+            discovery,
+            files,
+        })
+    }
+
+    /// Create a new MeshNode instance, panicking on invalid configuration.
+    pub fn new(base_dir: Option<PathBuf>, cfg: Option<MeshNodeConfig>) -> Self {
+        Self::try_new(base_dir, cfg).expect("failed to initialize MeshNode")
+    }
+
+    /// Validate and atomically reload runtime trigger chains for this node.
+    pub fn try_reload_triggers(&self, triggers: &[mesh::hooks::TriggerConfig]) -> anyhow::Result<()> {
+        self.hooks.load_configs(triggers)
     }
 
     pub fn add_listener(&self, listener: Arc<dyn MeshListener>) {

@@ -66,6 +66,29 @@ pub async fn handle(router: Arc<Router>, caller: Caller, req: Request<Body>) -> 
     if req.method() != Method::POST && req.method() != Method::CONNECT {
         return (StatusCode::METHOD_NOT_ALLOWED, "use POST or CONNECT").into_response();
     }
+    let host_label = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            req.headers()
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        });
+    if let Some(resp) = crate::hooks::fire_http_request_hook(
+        &router.hooks,
+        host_label.as_deref(),
+        req.uri().path(),
+        req.method().as_str(),
+        caller.identity.as_deref(),
+        req.uri().scheme_str().unwrap_or("http"),
+        None,
+    )
+    .await
+    {
+        return resp;
+    }
     let Some(destination) = destination(&req) else {
         return (StatusCode::BAD_REQUEST, "missing or invalid authority").into_response();
     };
@@ -74,7 +97,7 @@ pub async fn handle(router: Arc<Router>, caller: Caller, req: Request<Body>) -> 
         caller,
         header: header_record(&req),
     };
-    if let Err(e) = router.check(&request) {
+    if let Err(e) = router.check_async(&request).await {
         return match e {
             RouteError::NoRoute => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
             RouteError::Denied => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
@@ -154,6 +177,7 @@ mod tests {
                 local_names: vec![],
             }),
             activator: None,
+            hooks: Arc::new(mesh::hooks::HookRegistry::new(crate::hooks::SSH_MESH_TRIGGERS)),
         })
     }
 

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(feature = "ws")]
 use ws::WSServer;
@@ -85,7 +85,7 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     // Create MeshNode instance
-    let ssh_server = Arc::new(MeshNode::new(Some(base_dir.clone()), Some(cfg)));
+    let ssh_server = Arc::new(MeshNode::try_new(Some(base_dir.clone()), Some(cfg))?);
 
     if env::var("SSH_MESH_TRUSTED_STDIO")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -148,7 +148,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     ssh_mesh::http_proxy::configure(&ssh_server.router, &ssh_server.cfg.http_proxies)?;
 
-    // Mesh services reached over a CBOR seqpacket socket (lmesh): SSH_MESH_MESH_SERVICES.
+    // External mesh services configured via SSH_MESH_MESH_SERVICES (catalog=target,...).
     for (catalog, result) in app_state.mesh_services().register_from_env() {
         match result {
             Ok(components) => info!("HTTP serves {catalog} components {components:?}"),
@@ -296,7 +296,11 @@ async fn main() -> Result<(), anyhow::Error> {
     )?;
     start_acme_https_listener(&base_dir, &["https"], certificates.clone(), https_app)?;
     start_admin_listener_if_present(auth_admin.apply(app.clone()))?;
-    start_jsonl_listener_if_present(app_state.ssh_client_manager.clone(), certificates)?;
+    start_jsonl_listener_if_present(
+        ssh_server.clone(),
+        app_state.ssh_client_manager.clone(),
+        certificates,
+    )?;
 
     if let Some(listener) =
         take_named_or_next_unix_listener(&["ssh-uds", "trusted-ssh-uds"], "trusted SSH UDS")?
@@ -336,6 +340,9 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         });
     }
+
+    start_quic_listener_if_present(&ssh_server)?;
+    start_qmux_listeners_if_present(&ssh_server)?;
 
     // Check for command line arguments (excluding $0)
     let args: Vec<String> = env::args().collect();
@@ -465,6 +472,44 @@ fn take_named_or_next_vsock_listener(
     Ok(None)
 }
 
+fn start_quic_listener_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyhow::Result<()> {
+    for name in ["quic", "mesh-quic"] {
+        if let Some(socket) = ssh_mesh::quic::take_activated_udp_socket_by_name(name)
+            .map_err(|e| anyhow::anyhow!("activated UDP socket '{}' error: {}", name, e))?
+        {
+            let listener = quic_link::mux::QuicUdpListener::from_std(socket)?;
+            ssh_mesh::quic::spawn_quic_listener((**ssh_server).clone(), listener);
+            return Ok(());
+        }
+    }
+    if !has_activated_listener_names()
+        && let Some(socket) = ssh_mesh::quic::take_activated_udp_socket()
+            .map_err(|e| anyhow::anyhow!("activated QUIC UDP socket error: {}", e))?
+    {
+        let listener = quic_link::mux::QuicUdpListener::from_std(socket)?;
+        ssh_mesh::quic::spawn_quic_listener((**ssh_server).clone(), listener);
+        return Ok(());
+    }
+    let configured_port = ssh_server.cfg.quic_port.or_else(|| {
+        env::var("SSH_MESH_QUIC_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&port| port != 0)
+    });
+    if let Some(port) = configured_port {
+        let node = (**ssh_server).clone();
+        tokio::spawn(async move {
+            match quic_link::mux::QuicUdpListener::bind_wildcard(port).await {
+                Ok(listener) => {
+                    ssh_mesh::quic::spawn_quic_listener(node, listener);
+                }
+                Err(e) => log::error!("QUIC UDP listener bind on port {} failed: {}", port, e),
+            }
+        });
+    }
+    Ok(())
+}
+
 fn has_activated_listener_names() -> bool {
     !mesh::server::activated_listener_names().is_empty()
 }
@@ -576,13 +621,15 @@ fn start_admin_listener_if_present(app: axum::Router) -> anyhow::Result<()> {
 }
 
 fn start_jsonl_listener_if_present(
+    node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> anyhow::Result<()> {
-    if let Some(listener) = take_named_or_next_unix_listener(&["jsonl"], "JSONL")? {
+    if let Some(listener) = take_named_or_next_unix_listener(&["jsonl", "mesh", "rpc"], "JSONL/RPC")?
+    {
         tokio::spawn(async move {
-            if let Err(e) = run_jsonl_listener(listener, manager, certificates).await {
-                log::error!("JSONL listener failed: {}", e);
+            if let Err(e) = run_jsonl_listener(listener, node, manager, certificates).await {
+                log::error!("JSONL/RPC listener failed: {}", e);
             }
         });
     }
@@ -602,16 +649,18 @@ enum SshMeshJsonlRequest {
 
 async fn run_jsonl_listener(
     listener: tokio::net::UnixListener,
+    node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept().await?;
+        let node = node.clone();
         let manager = manager.clone();
         let certificates = certificates.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_jsonl_stream(stream, manager, certificates).await {
-                log::debug!("JSONL connection failed: {}", e);
+            if let Err(e) = handle_jsonl_stream(stream, node, manager, certificates).await {
+                log::debug!("JSONL/RPC connection failed: {}", e);
             }
         });
     }
@@ -622,29 +671,41 @@ fn is_jsonl_peer_authorized(peer_uid: u32, current_uid: u32) -> bool {
 }
 
 async fn handle_jsonl_stream(
-    stream: tokio::net::UnixStream,
+    mut stream: tokio::net::UnixStream,
+    node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> anyhow::Result<()> {
     let peer_uid = match stream.peer_cred() {
         Ok(cred) => cred.uid(),
         Err(e) => {
-            log::warn!("JSONL peer credential check failed: {e}");
+            log::warn!("JSONL/RPC peer credential check failed: {e}");
             return Ok(());
         }
     };
     let current_uid = unsafe { libc::getuid() };
     if !is_jsonl_peer_authorized(peer_uid, current_uid) {
         log::warn!(
-            "rejected unauthorized JSONL UDS peer UID {} (daemon UID {})",
+            "rejected unauthorized JSONL/RPC UDS peer UID {} (daemon UID {})",
             peer_uid,
             current_uid
         );
         return Ok(());
     }
 
+    let mut first = [0_u8; 1];
+    match stream.read_exact(&mut first).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let prefixed = mesh::wire::PrefixedStream::new(first[0], stream);
+    if (first[0] >> 5) == 5 {
+        return ssh_mesh::quic::handle_gateway_cbor_stream((*node).clone(), prefixed).await;
+    }
+
     let registry = ssh_mesh::mcp_proxy::service_registry();
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(prefixed);
     let mut reader = tokio::io::BufReader::new(read);
     let mut line = String::new();
 
@@ -705,6 +766,61 @@ async fn handle_jsonl_request(
             mesh::protocol::Response::err("unknown ssh-mesh JSONL method")
         }
     }
+}
+
+fn start_qmux_listeners_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyhow::Result<()> {
+    if let Some(listener) = take_named_tcp_listener(&["qmux", "mesh-qmux"])? {
+        log::info!(
+            "qmux TCP listener serving activated fd on {}",
+            listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
+        );
+        ssh_mesh::quic::spawn_qmux_tcp_listener((**ssh_server).clone(), listener);
+    } else {
+        let configured_port = ssh_server.cfg.qmux_port.or_else(|| {
+            std::env::var("SSH_MESH_QMUX_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|&port| port != 0)
+        });
+        if let Some(port) = configured_port {
+            let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+            let std_listener = std::net::TcpListener::bind(v6).or_else(|v6_err| {
+                let v4 = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+                std::net::TcpListener::bind(v4).map_err(|v4_err| {
+                    anyhow::anyhow!("bind qmux TCP listener on {v6} ({v6_err}) and {v4} ({v4_err})")
+                })
+            })?;
+            std_listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(std_listener)?;
+            log::info!("qmux TCP listener bound on port {}", port);
+            ssh_mesh::quic::spawn_qmux_tcp_listener((**ssh_server).clone(), listener);
+        }
+    }
+
+    if let Some(listener) = take_named_unix_listener(&["qmux", "mesh-qmux"])? {
+        log::info!("qmux UDS listener serving activated fd");
+        ssh_mesh::quic::spawn_qmux_uds_listener((**ssh_server).clone(), listener);
+    } else {
+        let configured_socket = ssh_server.cfg.qmux_socket.clone().or_else(|| {
+            std::env::var("SSH_MESH_QMUX_SOCKET")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        if let Some(path) = configured_socket {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            log::info!("qmux UDS listener bound on {}", path.display());
+            ssh_mesh::quic::spawn_qmux_uds_listener((**ssh_server).clone(), listener);
+        }
+    }
+    Ok(())
 }
 
 /// Serve `app` over TLS on the listener named `names`. Without client-cert
@@ -1059,7 +1175,12 @@ mod tests {
         std::fs::write(&path, ck.cert.pem()).unwrap();
         std::fs::write(path.with_extension("key"), ck.signing_key.serialize_pem()).unwrap();
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let service = tokio::spawn(handle_jsonl_stream(server, manager, certs.clone()));
+        let service = tokio::spawn(handle_jsonl_stream(
+            server,
+            setup.mesh_node.clone(),
+            manager,
+            certs.clone(),
+        ));
         let request = serde_json::json!({"jsonrpc":"2.0", "id":7,
             "method":"certs/reload", "params":{"certificates":[path]}});
         client
@@ -1105,7 +1226,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let certs = Arc::new(ssh_mesh::certs::ReloadableCertificates::load(dir.path()));
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let service = tokio::spawn(handle_jsonl_stream(server, manager, certs));
+        let service = tokio::spawn(handle_jsonl_stream(
+            server,
+            setup.mesh_node.clone(),
+            manager,
+            certs,
+        ));
         client
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"mesh.tools\"}\n")
             .await
@@ -1126,6 +1252,76 @@ mod tests {
         assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{response}");
         drop(client);
         service.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_uds_accepts_cbor_gateway_forwarding_alongside_jsonl() {
+        let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
+            .await
+            .unwrap();
+        let manager = Arc::new(ssh_mesh::sshc::SshClientManager::new(
+            setup.mesh_node.private_key().clone(),
+            vec![],
+            None,
+            None,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let certs = Arc::new(ssh_mesh::certs::ReloadableCertificates::load(dir.path()));
+
+        struct LocalEcho;
+        #[async_trait::async_trait]
+        impl mesh::wire::TaggedRecordHandler for LocalEcho {
+            async fn handle_record(
+                &self,
+                record: mesh::tagged::TaggedRecord,
+            ) -> anyhow::Result<Option<mesh::tagged::TaggedRecord>> {
+                Ok(Some(mesh::wire::response_ok(
+                    record.id.unwrap_or_else(|| serde_json::json!(0)),
+                    serde_json::json!({"ok": true, "method": record.method.text()}),
+                )))
+            }
+        }
+
+        // Remote QUIC peer to prove handle_jsonl_stream forwards CBOR `to=quic://...` too.
+        let peer_listener = quic_link::mux::QuicUdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_task = tokio::spawn(ssh_mesh::quic::serve_records_listener(
+            peer_listener,
+            Arc::new(LocalEcho),
+        ));
+
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let service = tokio::spawn(handle_jsonl_stream(
+            server,
+            setup.mesh_node.clone(),
+            manager,
+            certs,
+        ));
+        let req = mesh::tagged::TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("echo".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("via-uds".to_owned()),
+            id: Some(serde_json::json!(55)),
+            to: Some(serde_json::json!(format!("quic://{peer_addr}"))),
+            ..Default::default()
+        };
+        let reply = mesh::rpc::call_stream(
+            &mut client,
+            &req,
+            None,
+            &mesh::rpc::RpcEncoding::TaggedCbor,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reply.result,
+            Some(serde_json::json!({"ok": true, "method": "via-uds"}))
+        );
+        drop(client);
+        service.await.unwrap().unwrap();
+        peer_task.abort();
     }
 
     #[cfg(feature = "ws")]

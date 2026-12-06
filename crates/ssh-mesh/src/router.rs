@@ -154,12 +154,20 @@ impl RouteTarget {
         let Self::Trails(trails) = self else {
             bail!("route is not a forwarding trail");
         };
-        let address = trails
+        let trail = trails
             .first()
-            .and_then(|trail| trail.hops.first())
+            .ok_or_else(|| anyhow!("route has no trail"))?;
+        let address = trail
+            .hops
+            .first()
             .and_then(|hop| hop.addresses.first())
             .ok_or_else(|| anyhow!("route has no trail address"))?;
-        trail_node(address)
+        let node = trail_node(address)?;
+        if trail.protocol() == mesh::resolve::Protocol::Quic && !node.contains("://") {
+            Ok(format!("quic://{node}"))
+        } else {
+            Ok(node)
+        }
     }
 }
 
@@ -194,6 +202,7 @@ pub struct RouteEntry {
 pub enum Ingress {
     Http,
     Ssh,
+    Quic,
     WebSocket,
     Uds,
     Vsock,
@@ -358,6 +367,31 @@ impl RouteTable {
         let mut inner = self.inner.write().unwrap();
         inner.statics.retain(|entry| !matches!(&entry.source, RouteSource::Static { file: source } if source == file));
         inner.statics.extend(entries);
+    }
+
+    /// Snapshot active static and dynamic route summaries for diagnostics and CEL hooks.
+    pub fn snapshot_entries(&self) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        let inner = self.inner.read().unwrap();
+        let mut out = Vec::new();
+        for entry in &inner.statics {
+            out.push(serde_json::json!({
+                "match": format!("{:?}", entry.matches),
+                "static": true,
+            }));
+        }
+        for (node, list) in &inner.dynamic {
+            for entry in list {
+                if is_live(entry, now) {
+                    out.push(serde_json::json!({
+                        "match": format!("{:?}", entry.matches),
+                        "node": node,
+                        "static": false,
+                    }));
+                }
+            }
+        }
+        out
     }
 
     /// Install a chained connection ID allocated by this node.
@@ -547,6 +581,8 @@ pub struct Router {
     pub locator: Arc<dyn Locator>,
     /// `None` disables on-demand start.
     pub activator: Option<Arc<dyn Activator>>,
+    /// Asynchronous CEL hook registry for `router.check` and ingress hooks.
+    pub hooks: Arc<mesh::hooks::HookRegistry>,
 }
 
 /// Why [`Router::check`] refused a stream.
@@ -641,21 +677,65 @@ impl Router {
         }
     }
 
-    fn checked_entry(&self, request: &StreamRequest) -> Result<RouteEntry> {
-        self.check(request).map_err(|error| match error {
-            RouteError::NoRoute => anyhow!("no route for {}", describe(&request.destination)),
-            RouteError::Denied => anyhow!(
-                "caller not allowed to reach {}",
-                describe(&request.destination)
-            ),
-        })
+    /// Asynchronously check route policy and evaluate any `router.check` CEL hooks.
+    pub async fn check_async(&self, request: &StreamRequest) -> Result<RouteEntry, RouteError> {
+        let entry = self.check(request)?;
+        if !self.hooks.has_triggers("router.check") {
+            return Ok(entry);
+        }
+        let (host_string, port) = match &request.destination {
+            Destination::Host { name, port } => (Some(name.clone()), *port),
+            Destination::Ip { addr, port } => (Some(addr.to_string()), *port),
+            Destination::ConnId(id) => (Some(format!("conn-id:{id}")), None),
+        };
+        let protocol = match request.caller.ingress {
+            Ingress::Http => "http",
+            Ingress::Ssh => "ssh",
+            Ingress::Quic => "quic",
+            Ingress::WebSocket => "websocket",
+            Ingress::Uds => "uds",
+            Ingress::Vsock => "vsock",
+        };
+        let route_label = format!("{:?}", entry.matches);
+        let name_or_tag = |v: &NameOrTag| match v {
+            NameOrTag::Name(s) if !s.is_empty() => Some(s.clone()),
+            NameOrTag::Tag(t) => Some(t.to_string()),
+            _ => None,
+        };
+        let path = name_or_tag(&request.header.component);
+        let method = name_or_tag(&request.header.method);
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("protocol".into(), serde_json::json!(protocol));
+        fields.insert("host".into(), serde_json::json!(host_string));
+        fields.insert("port".into(), serde_json::json!(port));
+        fields.insert("path".into(), serde_json::json!(path));
+        fields.insert("method".into(), serde_json::json!(method));
+        fields.insert("user".into(), serde_json::json!(request.caller.identity));
+        fields.insert("route".into(), serde_json::json!(route_label));
+        fields.insert("allowed".into(), serde_json::json!(true));
+        if self.hooks.fire("router.check", &fields).await.is_denied() {
+            return Err(RouteError::Denied);
+        }
+        Ok(entry)
+    }
+
+    async fn checked_entry_async(&self, request: &StreamRequest) -> Result<RouteEntry> {
+        self.check_async(request)
+            .await
+            .map_err(|error| match error {
+                RouteError::NoRoute => anyhow!("no route for {}", describe(&request.destination)),
+                RouteError::Denied => anyhow!(
+                    "caller not allowed to reach {}",
+                    describe(&request.destination)
+                ),
+            })
     }
 
     /// Open a policy-checked target for an ingress that owns its framing.
     /// Direct targets are connected before returning; in-process handlers run
     /// behind a bounded duplex stream and report later failures through EOF.
     pub async fn open_stream(&self, request: StreamRequest) -> Result<Box<dyn MeshStream>> {
-        let entry = self.checked_entry(&request)?;
+        let entry = self.checked_entry_async(&request).await?;
         match self.open_target(request, entry.target).await? {
             ResolvedTarget::Stream(stream) => Ok(stream),
             target => {
@@ -676,7 +756,7 @@ impl Router {
         request: StreamRequest,
         stream: Box<dyn MeshStream>,
     ) -> Result<()> {
-        let entry = self.checked_entry(&request)?;
+        let entry = self.checked_entry_async(&request).await?;
         let label = describe(&request.destination);
         self.open_target(request, entry.target)
             .await?
@@ -830,6 +910,9 @@ impl Locator for ConventionLocator {
                 MeshServiceBackend::Direct(handler) => Endpoint::InProcess(handler),
                 MeshServiceBackend::UdsStream(path) => Endpoint::UdsStream(path),
                 MeshServiceBackend::UdsSeqpacket(path) => Endpoint::Seqpacket(path),
+                MeshServiceBackend::QuicUdp(addr) => {
+                    Endpoint::Forward(Arc::new(FixedQuicUdpClient(addr)))
+                }
             }));
         }
         mesh::config::validate_service_name(&to.component)
@@ -848,6 +931,34 @@ impl Locator for ConventionLocator {
             Ok(Some(Endpoint::Seqpacket(cbor)))
         } else {
             Ok(None)
+        }
+    }
+}
+
+/// [`MeshClient`] opening `quic-mux` over UDP streams to a fixed peer address.
+pub struct FixedQuicUdpClient(pub String);
+
+#[async_trait::async_trait]
+impl MeshClient for FixedQuicUdpClient {
+    async fn open_stream(&self, _target: &MeshTarget) -> Result<Box<dyn MeshStream>> {
+        let (client, _acceptor) = quic_link::mux::QuicUdpClient::connect(&self.0).await?;
+        Ok(Box::new(client.open_owned_stream().await?))
+    }
+}
+
+/// Dispatching trail client selecting QUIC-over-UDP, UDS, or TCP from the target form.
+pub struct MultiTrailClient;
+
+#[async_trait::async_trait]
+impl MeshClient for MultiTrailClient {
+    async fn open_stream(&self, target: &MeshTarget) -> Result<Box<dyn MeshStream>> {
+        let dest = target.path.as_deref().unwrap_or(&target.node);
+        if dest.starts_with("quic://") || dest.starts_with("udp://") {
+            crate::quic::QuicUdpRouteClient.open_stream(target).await
+        } else if dest.starts_with('/') || dest.starts_with("uds://") {
+            mesh::route::UdsClient.open_stream(target).await
+        } else {
+            mesh::route::TcpClient.open_stream(target).await
         }
     }
 }
@@ -1261,6 +1372,7 @@ mod tests {
                 local_names: vec![],
             }),
             activator: None,
+            hooks: Arc::new(mesh::hooks::HookRegistry::new(crate::hooks::SSH_MESH_TRIGGERS)),
         }
     }
 

@@ -1,8 +1,9 @@
 //! Generic REST adapter for tagged mesh records.
 //!
 //! This module deliberately depends only on the public `mesh` record/handler
-//! APIs.  Services may be embedded (direct handler lookup) or live behind a
-//! UDS; neither path knows about DMesh, local radio, or Android.
+//! APIs.  Services may be embedded (direct handler lookup) or reached over any
+//! [`MeshServiceBackend`] transport (UDS stream/seqpacket or QUIC/UDP); neither
+//! path knows about DMesh, local radio, or Android.
 
 use std::{
     collections::HashMap,
@@ -39,9 +40,65 @@ pub enum MeshServiceBackend {
     Direct(Arc<dyn TaggedRecordHandler>),
     UdsStream(PathBuf),
     UdsSeqpacket(PathBuf),
+    QuicUdp(String),
 }
 
 pub use mesh::rpc::RpcEncoding as MeshServiceEncoding;
+
+impl MeshServiceBackend {
+    /// Parse a target address or URL (`quic://host:port`, `udp://host:port`,
+    /// `seqpacket:///path`, `unix:///path`, or `/path/to/sock[.cbor|.text]`)
+    /// into an orthogonal backend transport and wire encoding.
+    pub fn parse_target(target: &str) -> Result<(Self, MeshServiceEncoding)> {
+        let target = target.trim();
+        if target.is_empty() {
+            bail!("mesh service target cannot be empty");
+        }
+        let detect_unix_backend = |path: &str| -> Result<(Self, MeshServiceEncoding)> {
+            let path = path.trim();
+            if path.is_empty() {
+                bail!("unix mesh service path cannot be empty");
+            }
+            let endpoint = mesh::rpc::RpcEndpoint::detect_unix(path);
+            let backend = match endpoint.transport {
+                mesh::rpc::RpcTransport::UdsSeqpacket(p) => Self::UdsSeqpacket(p),
+                mesh::rpc::RpcTransport::UdsStream(p) => Self::UdsStream(p),
+                other => bail!("unsupported unix mesh service transport {other:?}"),
+            };
+            Ok((backend, endpoint.encoding))
+        };
+        if let Some(url) = mesh::rpc::parse_rpc_url(target) {
+            return match url.scheme.to_ascii_lowercase().as_str() {
+                "quic" | "udp" => {
+                    let addr = url.target.trim();
+                    if addr.is_empty() || addr.starts_with('/') {
+                        bail!(
+                            "invalid {} target {target:?}; expected host:port",
+                            url.scheme
+                        );
+                    }
+                    Ok((Self::QuicUdp(addr.to_owned()), MeshServiceEncoding::TaggedCbor))
+                }
+                "seqpacket" => {
+                    let path = url.target.trim();
+                    if path.is_empty() {
+                        bail!("seqpacket mesh service path cannot be empty");
+                    }
+                    Ok((
+                        Self::UdsSeqpacket(PathBuf::from(path)),
+                        MeshServiceEncoding::TaggedCbor,
+                    ))
+                }
+                "unix" => detect_unix_backend(url.target),
+                other => bail!("unsupported mesh service target scheme {other:?} in {target:?}"),
+            };
+        }
+        if target.contains("://") {
+            bail!("invalid mesh service target URL {target:?}");
+        }
+        detect_unix_backend(target)
+    }
+}
 
 #[derive(Clone)]
 pub struct MeshService {
@@ -83,29 +140,42 @@ impl MeshServiceRegistry {
             .insert(name.into(), service);
     }
 
-    /// Serve an external service that speaks tagged CBOR over a `SOCK_SEQPACKET` socket.
-    ///
-    /// `catalog` names the installed tools catalog of the service (for example `lmesh`).
-    /// Every component that catalog declares (`discovery` for `discovery.nodes`) is
-    /// registered as a HTTP service routed to `socket`, the same shape an embedding
-    /// application registers its own handlers in, so a client addresses a component
-    /// identically whichever process serves it. Returns the component names.
-    pub fn register_seqpacket_catalog(
-        &self,
-        catalog: &str,
-        socket: impl Into<PathBuf>,
-    ) -> Result<Vec<String>> {
-        let resolved = service_catalog_resolver().require(catalog)?;
-        Ok(self.register_catalog_components(&resolved, socket))
+    /// Return a sorted list of currently registered service names.
+    pub fn list_service_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .services
+            .read()
+            .expect("mesh service registry lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
     }
 
-    /// [`Self::register_seqpacket_catalog`] for an already resolved catalog.
+    /// Register every component declared in `catalog` against `backend` and `encoding`.
+    ///
+    /// `catalog` names the installed schema catalog of the service (for example
+    /// `lmesh`). Every component that catalog declares (`discovery` for
+    /// `discovery.nodes`) is registered identically regardless of whether
+    /// `backend` uses UDS or QUIC/UDP. Returns the registered component names.
+    pub fn register_catalog(
+        &self,
+        catalog: &str,
+        backend: MeshServiceBackend,
+        encoding: MeshServiceEncoding,
+    ) -> Result<Vec<String>> {
+        let resolved = service_catalog_resolver().require(catalog)?;
+        Ok(self.register_catalog_components(&resolved, backend, encoding))
+    }
+
+    /// [`Self::register_catalog`] for an already resolved catalog.
     pub fn register_catalog_components(
         &self,
         resolved: &ResolvedCatalog,
-        socket: impl Into<PathBuf>,
+        backend: MeshServiceBackend,
+        encoding: MeshServiceEncoding,
     ) -> Vec<String> {
-        let socket = socket.into();
         let catalog = resolved.component.as_str();
         let mut components: Vec<String> = resolved
             .catalog
@@ -121,8 +191,8 @@ impl MeshServiceRegistry {
             self.register(
                 component.clone(),
                 MeshService {
-                    backend: MeshServiceBackend::UdsSeqpacket(socket.clone()),
-                    encoding: MeshServiceEncoding::TaggedCbor,
+                    backend: backend.clone(),
+                    encoding: encoding.clone(),
                     component: catalog.to_owned(),
                 },
             );
@@ -130,9 +200,18 @@ impl MeshServiceRegistry {
         components
     }
 
+    /// Resolve `catalog` and bind its components to a target address or URL
+    /// parsed by [`MeshServiceBackend::parse_target`].
+    pub fn register_catalog_target(&self, catalog: &str, target: &str) -> Result<Vec<String>> {
+        let (backend, encoding) = MeshServiceBackend::parse_target(target)?;
+        self.register_catalog(catalog, backend, encoding)
+    }
+
     /// Register the services named by `SSH_MESH_MESH_SERVICES`: comma-separated
-    /// `catalog=/path/to/mesh.sock.cbor` entries. An entry that cannot be loaded is
-    /// reported and skipped, so one absent service does not stop the others.
+    /// `catalog=target` entries (such as `/path/to/mesh.sock.cbor`,
+    /// `/path/to/mesh.sock`, `unix://...`, `seqpacket://...`, `quic://host:port`,
+    /// or `udp://host:port`). An entry that cannot be loaded is reported and
+    /// skipped, so one absent service does not stop the others.
     pub fn register_from_env(&self) -> Vec<(String, Result<Vec<String>>)> {
         let Some(value) = std::env::var("SSH_MESH_MESH_SERVICES")
             .ok()
@@ -143,13 +222,39 @@ impl MeshServiceRegistry {
         value
             .split(',')
             .filter_map(|entry| entry.trim().split_once('='))
-            .map(|(catalog, socket)| {
-                (
-                    catalog.trim().to_owned(),
-                    self.register_seqpacket_catalog(catalog.trim(), socket.trim()),
-                )
+            .map(|(catalog, target)| {
+                let catalog = catalog.trim();
+                let result = self.register_catalog_target(catalog, target.trim());
+                (catalog.to_owned(), result)
             })
             .collect()
+    }
+
+    /// Resolve a numeric component tag to a registered service name by checking
+    /// installed catalogs associated with registered services.
+    pub(crate) fn find_service_by_component_tag(&self, tag: u32) -> Option<(String, MeshService)> {
+        let entries: Vec<(String, MeshService)> = self
+            .services
+            .read()
+            .expect("mesh service registry lock poisoned")
+            .iter()
+            .map(|(name, svc)| (name.clone(), svc.clone()))
+            .collect();
+        for (name, svc) in entries {
+            if let Ok(Some(resolved)) = self.catalog(&svc) {
+                let matches_tag = resolved.catalog.method_names().any(|method| {
+                    method.split_once('.').is_some_and(|(comp, _)| comp == name)
+                        && resolved
+                            .catalog
+                            .method(method)
+                            .is_some_and(|m| m.component == mesh::tagged::NameOrTag::Tag(tag))
+                });
+                if matches_tag {
+                    return Some((name, svc));
+                }
+            }
+        }
+        None
     }
 
     /// Configure the optional localhost bootstrap key.  Strong identity and
@@ -171,11 +276,28 @@ impl MeshServiceRegistry {
             .read()
             .expect("mesh service registry lock poisoned")
             .clone();
+        let header_key = headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| {
+                        value
+                            .strip_prefix("Bearer ")
+                            .or_else(|| value.strip_prefix("bearer "))
+                            .map(str::trim)
+                            .filter(|token| !token.is_empty())
+                    })
+            });
         let cookie_key = headers
             .get(header::COOKIE)
             .and_then(|value| value.to_str().ok())
             .and_then(api_key_from_cookie);
-        let supplied = query_key.or(cookie_key.as_deref());
+        let supplied = query_key.or(header_key).or(cookie_key.as_deref());
         if expected
             .as_deref()
             .is_none_or(|expected| supplied == Some(expected))
@@ -224,12 +346,9 @@ impl MeshServiceRegistry {
                         MeshServiceBackend::Direct(_) => "direct",
                         MeshServiceBackend::UdsStream(_) => "uds-stream",
                         MeshServiceBackend::UdsSeqpacket(_) => "uds-seqpacket",
+                        MeshServiceBackend::QuicUdp(_) => "quic-udp",
                     },
-                    "encoding": match service.encoding {
-                        MeshServiceEncoding::TaggedCbor => "tagged-cbor",
-                        MeshServiceEncoding::JsonRpc => "json-rpc",
-                        MeshServiceEncoding::Text => "text",
-                    },
+                    "encoding": service.encoding.as_str(),
                     "catalog_component": service.component,
                 })
             })
@@ -431,7 +550,11 @@ fn formatted_response(
                         Value::String(value) => value.clone(),
                         value => value.to_string(),
                     });
-                    (record.error.is_none(), error, record.result.as_ref())
+                    (
+                        record.error.is_none(),
+                        error,
+                        value.get("result").or(record.result.as_ref()),
+                    )
                 }
                 None => (true, None, Some(&value)),
             };
@@ -455,36 +578,47 @@ fn formatted_response(
     }
 }
 
-async fn dispatch(service: &MeshService, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+pub(crate) async fn dispatch(
+    service: &MeshService,
+    record: TaggedRecord,
+) -> Result<Option<TaggedRecord>> {
+    if let MeshServiceBackend::Direct(handler) = &service.backend {
+        return if record.to.is_some() {
+            handler.forward_record(record).await
+        } else {
+            handler.handle_record(record).await
+        };
+    }
+    // TaggedCbor framing stays schema-free on the transport; text and JSON-RPC
+    // encodings resolve the catalog lazily to map tag IDs and names.
+    let resolved_catalog = if matches!(service.encoding, MeshServiceEncoding::TaggedCbor) {
+        None
+    } else {
+        service_catalog_resolver()
+            .resolve(&service.component)
+            .transpose()?
+    };
+    let catalog = resolved_catalog
+        .as_ref()
+        .map(|resolved| resolved.catalog.as_ref());
     match &service.backend {
-        MeshServiceBackend::Direct(handler) => {
-            if record.to.is_some() {
-                handler.forward_record(record).await
-            } else {
-                handler.handle_record(record).await
-            }
-        }
+        MeshServiceBackend::Direct(_) => unreachable!("handled above"),
         MeshServiceBackend::UdsStream(path) => {
-            let catalog = service_catalog_resolver()
-                .resolve(&service.component)
-                .transpose()?;
             let endpoint = mesh::rpc::RpcEndpoint {
                 transport: mesh::rpc::RpcTransport::UdsStream(path.clone()),
-                encoding: service.encoding,
+                encoding: service.encoding.clone(),
             };
-            mesh::rpc::call_endpoint(
-                &endpoint,
-                &record,
-                catalog.as_ref().map(|resolved| resolved.catalog.as_ref()),
-            )
-            .await
+            mesh::rpc::call_endpoint(&endpoint, &record, catalog).await
         }
         MeshServiceBackend::UdsSeqpacket(path) => {
             let endpoint = mesh::rpc::RpcEndpoint {
                 transport: mesh::rpc::RpcTransport::UdsSeqpacket(path.clone()),
-                encoding: service.encoding,
+                encoding: service.encoding.clone(),
             };
-            mesh::rpc::call_endpoint(&endpoint, &record, None).await
+            mesh::rpc::call_endpoint(&endpoint, &record, catalog).await
+        }
+        MeshServiceBackend::QuicUdp(addr) => {
+            crate::quic::call_quic_stream(addr, &record, catalog, &service.encoding).await
         }
     }
 }
@@ -650,7 +784,11 @@ async fn post_call(
         } else {
             StatusCode::OK
         };
-        Ok((status, to_json(&response, Some(catalog)), Some(response)))
+        Ok((
+            status,
+            catalog.to_jsonl_response(&record, &response),
+            Some(response),
+        ))
     }
     .await;
     let response = match result {
@@ -680,6 +818,129 @@ async fn list_services(
         ),
         Err(error) => error_response(StatusCode::UNAUTHORIZED, error),
     }
+}
+
+#[derive(Default, Deserialize)]
+struct SchemaQuery {
+    apikey: Option<String>,
+    format: Option<String>,
+}
+
+async fn list_schemas(
+    State(state): State<AppState>,
+    Query(query): Query<SchemaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let persist = match state
+        .mesh_services()
+        .authorize(query.apikey.as_deref(), &headers)
+    {
+        Ok(persist) => persist,
+        Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+    };
+    let resolver = service_catalog_resolver();
+    let schemas: Vec<Value> = resolver
+        .list_components()
+        .into_iter()
+        .map(|component| {
+            let versions = resolver.list_versions(&component);
+            json!({
+                "component": component,
+                "versions": versions,
+            })
+        })
+        .collect();
+    persist_api_key(
+        Json(json!({"schemas": schemas})).into_response(),
+        query.apikey.as_deref(),
+        persist,
+    )
+}
+
+async fn get_schema(
+    State(state): State<AppState>,
+    Path(component): Path<String>,
+    Query(query): Query<SchemaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    serve_schema(state, &component, None, query, headers)
+}
+
+async fn get_schema_version(
+    State(state): State<AppState>,
+    Path((component, version)): Path<(String, String)>,
+    Query(query): Query<SchemaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    serve_schema(state, &component, Some(&version), query, headers)
+}
+
+fn serve_schema(
+    state: AppState,
+    component: &str,
+    version: Option<&str>,
+    query: SchemaQuery,
+    headers: HeaderMap,
+) -> Response {
+    let persist = match state
+        .mesh_services()
+        .authorize(query.apikey.as_deref(), &headers)
+    {
+        Ok(persist) => persist,
+        Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+    };
+    let resolver = service_catalog_resolver();
+    let resolved = match version {
+        Some(ver) => resolver.resolve_version(component, ver),
+        None => resolver.resolve(component),
+    };
+    let resolved = match resolved {
+        Some(Ok(resolved)) => resolved,
+        Some(Err(error)) => return error_response(StatusCode::BAD_REQUEST, error),
+        None => {
+            let label = match version {
+                Some(ver) => format!("{component}@{ver}"),
+                None => component.to_owned(),
+            };
+            return error_response(
+                StatusCode::NOT_FOUND,
+                anyhow::anyhow!("unknown schema {label:?}"),
+            );
+        }
+    };
+
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let want_json = query.format.as_deref() == Some("json")
+        || (query.format.is_none()
+            && accept.contains("application/json")
+            && !accept.contains("application/cbor"));
+
+    let response = if query.format.as_deref() == Some("tools") {
+        Json((*resolved.tools).clone()).into_response()
+    } else if want_json {
+        let api = match &resolved.api {
+            Some(api) => (**api).clone(),
+            None => {
+                let tools = resolved
+                    .tools
+                    .as_array()
+                    .or_else(|| resolved.tools.get("tools").and_then(Value::as_array))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                mesh::catalog::tools_to_api_json(&resolved.component, tools)
+            }
+        };
+        Json(api).into_response()
+    } else {
+        match resolved.api_cbor_bytes() {
+            Ok(bytes) => ([(header::CONTENT_TYPE, "application/cbor")], bytes).into_response(),
+            Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+        }
+    };
+    persist_api_key(response, query.apikey.as_deref(), persist)
 }
 
 async fn get_tools(
@@ -716,6 +977,180 @@ async fn get_tools(
     }
 }
 
+#[derive(Deserialize)]
+struct JsonRpcHttpRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    params: Option<Value>,
+}
+
+fn json_rpc_error_response(status: StatusCode, id: Value, code: i64, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn lookup_service_for_method(
+    registry: &MeshServiceRegistry,
+    method: &str,
+) -> Result<(String, MeshService, String)> {
+    if let Some((component, rest)) = method.split_once('.')
+        && let Ok(service) = registry.service(component)
+    {
+        return Ok((component.to_owned(), service, rest.to_owned()));
+    }
+    if let Some((component, rest)) = method.rsplit_once('.')
+        && let Ok(service) = registry.service(component)
+    {
+        return Ok((component.to_owned(), service, rest.to_owned()));
+    }
+    if !method.contains('.')
+        && let Ok(service) = registry.service(method)
+    {
+        return Ok((method.to_owned(), service, method.to_owned()));
+    }
+    bail!("unknown mesh service for JSON-RPC method {method:?}")
+}
+
+async fn post_json_rpc(
+    State(state): State<AppState>,
+    Query(query): Query<DeliveryQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let persist = match state
+        .mesh_services()
+        .authorize(query.apikey.as_deref(), &headers)
+    {
+        Ok(persist) => persist,
+        Err(error) => {
+            return json_rpc_error_response(
+                StatusCode::UNAUTHORIZED,
+                Value::Null,
+                -32001,
+                error.to_string(),
+            );
+        }
+    };
+    let req: JsonRpcHttpRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(error) => {
+            return json_rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                Value::Null,
+                -32700,
+                format!("invalid JSON-RPC request: {error}"),
+            );
+        }
+    };
+    let rpc_id = req.id.clone().unwrap_or(Value::Null);
+    let result = async {
+        let (service_name, service, method_name) =
+            lookup_service_for_method(state.mesh_services(), req.method.trim())?;
+        let resolved_catalog = state.mesh_services().catalog(&service)?;
+        let catalog = resolved_catalog.as_ref().map(|c| c.catalog.as_ref());
+        let params = req.params.unwrap_or_else(|| json!({}));
+        let (params_obj, positional) = match params {
+            Value::Object(map) => (Value::Object(map), Vec::new()),
+            Value::Null => (json!({}), Vec::new()),
+            Value::Array(arr) => (json!({}), arr),
+            other => bail!("JSON-RPC params must be an object, array, or null (got {other})"),
+        };
+        let mut record = if let Some(cat) = catalog {
+            let full = format!("{service_name}.{method_name}");
+            if cat.method(&req.method).is_some() {
+                cat.record_from_value(&req.method, &params_obj)?
+            } else if cat.method(&full).is_some() {
+                cat.record_from_value(&full, &params_obj)?
+            } else if cat.method(&method_name).is_some() {
+                cat.record_from_value(&method_name, &params_obj)?
+            } else {
+                mesh::tagged::record_from_value_translated(
+                    &service_name,
+                    &method_name,
+                    &params_obj,
+                    None,
+                )?
+            }
+        } else {
+            mesh::tagged::record_from_value_translated(
+                &service_name,
+                &method_name,
+                &params_obj,
+                None,
+            )?
+        };
+        if !positional.is_empty() {
+            record.params = positional;
+        }
+        if let Some(to) = &query.to {
+            record.to = Some(Value::String(to.clone()));
+        }
+        let one_way = is_oneway(&query, &record)? && req.id.is_none();
+        if !one_way {
+            if let Some(req_id) = req.id.clone() {
+                record.id = Some(req_id);
+            } else {
+                state.mesh_services().assign_request_id(&mut record);
+            }
+        }
+        let response = dispatch(&service, record.clone()).await?;
+        if one_way {
+            return Ok::<_, anyhow::Error>(json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "accepted": true,
+                    "completion": "local_submission",
+                    "directed": record.to.is_some(),
+                }
+            }));
+        }
+        let response =
+            response.ok_or_else(|| anyhow::anyhow!("request did not receive a response"))?;
+        let projected = match catalog {
+            Some(cat) => cat.to_jsonl_response(&record, &response),
+            None => to_json(&response, None),
+        };
+        if let Some(error) = projected.get("error") {
+            return Ok(json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {
+                    "code": -32000,
+                    "message": error.get("message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| error.to_string()),
+                    "data": error,
+                }
+            }));
+        }
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": projected.get("result").cloned().unwrap_or(Value::Null),
+        }))
+    }
+    .await;
+
+    let response = match result {
+        Ok(payload) => Json(payload).into_response(),
+        Err(error) => {
+            json_rpc_error_response(StatusCode::BAD_REQUEST, rpc_id, -32602, error.to_string())
+        }
+    };
+    persist_api_key(response, query.apikey.as_deref(), persist)
+}
+
 fn error_response(status: StatusCode, error: anyhow::Error) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
@@ -727,6 +1162,10 @@ pub fn routes() -> Router<AppState> {
         .route("/services/:service/tools", get(get_tools))
         .route("/services/:service/records", post(post_record))
         .route("/services/:service/call/:method", post(post_call))
+        .route("/schemas", get(list_schemas))
+        .route("/schemas/:component", get(get_schema))
+        .route("/schemas/:component/:version", get(get_schema_version))
+        .route("/rpc", post(post_json_rpc))
 }
 
 #[cfg(test)]
@@ -812,16 +1251,86 @@ mod tests {
         let resolved = service_catalog_resolver()
             .load_path("test-catalog", &tools)
             .unwrap();
-        let registry = MeshServiceRegistry::default();
-        let components = registry.register_catalog_components(&resolved, "/run/x/mesh.sock.cbor");
-        assert_eq!(components, ["discovery", "telemetry"]);
-        let service = registry.service("telemetry").unwrap();
-        assert!(matches!(
-            service.backend,
-            MeshServiceBackend::UdsSeqpacket(_)
-        ));
-        assert_eq!(service.component, "test-catalog");
-        assert!(registry.service("status").is_err());
+        let cases = [
+            (
+                MeshServiceBackend::UdsSeqpacket(PathBuf::from("/run/x/mesh.sock.cbor")),
+                MeshServiceEncoding::TaggedCbor,
+            ),
+            (
+                MeshServiceBackend::QuicUdp("127.0.0.1:3339".to_owned()),
+                MeshServiceEncoding::TaggedCbor,
+            ),
+            (
+                MeshServiceBackend::UdsStream(PathBuf::from("/run/x/mesh.sock")),
+                MeshServiceEncoding::JsonRpc,
+            ),
+        ];
+        for (backend, encoding) in cases {
+            let registry = MeshServiceRegistry::default();
+            let components =
+                registry.register_catalog_components(&resolved, backend.clone(), encoding.clone());
+            assert_eq!(components, ["discovery", "telemetry"]);
+            let service = registry.service("telemetry").unwrap();
+            assert_eq!(service.component, "test-catalog");
+            assert_eq!(service.encoding, encoding);
+            match (&backend, &service.backend) {
+                (
+                    MeshServiceBackend::UdsSeqpacket(expected),
+                    MeshServiceBackend::UdsSeqpacket(actual),
+                ) => assert_eq!(actual, expected),
+                (MeshServiceBackend::QuicUdp(expected), MeshServiceBackend::QuicUdp(actual)) => {
+                    assert_eq!(actual, expected);
+                }
+                (
+                    MeshServiceBackend::UdsStream(expected),
+                    MeshServiceBackend::UdsStream(actual),
+                ) => assert_eq!(actual, expected),
+                _ => panic!("backend mismatch for registered component"),
+            }
+            assert!(registry.service("status").is_err());
+        }
+    }
+
+    #[test]
+    fn parse_target_selects_backend_and_encoding_orthogonally() {
+        let (backend, encoding) =
+            MeshServiceBackend::parse_target("/run/x/mesh.sock.cbor").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.cbor")));
+        assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
+
+        let (backend, encoding) = MeshServiceBackend::parse_target("/run/x/mesh.sock").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsStream(ref p) if p == &PathBuf::from("/run/x/mesh.sock")));
+        assert_eq!(encoding, MeshServiceEncoding::JsonRpc);
+
+        let (backend, encoding) = MeshServiceBackend::parse_target("/run/x/mesh.text").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsStream(ref p) if p == &PathBuf::from("/run/x/mesh.text")));
+        assert_eq!(encoding, MeshServiceEncoding::Text);
+
+        let (backend, encoding) =
+            MeshServiceBackend::parse_target("unix:///run/x/mesh.sock.cbor").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.cbor")));
+        assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
+
+        let (backend, encoding) =
+            MeshServiceBackend::parse_target("seqpacket:///run/x/custom.sock").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/custom.sock")));
+        assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
+
+        let (backend, encoding) =
+            MeshServiceBackend::parse_target("quic://127.0.0.1:3339").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::QuicUdp(ref a) if a == "127.0.0.1:3339"));
+        assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
+
+        let (backend, encoding) = MeshServiceBackend::parse_target("udp://[::1]:3339").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::QuicUdp(ref a) if a == "[::1]:3339"));
+        assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
+
+        for invalid in ["", "quic://", "quic:///bad", "http://127.0.0.1:80"] {
+            assert!(
+                MeshServiceBackend::parse_target(invalid).is_err(),
+                "expected error for invalid target {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1065,5 +1574,423 @@ mod tests {
         assert_eq!(text_reply.result, Some(json!({"local": true})));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_json_rpc_dispatches_and_accepts_api_key_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services
+            .set_api_key(Some("secret-key".to_owned()));
+        node.mesh_services.register(
+            "echo",
+            MeshService {
+                backend: MeshServiceBackend::Direct(Arc::new(Echo)),
+                encoding: MeshServiceEncoding::TaggedCbor,
+                component: "echo".to_owned(),
+            },
+        );
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+        let _router: axum::Router<()> = routes().with_state(state.clone());
+
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "echo.ping",
+                "params": {}
+            }))
+            .unwrap(),
+        );
+
+        // Unauthorized without key
+        let unauth = post_json_rpc(
+            State(state.clone()),
+            Query(DeliveryQuery::default()),
+            HeaderMap::new(),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized via X-Api-Key
+        let mut x_api_headers = HeaderMap::new();
+        x_api_headers.insert("x-api-key", "secret-key".parse().unwrap());
+        let resp = post_json_rpc(
+            State(state.clone()),
+            Query(DeliveryQuery::default()),
+            x_api_headers,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"jsonrpc": "2.0", "id": 42, "result": {"local": true}})
+        );
+
+        // Authorized via Authorization: Bearer
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-key".parse().unwrap(),
+        );
+        let bearer = post_json_rpc(
+            State(state),
+            Query(DeliveryQuery::default()),
+            bearer_headers,
+            body,
+        )
+        .await;
+        assert_eq!(bearer.status(), StatusCode::OK);
+    }
+
+    static SCHEMA_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct SchemaDirGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SchemaDirGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("MESH_SCHEMA_DIR");
+            unsafe { std::env::set_var("MESH_SCHEMA_DIR", path) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for SchemaDirGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(prev) => unsafe { std::env::set_var("MESH_SCHEMA_DIR", prev) },
+                None => unsafe { std::env::remove_var("MESH_SCHEMA_DIR") },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schemas_routes_serve_cbor_and_json_catalogs() {
+        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_dir = dir.path().join("schemas");
+        let comp_dir = schema_dir.join("demo/2");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        let api = json!({
+            "format": "mesh-api/1",
+            "components": [{"name": "demo", "index": 12}],
+            "types": [],
+            "methods": [{
+                "name": "demo.ping",
+                "component": "demo",
+                "method": "ping",
+                "index": 1,
+                "summary": "Ping demo",
+                "visibility": "public",
+                "request": {"fields": []},
+                "response": {"fields": []}
+            }]
+        });
+        std::fs::write(
+            comp_dir.join("api.cbor"),
+            mesh::cbor::encode_plain_value_bytes(&api).unwrap(),
+        )
+        .unwrap();
+
+        let _schema_guard = SchemaDirGuard::set(&schema_dir);
+
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let listed = list_schemas(
+            State(state.clone()),
+            Query(SchemaQuery::default()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(listed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json["schemas"][0]["component"], "demo");
+        assert_eq!(list_json["schemas"][0]["versions"], json!(["2"]));
+
+        let cbor_resp = get_schema(
+            State(state.clone()),
+            Path("demo".to_owned()),
+            Query(SchemaQuery::default()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(cbor_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cbor_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/cbor"
+        );
+        let cbor_bytes = axum::body::to_bytes(cbor_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor_bytes).unwrap();
+        assert_eq!(doc.format, "mesh-api/2");
+        assert_eq!(doc.methods[0].name, "demo.ping");
+
+        let json_resp = get_schema_version(
+            State(state.clone()),
+            Path(("demo".to_owned(), "2".to_owned())),
+            Query(SchemaQuery {
+                apikey: None,
+                format: Some("json".to_owned()),
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        let json_bytes = axum::body::to_bytes(json_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json_val["format"], "mesh-api/2");
+        assert_eq!(json_val["methods"][0]["name"], "demo.ping");
+
+        let tools_resp = get_schema(
+            State(state),
+            Path("demo".to_owned()),
+            Query(SchemaQuery {
+                apikey: None,
+                format: Some("tools".to_owned()),
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(tools_resp.status(), StatusCode::OK);
+        let tools_bytes = axum::body::to_bytes(tools_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let tools_val: Value = serde_json::from_slice(&tools_bytes).unwrap();
+        assert_eq!(tools_val[0]["name"], "demo.ping");
+    }
+
+    struct CborNumericReplyHandler;
+
+    #[async_trait]
+    impl TaggedRecordHandler for CborNumericReplyHandler {
+        async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+            Ok(Some(TaggedRecord {
+                id: record.id,
+                result: Some(json!({"1": "ready", "2": 42})),
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn post_call_projects_cbor_response_field_names_in_json_and_text() {
+        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_dir = dir.path().join("schemas");
+        let comp_dir = schema_dir.join("postcall_demo/1");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        let doc = mesh::api_schema::SchemaDoc {
+            components: vec![mesh::api_schema::ComponentDef {
+                name: "postcall_demo".to_owned(),
+                index: Some(12),
+                ..Default::default()
+            }],
+            methods: vec![mesh::api_schema::MethodDef {
+                name: "postcall_demo.info".to_owned(),
+                component: "postcall_demo".to_owned(),
+                method: "info".to_owned(),
+                index: Some(1),
+                component_index: Some(12),
+                summary: "Read info".to_owned(),
+                doc: None,
+                visibility: "public".to_owned(),
+                request: mesh::api_schema::ShapeDef::default(),
+                response: mesh::api_schema::ShapeDef {
+                    type_ref: None,
+                    fields: vec![
+                        mesh::api_schema::FieldDef {
+                            tag: 1,
+                            name: "status".to_owned(),
+                            field_type: "string".to_owned(),
+                            ..Default::default()
+                        },
+                        mesh::api_schema::FieldDef {
+                            tag: 2,
+                            name: "uptime_ms".to_owned(),
+                            field_type: "u64".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    max_encoded_size: None,
+                },
+                errors: Vec::new(),
+                deprecated: false,
+                options: std::collections::BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(comp_dir.join("api.cbor"), doc.encode_cbor().unwrap()).unwrap();
+        let _schema_guard = SchemaDirGuard::set(&schema_dir);
+
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.register(
+            "postcall_demo",
+            MeshService {
+                backend: MeshServiceBackend::Direct(Arc::new(CborNumericReplyHandler)),
+                encoding: MeshServiceEncoding::TaggedCbor,
+                component: "postcall_demo".to_owned(),
+            },
+        );
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let json_resp = post_call(
+            State(state.clone()),
+            Path(("postcall_demo".to_owned(), "postcall_demo.info".to_owned())),
+            Query(DeliveryQuery::default()),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        let json_bytes = axum::body::to_bytes(json_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json_val["method"], "postcall_demo.info");
+        assert_eq!(json_val["result"]["status"], "ready");
+        assert_eq!(json_val["result"]["uptime_ms"], 42);
+        assert!(json_val["result"].get("1").is_none());
+        assert!(json_val["result"].get("2").is_none());
+
+        let text_resp = post_call(
+            State(state),
+            Path(("postcall_demo".to_owned(), "postcall_demo.info".to_owned())),
+            Query(DeliveryQuery {
+                format: Some("text".to_owned()),
+                ..Default::default()
+            }),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(text_resp.status(), StatusCode::OK);
+        let text_bytes = axum::body::to_bytes(text_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(text_bytes.to_vec()).unwrap();
+        assert!(text.contains("status=ready"), "unexpected text: {text}");
+        assert!(text.contains("uptime_ms=42"), "unexpected text: {text}");
+        assert!(!text.contains("1=ready"), "numeric tag leaked: {text}");
+        assert!(!text.contains(" 2=42"), "numeric tag leaked: {text}");
+    }
+
+    #[tokio::test]
+    async fn post_call_rejects_private_schema_methods() {
+        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_dir = dir.path().join("schemas");
+        let comp_dir = schema_dir.join("visibility_demo/1");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        let doc = mesh::api_schema::SchemaDoc {
+            components: vec![mesh::api_schema::ComponentDef {
+                name: "visibility_demo".to_owned(),
+                index: Some(13),
+                ..Default::default()
+            }],
+            methods: vec![
+                mesh::api_schema::MethodDef {
+                    name: "visibility_demo.ping".to_owned(),
+                    component: "visibility_demo".to_owned(),
+                    method: "ping".to_owned(),
+                    index: Some(1),
+                    component_index: Some(13),
+                    summary: "Public ping".to_owned(),
+                    doc: None,
+                    visibility: "public".to_owned(),
+                    request: mesh::api_schema::ShapeDef::default(),
+                    response: mesh::api_schema::ShapeDef::default(),
+                    errors: Vec::new(),
+                    deprecated: false,
+                    options: std::collections::BTreeMap::new(),
+                },
+                mesh::api_schema::MethodDef {
+                    name: "visibility_demo.internal".to_owned(),
+                    component: "visibility_demo".to_owned(),
+                    method: "internal".to_owned(),
+                    index: Some(2),
+                    component_index: Some(13),
+                    summary: "Private internal method".to_owned(),
+                    doc: None,
+                    visibility: "private".to_owned(),
+                    request: mesh::api_schema::ShapeDef::default(),
+                    response: mesh::api_schema::ShapeDef::default(),
+                    errors: Vec::new(),
+                    deprecated: false,
+                    options: std::collections::BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        std::fs::write(comp_dir.join("api.cbor"), doc.encode_cbor().unwrap()).unwrap();
+        let _schema_guard = SchemaDirGuard::set(&schema_dir);
+
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.register(
+            "visibility_demo",
+            MeshService {
+                backend: MeshServiceBackend::Direct(Arc::new(Echo)),
+                encoding: MeshServiceEncoding::TaggedCbor,
+                component: "visibility_demo".to_owned(),
+            },
+        );
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let public_resp = post_call(
+            State(state.clone()),
+            Path(("visibility_demo".to_owned(), "visibility_demo.ping".to_owned())),
+            Query(DeliveryQuery::default()),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(public_resp.status(), StatusCode::OK);
+
+        let private_resp = post_call(
+            State(state),
+            Path((
+                "visibility_demo".to_owned(),
+                "visibility_demo.internal".to_owned(),
+            )),
+            Query(DeliveryQuery::default()),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(private_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
