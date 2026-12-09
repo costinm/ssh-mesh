@@ -10,6 +10,12 @@ are also served on both sockets, with mutating methods (`trace.set_level`,
 `mesh.lifecycle`) requiring root/system UID (or the daemon's own UID when
 unprivileged).
 
+Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`) are
+owner-scoped: a peer may operate a service only when its UID matches the
+service's effective UID — the `[Service] User` UID when set, otherwise the
+daemon's own UID, since services without a `User` run as the daemon (root on a
+root-run daemon). Root and the system UID may operate any service.
+
 Field tags are stable wire identities. The generated public catalog is
 `resources/tools.json`; regenerate it and `src/api.rs` after changing this
 document.

@@ -181,6 +181,20 @@ fn check_impersonation(
     Ok(())
 }
 
+/// The UID a service actually runs under: its configured `User`/uid when
+/// set, otherwise the daemon's own UID — services without an explicit uid
+/// are not privilege-dropped and run as the daemon. Lifecycle authorization
+/// must target this effective UID so an unowned service belongs to the
+/// daemon (root on a root daemon), not to whichever peer asks for it.
+fn service_uid(config: &AppConfig) -> u32 {
+    service_uid_with(config, unsafe { libc::getuid() })
+}
+
+/// [`service_uid`] with the daemon UID supplied explicitly, for tests.
+fn service_uid_with(config: &AppConfig, daemon_uid: u32) -> u32 {
+    config.uid.unwrap_or(daemon_uid)
+}
+
 /// Read the running kernel version and require at least `min_major.min_minor`.
 ///
 /// mesh-init uses `pidfd_open(2)` / `pidfd_send_signal(2)` (Linux 5.3) to
@@ -1467,7 +1481,7 @@ impl Daemon {
             if let Err(resp) = check_impersonation(
                 peer_uid,
                 peer_gid,
-                proc.config.uid.unwrap_or(peer_uid),
+                service_uid(&proc.config),
                 proc.config.gid,
                 name,
             ) {
@@ -1503,7 +1517,7 @@ impl Daemon {
             if let Err(resp) = check_impersonation(
                 peer_uid,
                 peer_gid,
-                proc.config.uid.unwrap_or(peer_uid),
+                service_uid(&proc.config),
                 proc.config.gid,
                 name,
             ) {
@@ -1606,17 +1620,14 @@ impl Daemon {
             return Response::err(format!("invalid service name: {reason}"));
         }
         // Authorization: a non-privileged peer may only start services whose
-        // config uid matches its own. Privileged UIDs may start any service.
+        // effective uid (config `User`, else the daemon UID for services
+        // without one) matches its own. Privileged UIDs may start any service.
         {
             let configs = self.configs.lock();
             if let Some(cfg) = configs.get(name) {
-                if let Err(resp) = check_impersonation(
-                    peer_uid,
-                    peer_gid,
-                    cfg.uid.unwrap_or(peer_uid),
-                    cfg.gid,
-                    name,
-                ) {
+                if let Err(resp) =
+                    check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, name)
+                {
                     return resp;
                 }
             }
@@ -1772,13 +1783,9 @@ impl Daemon {
         // from USER_INIT). Its `uid` may differ from the cached copy used for
         // the initial auth check above. A non-privileged peer must not benefit
         // from a config that resolves to a different UID.
-        if let Err(resp) = check_impersonation(
-            peer_uid,
-            peer_gid,
-            config.uid.unwrap_or(peer_uid),
-            config.gid,
-            name,
-        ) {
+        if let Err(resp) =
+            check_impersonation(peer_uid, peer_gid, service_uid(&config), config.gid, name)
+        {
             return resp;
         }
 
@@ -2247,7 +2254,7 @@ impl Daemon {
                     .map(|proc| {
                         (
                             proc.pid,
-                            proc.config.uid.unwrap_or(peer_uid),
+                            service_uid(&proc.config),
                             proc.config.gid,
                             tty_active
                                 || matches!(
@@ -2259,7 +2266,7 @@ impl Daemon {
                     .or_else(|| {
                         configs
                             .get(name)
-                            .map(|cfg| (None, cfg.uid.unwrap_or(peer_uid), cfg.gid, tty_active))
+                            .map(|cfg| (None, service_uid(cfg), cfg.gid, tty_active))
                     })
             };
             if let Some((pid, svc_uid, svc_gid, active)) = pre_stop_probe {
@@ -2280,12 +2287,8 @@ impl Daemon {
                 let configs = self.configs.lock();
                 services
                     .get(name)
-                    .map(|p| (p.config.uid.unwrap_or(peer_uid), p.config.gid))
-                    .or_else(|| {
-                        configs
-                            .get(name)
-                            .map(|c| (c.uid.unwrap_or(peer_uid), c.gid))
-                    })
+                    .map(|p| (service_uid(&p.config), p.config.gid))
+                    .or_else(|| configs.get(name).map(|c| (service_uid(c), c.gid)))
             };
             if let Some((svc_uid, svc_gid)) = auth_target
                 && let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
@@ -2316,7 +2319,7 @@ impl Daemon {
                 {
                     // Authorization: a non-privileged peer may only stop
                     // services running as its own UID.
-                    let svc_uid = proc.config.uid.unwrap_or(peer_uid);
+                    let svc_uid = service_uid(&proc.config);
                     let svc_gid = proc.config.gid;
                     if let Err(resp) =
                         check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
@@ -2425,7 +2428,7 @@ impl Daemon {
             };
             // Authorization: a non-privileged peer may only freeze services
             // running as its own UID.
-            let svc_uid = proc.config.uid.unwrap_or(peer_uid);
+            let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
             if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
                 return resp;
@@ -2530,7 +2533,7 @@ impl Daemon {
                 Some(_) => return Response::err(format!("service '{}' is not frozen", name)),
                 None => return Response::err(format!("service '{}' not found", name)),
             };
-            let svc_uid = proc.config.uid.unwrap_or(peer_uid);
+            let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
             if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
                 return resp;
@@ -2558,7 +2561,7 @@ impl Daemon {
             };
             // Authorization: a non-privileged peer may only unfreeze services
             // running as its own UID.
-            let svc_uid = proc.config.uid.unwrap_or(peer_uid);
+            let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
             if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
                 return resp;
@@ -5963,6 +5966,34 @@ OOMScoreAdjust = -700
         assert!(check_impersonation(5000, 5000, 0, None, "svc").is_err());
         assert!(check_impersonation(5000, 5000, 5000, Some(6000), "svc").is_err());
         assert!(check_impersonation(5000, 6000, 5000, Some(6000), "svc").is_ok());
+    }
+
+    #[test]
+    fn service_uid_falls_back_to_daemon_not_peer() {
+        let _guard = ENV_MUTEX.lock();
+        let cfg = AppConfig::default();
+        // Root daemon: an unowned service belongs to root, so an
+        // unprivileged peer may not start/stop it.
+        assert_eq!(service_uid_with(&cfg, 0), 0);
+        assert!(check_impersonation(1005, 1005, service_uid_with(&cfg, 0), None, "svc").is_err());
+        // Unprivileged daemon: the unowned service belongs to the daemon
+        // user, and to nobody else.
+        assert_eq!(service_uid_with(&cfg, 1005), 1005);
+        assert!(check_impersonation(1005, 1005, service_uid_with(&cfg, 1005), None, "svc").is_ok());
+        assert!(
+            check_impersonation(2000, 2000, service_uid_with(&cfg, 1005), None, "svc").is_err()
+        );
+    }
+
+    #[test]
+    fn service_uid_prefers_explicit_config_uid() {
+        let _guard = ENV_MUTEX.lock();
+        let mut cfg = AppConfig::default();
+        cfg.uid = Some(1005);
+        assert_eq!(service_uid_with(&cfg, 0), 1005);
+        assert!(check_impersonation(1005, 1005, service_uid_with(&cfg, 0), None, "svc").is_ok());
+        assert!(check_impersonation(0, 0, service_uid_with(&cfg, 0), None, "svc").is_ok());
+        assert!(check_impersonation(2000, 2000, service_uid_with(&cfg, 0), None, "svc").is_err());
     }
 
     #[test]
