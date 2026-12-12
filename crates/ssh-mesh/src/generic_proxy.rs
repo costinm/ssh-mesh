@@ -372,8 +372,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("svc")).unwrap();
 
-        // 1. Explicit `.cbor` socket
-        let cbor_path = dir.path().join("svc").join("mesh.sock.cbor");
+        // 1. Explicit `.fval` socket
+        let cbor_path = dir.path().join("svc").join("mesh.sock.fval");
         let cbor_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&cbor_path).unwrap();
         let cbor_server = tokio::spawn(async move {
             let stream = cbor_listener.accept().await.unwrap();
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(result, json!({"ok": 1}));
         cbor_server.await.unwrap();
 
-        // 2. Non-`.cbor` live `SOCK_SEQPACKET` socket (detected by socket probe)
+        // 2. Non-`.fval` live `SOCK_SEQPACKET` socket (detected by socket probe)
         let probed_path = dir.path().join("svc").join("custom.sock");
         let probed_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&probed_path).unwrap();
         let probed_server = tokio::spawn(async move {

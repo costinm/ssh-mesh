@@ -6,10 +6,11 @@ publish = false
 
 [features]
 default = ["alloc"]
-alloc = []
-std = ["alloc"]
+alloc = ["fval/alloc"]
+std = ["alloc", "fval/std"]
 host-pools = ["alloc"]
 serde = ["alloc", "dep:serde"]
 
 [dependencies]
+fval = { workspace = true }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }

@@ -1,6 +1,0 @@
-[build]
-target = "x86_64-unknown-linux-musl"
-
-[env]
-BORING_BSSL_FIPS_PATH = { value = "vendor/boringssl-fips/linux_x86_64", force = true, relative = true }
-BORING_BSSL_FIPS_INCLUDE_PATH = { value = "vendor/boringssl-fips/include/", force = true, relative = true }

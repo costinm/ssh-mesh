@@ -45,7 +45,7 @@ impl RpcEncoding {
     /// Parse an explicit built-in encoding name from configuration or CLI flags.
     pub fn parse(value: &str) -> Result<Self> {
         match value {
-            "cbor" | "tagged-cbor" => Ok(Self::TaggedCbor),
+            "cbor" | "tagged-cbor" | "fval" | "fval2" | "fval4" => Ok(Self::TaggedCbor),
             "json-rpc" | "jsonl" | "json" => Ok(Self::JsonRpc),
             "text" => Ok(Self::Text),
             "dgram" | "cbor-dgram" | "cbor_dgram" => bail!(
@@ -803,13 +803,13 @@ pub struct RpcEndpoint {
 impl RpcEndpoint {
     /// Detect the transport and encoding for a local Unix-domain socket path.
     ///
-    /// Conventionally named endpoints (`.cbor`, `.mux.sock`, `.text`/`.txt`)
+    /// Conventionally named endpoints (`.fval`, `.mux.sock`, `.text`/`.txt`)
     /// select directly; generic names probe whether a live `SOCK_SEQPACKET`
     /// listener is bound before selecting `SOCK_STREAM` JSON-RPC.
     pub fn detect_unix(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         let lossy = path.to_string_lossy();
-        if lossy.ends_with(".cbor") {
+        if lossy.ends_with(".fval") {
             return Self {
                 transport: RpcTransport::UdsSeqpacket(path.to_path_buf()),
                 encoding: RpcEncoding::TaggedCbor,
@@ -1113,7 +1113,7 @@ pub fn catalog_components_for_target(target: &str, method: Option<&str>) -> Vec<
             if file == "mesh.sock" || file == "mesh.mux.sock" || file.starts_with("mesh.sock.") {
                 push_unique(service.to_owned());
             } else if let Some(endpoint) = file
-                .strip_suffix(".sock.cbor")
+                .strip_suffix(".sock.fval")
                 .or_else(|| file.strip_suffix(".mux.sock"))
                 .or_else(|| file.strip_suffix(".sock"))
             {
@@ -1203,9 +1203,9 @@ mod tests {
     #[test]
     fn detect_destination_selects_transport_and_encoding_and_rejects_mismatches() {
         assert_eq!(
-            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", None).unwrap(),
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.fval", None).unwrap(),
             RpcEndpoint {
-                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo.sock.cbor".into()),
+                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo.sock.fval".into()),
                 encoding: RpcEncoding::TaggedCbor,
             }
         );
@@ -1286,7 +1286,7 @@ mod tests {
             }
         );
         assert!(
-            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", Some("json-rpc"))
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.fval", Some("json-rpc"))
                 .is_err()
         );
         assert!(RpcEndpoint::detect_destination("http://127.0.0.1:8080", Some("cbor")).is_err());
@@ -1516,7 +1516,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         // 1. UdsSeqpacket + TaggedCbor
-        let seq_path = dir.path().join("svc.sock.cbor");
+        let seq_path = dir.path().join("svc.sock.fval");
         let seq_listener = crate::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
         let seq_server = tokio::spawn(async move {
             let sock = seq_listener.accept().await.unwrap();
@@ -1637,7 +1637,7 @@ mod tests {
     #[test]
     fn catalog_components_match_conventional_sockets_and_method_prefixes() {
         assert_eq!(
-            catalog_components_for_target("/run/mesh/lmesh/mesh.sock.cbor", None),
+            catalog_components_for_target("/run/mesh/lmesh/mesh.sock.fval", None),
             ["lmesh"]
         );
         assert_eq!(
@@ -1649,7 +1649,7 @@ mod tests {
             ["lmesh"]
         );
         assert_eq!(
-            catalog_components_for_target("/run/mesh/example/demo.sock.cbor", None),
+            catalog_components_for_target("/run/mesh/example/demo.sock.fval", None),
             ["demo.example", "example"]
         );
         assert_eq!(
@@ -1708,11 +1708,11 @@ mod tests {
         // Full paths stay local UDS.
         assert_eq!(
             registry
-                .resolve_destination("/run/mesh/demo/mesh.sock.cbor", None)
+                .resolve_destination("/run/mesh/demo/mesh.sock.fval", None)
                 .unwrap()
                 .unwrap(),
             RpcEndpoint {
-                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo/mesh.sock.cbor".into()),
+                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo/mesh.sock.fval".into()),
                 encoding: RpcEncoding::TaggedCbor,
             }
         );

@@ -33,7 +33,7 @@ const DEFAULT_MAX_CONTROL_CONNECTIONS: usize = 32;
 /// stream control socket.  It is intentionally separate: Unix permits only
 /// one socket type at a pathname, and the stream endpoint is a stable ABI.
 pub fn seqpacket_socket_path(socket_path: &str) -> String {
-    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{socket_path}.cbor"))
+    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{socket_path}.fval"))
 }
 
 /// Parsed generated `tools.json` embedded with `mesh-init` so both the
@@ -421,7 +421,7 @@ async fn handle_seqpacket_connection(
 
 /// Handle a single JSON-RPC 2.0 stream control connection.
 ///
-/// Programmatic callers should prefer `mesh.sock.cbor` (`SOCK_SEQPACKET`,
+/// Programmatic callers should prefer `mesh.sock.fval` (`SOCK_SEQPACKET`,
 /// Tagged-CBOR with atomic `SCM_RIGHTS` descriptor passing); this stream
 /// endpoint retains JSON-RPC 2.0 JSONL compatibility.
 async fn handle_connection(
@@ -1002,7 +1002,7 @@ mod tests {
     async fn seqpacket_control_dispatches_tagged_cbor_status() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
             socket_path: sock_path.display().to_string(),
@@ -1395,7 +1395,7 @@ mod tests {
     async fn seqpacket_control_dispatches_prepare_activation() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
             socket_path: sock_path.display().to_string(),
@@ -1556,7 +1556,7 @@ mod tests {
     async fn seqpacket_control_dispatches_common_mesh_and_trace_rpcs() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
             socket_path: sock_path.display().to_string(),
@@ -1816,7 +1816,7 @@ mod tests {
     async fn seqpacket_control_dispatches_config_dir_add_list_remove() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let extra_dir = dir.path().join("extra");
         std::fs::create_dir_all(&extra_dir).unwrap();
         std::fs::write(
@@ -1923,7 +1923,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         std::fs::write(
             dir.path().join("policy.toml"),
             r#"
@@ -2044,7 +2044,7 @@ rules = [
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
             socket_path: sock_path.display().to_string(),

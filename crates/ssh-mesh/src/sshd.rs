@@ -339,7 +339,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
 
         let server = tokio::spawn(async move {
@@ -1399,7 +1399,7 @@ pub(crate) async fn prepare_activation(
     .await
 }
 
-/// Send one control request to mesh-init over `mesh.sock.cbor`
+/// Send one control request to mesh-init over `mesh.sock.fval`
 /// (`SOCK_SEQPACKET` Tagged-CBOR).
 pub(crate) async fn mesh_init_request(
     request: &mesh::protocol::Request,
@@ -1561,7 +1561,7 @@ pub(crate) fn mesh_init_socket_path() -> String {
         return path;
     }
     let root_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock");
-    let root_cbor_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock.cbor");
+    let root_cbor_path = std::path::Path::new("/run/mesh/mesh-init/mesh.sock.fval");
     if root_path.exists() || root_cbor_path.exists() {
         return root_path.to_string_lossy().into_owned();
     }
@@ -1900,10 +1900,10 @@ fn send_start_terminal_to_mesh_init_blocking(
 
 pub(crate) fn mesh_init_seqpacket_socket_path(stream_path: &str) -> String {
     std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| {
-        if stream_path.ends_with(".cbor") {
+        if stream_path.ends_with(".fval") {
             stream_path.to_owned()
         } else {
-            format!("{stream_path}.cbor")
+            format!("{stream_path}.fval")
         }
     })
 }

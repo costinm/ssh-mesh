@@ -4,7 +4,7 @@
 //! ([`HookRegistry::attach_fn`]), custom [`HookHandler`] implementations
 //! ([`HookRegistry::attach_handler`]), portable CBOR [`AsyncHook`] handlers
 //! ([`HookRegistry::attach_async_hook`]), and pluggable declarative [`TriggerCompiler`]
-//! engines (such as `micro_cel::hooks`) without coupling `mesh` to any scripting runtime.
+//! engines (such as `mesh_cel`) without coupling `mesh` to any scripting runtime.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use mesh_api::cbor::{Item, Reader, Writer};
+use fval::compat::{Item, Reader, Writer};
 pub use mesh_api::hook::{
     AsyncHook, AsyncHookFn, HookError, HookFuture, HookLimits, HookPolicy, HookPriority,
     HookResponse, HookVerdict, TriggerSpec, async_hook_fn, find_trigger,
@@ -250,7 +250,7 @@ impl HookMetricsStore {
     }
 }
 
-/// Thread-safe handle allowing external hook engines (such as `micro_cel::hooks`) to record
+/// Thread-safe handle allowing external hook engines (such as `mesh_cel`) to record
 /// active-call metrics into the owning [`HookRegistry`].
 #[derive(Clone, Default)]
 pub struct HookMetricsRecorder {
@@ -449,7 +449,7 @@ pub trait HookHandler: Send + Sync {
 
     /// Execute this handler for a trigger evaluation and produce a [`ChainExecutionReport`].
     ///
-    /// External script engines (such as `micro_cel::hooks`) may override this method to report
+    /// External script engines (such as `mesh_cel`) may override this method to report
     /// remaining node budgets and active external call telemetry directly.
     async fn execute(&self, event: HookEvent, fail_closed: bool) -> ChainExecutionReport {
         let start = Instant::now();
@@ -481,7 +481,7 @@ pub trait HookHandler: Send + Sync {
 /// Pluggable compiler turning a declarative [`TriggerConfig`] into an async [`HookHandler`].
 ///
 /// Host applications register a [`TriggerCompiler`] implementation (for example from
-/// `micro_cel::hooks`) onto [`HookRegistry`] so `mesh` itself stays decoupled from script engines.
+/// `mesh_cel`) onto [`HookRegistry`] so `mesh` itself stays decoupled from script engines.
 pub trait TriggerCompiler: Send + Sync {
     /// Validate and compile `config` for `spec` under clamped `limits`.
     fn compile(
@@ -612,17 +612,19 @@ fn write_json_strict(w: &mut Writer<'_>, value: &Value, depth: usize) -> Result<
             w.text(s);
         }
         Value::Array(items) => {
-            w.array(items.len());
+            w.begin_list();
             for item in items {
                 write_json_strict(w, item, depth + 1)?;
             }
+            w.end();
         }
         Value::Object(map) => {
-            w.map(map.len());
+            w.begin_map();
             for (k, v) in map {
                 w.text(k);
                 write_json_strict(w, v, depth + 1)?;
             }
+            w.end();
         }
     }
     Ok(())
@@ -654,17 +656,19 @@ fn write_json_sanitized(w: &mut Writer<'_>, value: &Value, depth: usize) -> Resu
             w.text(s);
         }
         Value::Array(items) => {
-            w.array(items.len());
+            w.begin_list();
             for item in items {
                 write_json_sanitized(w, item, depth + 1)?;
             }
+            w.end();
         }
         Value::Object(map) => {
-            w.map(map.len());
+            w.begin_map();
             for (k, v) in map {
                 w.text(k);
                 write_json_sanitized(w, v, depth + 1)?;
             }
+            w.end();
         }
     }
     Ok(())
@@ -703,35 +707,34 @@ fn read_cbor_item(reader: &mut Reader<'_>, depth: usize) -> std::result::Result<
     }
     let item = reader.next().ok_or(HookError::Malformed)?;
     match item {
-        Item::Null => Ok(Value::Null),
+        Item::None => Ok(Value::Null),
         Item::Bool(b) => Ok(Value::Bool(b)),
         Item::Uint(u) => Ok(Value::Number(Number::from(u))),
         Item::Neg(_) => {
             let signed = item.as_int().ok_or(HookError::Arith)?;
             Ok(Value::Number(Number::from(signed)))
         }
-        Item::Text(bytes) => {
-            let s = std::str::from_utf8(bytes).map_err(|_| HookError::Malformed)?;
-            Ok(Value::String(s.to_owned()))
-        }
-        Item::Bytes(bytes) => Ok(Value::Array(
-            bytes
-                .iter()
-                .map(|&b| Value::Number(Number::from(b)))
-                .collect(),
-        )),
-        Item::Array(len) => {
-            let mut out = Vec::with_capacity(len.min(1024));
-            for _ in 0..len {
+        Item::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(Value::String(s.to_owned())),
+            Err(_) => Ok(Value::Array(
+                bytes
+                    .iter()
+                    .map(|&b| Value::Number(Number::from(b)))
+                    .collect(),
+            )),
+        },
+        Item::BeginList | Item::BeginSet => {
+            let mut out = Vec::new();
+            while !reader.at_end() {
                 out.push(read_cbor_item(reader, depth + 1)?);
             }
             Ok(Value::Array(out))
         }
-        Item::Map(len) => {
-            let mut out = Map::with_capacity(len.min(1024));
-            for _ in 0..len {
+        Item::BeginMap | Item::BeginTagged => {
+            let mut out = Map::new();
+            while !reader.at_end() {
                 let k = match reader.next().ok_or(HookError::Malformed)? {
-                    Item::Text(b) => std::str::from_utf8(b)
+                    Item::Bytes(b) => std::str::from_utf8(b)
                         .map_err(|_| HookError::Malformed)?
                         .to_owned(),
                     Item::Uint(u) => u.to_string(),
@@ -743,6 +746,7 @@ fn read_cbor_item(reader: &mut Reader<'_>, depth: usize) -> std::result::Result<
             }
             Ok(Value::Object(out))
         }
+        _ => Err(HookError::Malformed),
     }
 }
 
@@ -782,20 +786,21 @@ pub fn encode_tagged_context_with_extras(
     for &(name, tag) in spec.fields {
         let encoded = match fields.get(name) {
             Some(val) => json_to_cel_cbor_sanitized(val)?,
-            None => vec![0xf6],
+            None => vec![fval::wire::op::NONE],
         };
         tagged.push((tag, encoded));
     }
     for &tag in extra_null_tags {
         if !tagged.iter().any(|(existing, _)| *existing == tag) {
-            tagged.push((tag, vec![0xf6]));
+            tagged.push((tag, vec![fval::wire::op::NONE]));
         }
     }
     encode_with_writer(MAX_CBOR_BUFFER_BYTES, |w| {
-        w.map(tagged.len());
+        w.begin_map();
         for (tag, val_bytes) in &tagged {
             w.uint(*tag).raw(val_bytes);
         }
+        w.end();
     })
 }
 
@@ -851,7 +856,7 @@ impl DispatchEntry {
 /// Programmatic hooks ([`HookRegistry::attach_fn`], [`HookRegistry::attach_handler`],
 /// [`HookRegistry::attach_async_hook`]) work without any scripting dependency and interleave
 /// in ascending [`HookPriority`] order with declarative hooks compiled by an optional
-/// [`TriggerCompiler`] (such as `micro_cel::hooks`) across [`HookRegistry::load_configs`] reloads.
+/// [`TriggerCompiler`] (such as `mesh_cel`) across [`HookRegistry::load_configs`] reloads.
 pub struct HookRegistry {
     specs: Vec<TriggerSpec>,
     ceiling: RwLock<HookLimits>,
@@ -1205,7 +1210,7 @@ impl HookRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_api::cbor::Reader as CborReader;
+    use fval::compat::Reader as CborReader;
     use serde_json::json;
 
     const GENERIC_SPECS: &[TriggerSpec] = &[
@@ -1318,7 +1323,7 @@ mod tests {
             "portable-cbor-hook",
             |_spec, payload_cbor| async move {
                 let mut r = CborReader::new(&payload_cbor);
-                assert!(matches!(r.next(), Some(Item::Map(_))));
+                assert!(matches!(r.next(), Some(Item::BeginMap | Item::BeginTagged)));
                 let decoded = cel_cbor_to_json(&payload_cbor)?;
                 assert_eq!(decoded.get("1").and_then(Value::as_str), Some("alice"));
                 let out_cbor = json_to_cel_cbor(&json!({ "checked": true }))?;

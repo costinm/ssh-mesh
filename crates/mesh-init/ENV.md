@@ -145,7 +145,7 @@ Config and identity:
 | `MESH_INIT_FALLBACK_DIR` | `share/mesh-init/fallback` relative to the executable’s install prefix, if present | Read-only core units loaded below the operator directory. A live fallback disables startup seeding. An explicit path overrides discovery; an empty value disables it and retains legacy seeding. |
 | `MESH_INIT_DEFAULTS_DIR` | executable-relative `../share/mesh-init/defaults` | Legacy copy-based seed source, not a live config layer. Explicit `mesh-init seed` copies only missing files into the operator directory. |
 | `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | Exact mesh-init control/API socket path. |
-| `MESH_INIT_SEQPACKET_SOCK` | `${MESH_INIT_SOCK}.cbor` | Tagged-CBOR `SOCK_SEQPACKET` control socket; pairs each CBOR record with any `SCM_RIGHTS` descriptors. |
+| `MESH_INIT_SEQPACKET_SOCK` | `${MESH_INIT_SOCK}.fval` | FVal4 `SOCK_SEQPACKET` control socket; pairs each FVal4 record with any `SCM_RIGHTS` descriptors. |
 | `MESH_INIT_UIDMAP` | `/home/system/etc/uidmap` | Persistent root-mode on-demand app UID/GID map. |
 | `MESH_INIT_UID_MIN` | `2000` | First UID/GID mesh-init may allocate for root-mode on-demand apps. |
 | `MESH_INIT_UID_MAX` | `59999` | Last UID/GID mesh-init may allocate for root-mode on-demand apps. |

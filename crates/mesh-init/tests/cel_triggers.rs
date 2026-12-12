@@ -213,8 +213,8 @@ rules = ["true"]
     };
     apply_config_dir_policy(&mut root_cfg, &root_entry);
     assert_eq!(root_cfg.triggers.len(), 1);
-    // Sanity check CBOR decoder helper import stays exercised cleanly.
-    assert_eq!(cel_cbor_to_json(&[0xf5]).unwrap(), serde_json::json!(true));
+    // Sanity check Part 1 wire decoder helper import stays exercised cleanly.
+    assert_eq!(cel_cbor_to_json(&[0xfa]).unwrap(), serde_json::json!(true));
 }
 
 #[cfg(feature = "advanced-hooks")]
@@ -479,7 +479,7 @@ async fn net_event_and_register_namespace_invoke_local_mesh_call_rpc() {
     use tokio::net::UnixListener;
 
     let dir = tempfile::tempdir().unwrap();
-    let nft_cbor_sock = dir.path().join("nft-policy.sock.cbor");
+    let nft_cbor_sock = dir.path().join("nft-policy.sock.fval");
     let iface_json_sock = dir.path().join("iface-ctrl.sock");
 
     fn name_str(nt: &NameOrTag) -> &str {

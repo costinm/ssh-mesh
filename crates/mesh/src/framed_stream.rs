@@ -197,20 +197,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_api::cbor::Encoder;
+    use fval::wire::Encoder;
 
     #[tokio::test]
     async fn framed_stream_reads_envelope_once_and_preserves_prefetched_body() {
         let (mut client, server) = tokio::io::duplex(128);
         let mut hdr = [0u8; 64];
-        let mut e = Encoder::new(&mut hdr);
-        e.map(3).unwrap();
-        e.str(b"component").unwrap();
-        e.str(b"probe").unwrap();
-        e.str(b"method").unwrap();
-        e.str(b"handler").unwrap();
-        e.str(b"id").unwrap();
-        e.uint(77).unwrap();
+        let mut e = Encoder::from_slice(&mut hdr);
+        e.begin_map().unwrap();
+        e.bytes(b"component").unwrap();
+        e.bytes(b"probe").unwrap();
+        e.bytes(b"method").unwrap();
+        e.bytes(b"handler").unwrap();
+        e.bytes(b"id").unwrap();
+        e.u64(77).unwrap();
+        e.end().unwrap();
         let hdr_len = e.len();
 
         let send = async move {

@@ -202,7 +202,7 @@ pub fn start_mock_mesh_init(
 
     // 3. Remove any stale UDS socket
     let _ = std::fs::remove_file(&socket_path);
-    let seqpacket_path = PathBuf::from(format!("{}.cbor", socket_path.display()));
+    let seqpacket_path = PathBuf::from(format!("{}.fval", socket_path.display()));
     let _ = std::fs::remove_file(&seqpacket_path);
 
     tokio::spawn(async move {

@@ -700,7 +700,7 @@ async fn handle_jsonl_stream(
         Err(e) => return Err(e.into()),
     }
     let prefixed = mesh::wire::PrefixedStream::new(first[0], stream);
-    if (first[0] >> 5) == 5 {
+    if mesh::wire::is_wire_record_prefix(first[0]) {
         return ssh_mesh::quic::handle_gateway_cbor_stream((*node).clone(), prefixed).await;
     }
 

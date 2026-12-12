@@ -24,19 +24,13 @@ pub mod bus;
 /// Transport-independent component call correlation table and envelope validation.
 /// cbindgen:ignore
 #[cfg(feature = "alloc")]
-#[deny(missing_docs)]
-pub mod call;
-
-/// Minimal definite-length CBOR shared by firmware and host implementations,
-/// with `minicbor`-compatible method names where signatures agree.
-/// cbindgen:ignore
-pub mod cbor;
+pub use fval::call;
 
 /// Passive, compile-time component and method descriptors (`ComponentSpec`, `MethodSpec`).
 /// cbindgen:ignore
 pub mod component;
 
-/// Typed CBOR field readers for component method requests (`get_uint`, `get_int`, `get_bool`, `get_bytes`).
+/// Typed `fval::wire` field readers for component method requests (`get_uint`, `get_int`, `get_bool`, `get_bytes`).
 /// cbindgen:ignore
 pub mod fields;
 
@@ -49,7 +43,7 @@ pub mod hook;
 /// Borrowed single-pass request/response envelope codec (`Record`, `Envelope`, `Name`,
 /// and `decode_envelope_prefix`).
 /// cbindgen:ignore
-pub mod envelope;
+pub use fval::envelope;
 
 /// Transport-neutral link-layer traits and metadata (`PeerL2Address`, `LinkInfo`, `PacketLink`).
 /// cbindgen:ignore
@@ -67,7 +61,13 @@ pub mod stream;
 
 /// Compatibility re-export for callers migrating from the former `component-call` crate.
 #[cfg(feature = "alloc")]
-pub use call as component_call;
+pub use fval::call as component_call;
+#[cfg(feature = "alloc")]
+const _: () = assert!(
+    fval::call::ERR_ARG == abi::ERR_ARG
+        && fval::call::ERR_BUSY == abi::ERR_BUSY
+        && fval::call::ERR_SIZE == abi::ERR_SIZE
+);
 pub use component::{ComponentSpec, MethodExecution, MethodSpec, find_component, resolve_method};
 #[cfg(feature = "alloc")]
 pub use hook::{
@@ -76,10 +76,10 @@ pub use hook::{
 };
 
 pub use envelope::{
-    DevicePrefixDecode, DeviceRecord, Envelope, MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record,
-    decode, decode_any, decode_device, decode_device_envelope_prefix, decode_device_prefix,
-    decode_envelope_prefix, decode_prefix, destination, encode_numeric_empty_request,
-    encode_numeric_error, encode_numeric_response,
+    DeviceEnvelope, DevicePrefix, DevicePrefixDecode, DeviceRecord, Envelope, MAX_ENVELOPE_BYTES,
+    Name, PrefixDecode, Record, decode, decode_any, decode_device, decode_device_envelope_prefix,
+    decode_device_prefix, decode_device_request_prefix, decode_envelope_prefix, decode_prefix,
+    destination, encode_numeric_empty_request, encode_numeric_error, encode_numeric_response,
 };
 #[cfg(feature = "alloc")]
 pub use envelope::{encode_error_header, encode_numeric_data_response};
@@ -102,7 +102,7 @@ pub use stream::{PacketStreamHandler, RxOutcome, RxStreamChunk, TxStreamData};
 /// (component/method and by-method field tags).
 ///
 /// The constants are the stable wire identities documented in
-/// `crates/mesh-init/API.md`; `mesh-api-gen --api crates/mesh-init/API.md`
+/// `crates/mesh-init/API.md`; `fval-gen --api crates/mesh-init/API.md`
 /// regenerates this module. Host and peer implementations that speak the
 /// mesh-init control protocol directly (its own seqpacket decoder, and
 /// sibling clients such as the ssh-mesh terminal delegation bridge) build

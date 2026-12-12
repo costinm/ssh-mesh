@@ -1,6 +1,6 @@
-//! AF_UNIX `SOCK_SEQPACKET` transport for tagged-CBOR records and `SCM_RIGHTS`.
+//! AF_UNIX `SOCK_SEQPACKET` transport for FVal4 (`fval::flat`) records and `SCM_RIGHTS`.
 //!
-//! A packet is one complete CBOR record.  Unlike a byte stream, ancillary
+//! Each packet is one 4-byte aligned FVal4 record. Unlike a byte stream, ancillary
 //! data is received with the record that names it, so descriptor-passing
 //! requests cannot be separated from their payload by buffering.
 
@@ -13,7 +13,7 @@ use nix::cmsg_space;
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use tokio::io::unix::AsyncFd;
 
-use crate::cbor::{MAX_RECORD_LEN, decode_record, encode_record};
+use crate::cbor::{MAX_RECORD_LEN, decode_flat_record, encode_flat_record};
 use crate::tagged::TaggedRecord;
 
 pub const MAX_FDS_PER_PACKET: usize = 16;
@@ -260,7 +260,7 @@ impl UnixSeqpacket {
     }
 
     pub async fn send_cbor_record(&self, record: &TaggedRecord, fds: &[RawFd]) -> Result<()> {
-        self.send_packet(&encode_record(record)?, fds).await
+        self.send_packet(&encode_flat_record(record)?, fds).await
     }
 
     pub async fn recv_cbor_record(&self) -> Result<Option<(TaggedRecord, Vec<OwnedFd>)>> {
@@ -268,7 +268,7 @@ impl UnixSeqpacket {
             return Ok(None);
         };
         Ok(Some((
-            decode_record(&packet.bytes).context("decode seqpacket tagged-CBOR record")?,
+            decode_flat_record(&packet.bytes).context("decode seqpacket FVal4 record")?,
             packet.fds,
         )))
     }

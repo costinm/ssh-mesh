@@ -1,4 +1,4 @@
-//! Minimal native-minicbor socket-activated mesh service.
+//! Minimal native-wire socket-activated mesh service.
 
 use std::sync::Arc;
 
@@ -7,21 +7,19 @@ use mesh::registry::ServiceRegistry;
 use mesh::server::MeshListener;
 use mesh::tagged::{NameOrTag, TaggedRecord};
 use mesh::wire::{
-    TaggedRecordHandler, decode_minicbor_request, encode_minicbor_response, serve_cbor_session,
+    TaggedRecordHandler, decode_wire_request, encode_wire_response, serve_cbor_session,
 };
-use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
 
-#[derive(Decode)]
-#[cbor(map)]
+#[derive(Deserialize)]
 struct EchoRequest {
-    #[n(1)]
+    #[serde(rename = "1")]
     value: String,
 }
 
-#[derive(Encode)]
-#[cbor(map)]
+#[derive(Serialize)]
 struct EchoResponse {
-    #[n(1)]
+    #[serde(rename = "1")]
     value: String,
 }
 
@@ -42,10 +40,10 @@ impl TaggedRecordHandler for Echo {
             bail!("unknown method");
         }
 
-        let EchoRequest { value } = decode_minicbor_request(&request)?;
-        Ok(Some(encode_minicbor_response(
+        let EchoRequest { value } = decode_wire_request(&request)?;
+        Ok(Some(encode_wire_response(
             &request,
-            EchoResponse { value },
+            &EchoResponse { value },
         )?))
     }
 }

@@ -101,14 +101,14 @@ mesh example tool status
 ```
 
 `API.md` remains the source of truth and may mark methods public or private;
-the standalone `mesh-api-gen` emits the public catalog, JSON Schema, and
+the standalone `fval-gen` emits the public catalog, JSON Schema, and
 no-std numeric IDs. A documented Rust serde struct can generate a reviewed
 API.md block as an authoring convenience, but no generator/reflection
 dependency reaches services or firmware.
 
 The core catalog is checked in at `resources/tools.json`, with matching
 `resources/schema.json` and `src/generated_api_ids.rs`. The `mesh-cli` build
-gate runs `mesh-api-gen --check` against all three artifacts.
+gate runs `fval-gen --check` against all three artifacts.
 During local development,
 `MESH_RES_DIR` can point at a crate's `resources/` directory for service-owned
 runtime resources. Client-side schema resolution uses a unified cache layout:

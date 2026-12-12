@@ -27,7 +27,10 @@ use mesh::{
 use quic_link::AssocCryptoConfig;
 use quic_link::mux::{QuicUdpClient, QuicUdpListener};
 
-/// Version word for unencrypted `0x444d_0002` tagged-CBOR long-header datagrams.
+/// Version word for `0x444d_0002` tagged-CBOR long-header datagrams.
+///
+/// Kept intentionally (encryption planned separately) because on ESP32 these direct datagrams
+/// have lower overhead and are simpler than QUIC datagrams inside a framed QUIC payload.
 pub const VERSION_CBOR_DGRAM: u32 = 0x444d_0002;
 
 static TAKEN_UDP_FDS: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
@@ -1583,6 +1586,10 @@ where
 
 /// Serve both `0x444d_0002` CBOR datagrams (via `on_version`) and `quic-mux`
 /// tagged-CBOR streams on `listener` using `handler`.
+///
+/// `0x444d_0002` datagrams remain supported alongside QUIC streams (encryption planned separately)
+/// because on ESP32 they have lower overhead and are simpler than QUIC datagrams inside a framed
+/// QUIC payload.
 pub async fn serve_records_listener<H: TaggedRecordHandler + 'static>(
     listener: QuicUdpListener,
     handler: Arc<H>,
@@ -1710,23 +1717,23 @@ where
         let mut retained = true;
         let mut active = false;
         if let Some(fields) = envelope.record().and_then(|rec| rec.fields) {
-            let mut d = mesh::mesh_api::cbor::Decoder::new(fields);
-            if let Some((5, count)) = d.head() {
-                for _ in 0..count {
-                    let Some(k) = d.uint() else { break };
+            let mut d = fval::wire::Decoder::new(fields);
+            if d.begin_tagged_or_map().is_ok() {
+                while !d.at_container_end() {
+                    let Ok(k) = d.u64() else { break };
                     match k {
                         1 => {
-                            if let Some(v) = d.uint().and_then(|v| u32::try_from(v).ok()) {
+                            if let Ok(v) = d.u64().and_then(|v| u32::try_from(v).map_err(|_| fval::Error::Bounds)) {
                                 duration_ms = v;
                             }
                         }
                         2 => {
-                            if let Some(v) = d.boolean() {
+                            if let Ok(v) = d.bool() {
                                 retained = v;
                             }
                         }
                         3 => {
-                            if let Some(v) = d.boolean() {
+                            if let Ok(v) = d.bool() {
                                 active = v;
                             }
                         }

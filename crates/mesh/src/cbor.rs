@@ -1,20 +1,19 @@
-//! Compact, schema-guided CBOR records for mesh transports.
+//! Compact, schema-guided Part 1 (`fval::wire`) records for mesh transports.
 //!
-//! A record has a compact envelope map and a nested payload map. JSON-RPC's
-//! `jsonrpc`, `params`, and `result` wrappers are not part of this wire format.
+//! A record has a compact `TAGGED` (`0xF4`) envelope and a nested payload container.
+//! JSON-RPC's `jsonrpc`, `params`, and `result` wrappers are not part of this wire format.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail};
-use minicbor::{Decoder, Encoder, data::Type};
+use fval::flat::{Builder as FlatBuilder, Flat, Kind as FlatKind, Val as FlatVal};
+use fval::wire::{Decoder, Encoder, Token};
 use serde_json::{Map, Number, Value};
 
 use crate::tagged::{NameOrTag, TaggedRecord};
 
 pub const MAX_RECORD_LEN: usize = 64 * 1024;
 /// Firmware UART/BLE control records are deliberately bounded below 4 KiB.
-/// This matches `fw/esp32/rust` and leaves `0xff * 4000 || 0x0000` available
-/// as an unambiguous serial resynchronization marker.
 pub const ESP_RECORD_MAX: usize = 4_000;
 pub const METHOD: u16 = 0;
 pub const ID: u16 = 1;
@@ -65,84 +64,165 @@ const COMMON: &[(u16, &str)] = &[
     (CODE, "code"),
 ];
 
-/// Encode the format-neutral gateway record. Root keys are deliberately
-/// one-based so the same schema IDs are valid protobuf field numbers.
+fn map_wire_err(e: fval::Error) -> anyhow::Error {
+    anyhow!("wire error: {e}")
+}
+
+/// Encode the format-neutral gateway record as a Part 1 `TAGGED` (`0xF4`) container.
+/// Root keys are strictly ascending (`1..=10`) so the same schema IDs are valid protobuf field numbers.
 pub fn encode_record(record: &TaggedRecord) -> Result<Vec<u8>> {
     record.kind()?;
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes);
-    let fields = 2
-        + usize::from(record.id.is_some())
-        + usize::from(!record.params.is_empty())
-        + usize::from(!record.env.is_empty())
-        + usize::from(record.result.is_some())
-        + usize::from(record.error.is_some())
-        + usize::from(record.to.is_some())
-        + usize::from(record.timeout.is_some())
-        + usize::from(record.data.is_some());
-    encoder.map(fields as u64)?;
-    encoder.u8(1)?;
+    let mut encoder = Encoder::to_vec();
+    encoder.begin_tagged().map_err(map_wire_err)?;
+    encoder.u64(1).map_err(map_wire_err)?;
     encode_name_or_tag(&mut encoder, &record.component)?;
-    encoder.u8(2)?;
+    encoder.u64(2).map_err(map_wire_err)?;
     encode_name_or_tag(&mut encoder, &record.method)?;
     if let Some(id) = &record.id {
-        encoder.u8(3)?;
+        encoder.u64(3).map_err(map_wire_err)?;
         encode_value(&mut encoder, id)?;
     }
     if !record.params.is_empty() {
-        encoder.u8(4)?.array(record.params.len() as u64)?;
+        encoder.u64(4).map_err(map_wire_err)?;
+        encoder.begin_list().map_err(map_wire_err)?;
         for value in &record.params {
             encode_value(&mut encoder, value)?;
         }
+        encoder.end().map_err(map_wire_err)?;
     }
     if !record.env.is_empty() {
-        encoder.u8(5)?.map(record.env.len() as u64)?;
-        for (key, value) in &record.env {
-            // A `_hex`/`_b64` name suffix marks a byte string, as for nested keys (see
-            // `encode_value`); `TaggedSchema::encode_request` sets it for `hex`-kind fields.
-            if let NameOrTag::Name(name) = key
-                && let Some((stripped, bytes)) = encoded_byte_field(name, value)?
-            {
-                if let Ok(tag) = stripped.parse::<u32>() {
-                    encoder.u32(tag)?;
-                } else {
-                    encoder.str(stripped)?;
-                }
-                encoder.bytes(&bytes)?;
-                continue;
-            }
-            encode_name_or_tag(&mut encoder, key)?;
-            encode_value(&mut encoder, value)?;
-        }
+        encoder.u64(5).map_err(map_wire_err)?;
+        encode_env_map(&mut encoder, &record.env)?;
     }
     if let Some(result) = &record.result {
-        encoder.u8(6)?;
+        encoder.u64(6).map_err(map_wire_err)?;
         encode_value(&mut encoder, result)?;
     }
     if let Some(error) = &record.error {
-        encoder.u8(7)?;
+        encoder.u64(7).map_err(map_wire_err)?;
         encode_value(&mut encoder, error)?;
     }
     if let Some(timeout) = record.timeout {
-        encoder.u8(8)?.u64(timeout)?;
+        encoder.u64(8).map_err(map_wire_err)?;
+        encoder.u64(timeout).map_err(map_wire_err)?;
     }
     if let Some(to) = &record.to {
-        encoder.u8(9)?;
+        encoder.u64(9).map_err(map_wire_err)?;
         encode_value(&mut encoder, to)?;
     }
     if let Some(data) = &record.data {
-        encoder.u8(10)?.bytes(data)?;
+        encoder.u64(10).map_err(map_wire_err)?;
+        encoder.bytes(data).map_err(map_wire_err)?;
     }
-    Ok(bytes)
+    encoder.end().map_err(map_wire_err)?;
+    Ok(encoder.finish_vec())
+}
+
+fn encode_env_map(
+    encoder: &mut Encoder<Vec<u8>>,
+    env: &BTreeMap<NameOrTag, Value>,
+) -> Result<()> {
+    enum EnvEntry<'a> {
+        Tag(u32, &'a Value, Option<Vec<u8>>),
+        Name(&'a str, &'a Value, Option<Vec<u8>>),
+    }
+    let mut entries = Vec::with_capacity(env.len());
+    let mut all_valid_tags = true;
+    for (key, value) in env {
+        if let NameOrTag::Name(name) = key
+            && let Some((stripped, bytes)) = encoded_byte_field(name, value)?
+        {
+            if let Ok(tag) = stripped.parse::<u32>()
+                && tag >= 1
+                && tag <= fval::MAX_TAG
+            {
+                entries.push(EnvEntry::Tag(tag, value, Some(bytes)));
+            } else {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Name(stripped, value, Some(bytes)));
+            }
+            continue;
+        }
+        match key {
+            NameOrTag::Tag(tag) if *tag >= 1 && *tag <= fval::MAX_TAG => {
+                entries.push(EnvEntry::Tag(*tag, value, None));
+            }
+            NameOrTag::Tag(tag) => {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Tag(*tag, value, None));
+            }
+            NameOrTag::Name(name) => {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Name(name.as_str(), value, None));
+            }
+        }
+    }
+
+    if all_valid_tags {
+        entries.sort_by_key(|e| match e {
+            EnvEntry::Tag(t, _, _) => *t,
+            EnvEntry::Name(_, _, _) => 0,
+        });
+        // Verify strictly ascending (no duplicate tags after stripping `_hex`/`_b64`).
+        let strictly_ascending = entries.windows(2).all(|w| {
+            let EnvEntry::Tag(a, _, _) = w[0] else {
+                return false;
+            };
+            let EnvEntry::Tag(b, _, _) = w[1] else {
+                return false;
+            };
+            a < b
+        });
+        if strictly_ascending {
+            encoder.begin_tagged().map_err(map_wire_err)?;
+            for entry in entries {
+                if let EnvEntry::Tag(tag, value, raw_bytes) = entry {
+                    encoder.u64(u64::from(tag)).map_err(map_wire_err)?;
+                    if let Some(bytes) = raw_bytes {
+                        encoder.bytes(&bytes).map_err(map_wire_err)?;
+                    } else {
+                        encode_value(encoder, value)?;
+                    }
+                }
+            }
+            encoder.end().map_err(map_wire_err)?;
+            return Ok(());
+        }
+    }
+
+    encoder.begin_map().map_err(map_wire_err)?;
+    for entry in entries {
+        match entry {
+            EnvEntry::Tag(tag, value, raw_bytes) => {
+                encoder.u64(u64::from(tag)).map_err(map_wire_err)?;
+                if let Some(bytes) = raw_bytes {
+                    encoder.bytes(&bytes).map_err(map_wire_err)?;
+                } else {
+                    encode_value(encoder, value)?;
+                }
+            }
+            EnvEntry::Name(name, value, raw_bytes) => {
+                encoder.bytes(name.as_bytes()).map_err(map_wire_err)?;
+                if let Some(bytes) = raw_bytes {
+                    encoder.bytes(&bytes).map_err(map_wire_err)?;
+                } else {
+                    encode_value(encoder, value)?;
+                }
+            }
+        }
+    }
+    encoder.end().map_err(map_wire_err)?;
+    Ok(())
 }
 
 /// Decode a gateway record without requiring a schema. Unknown numeric names
 /// remain numeric and become `@N` only in text/JSON adapters.
 pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
     let mut decoder = Decoder::new(bytes);
-    let fields = decoder
-        .map()?
-        .ok_or_else(|| anyhow!("indefinite tagged-CBOR root map is unsupported"))?;
+    match decoder.next().map_err(map_wire_err)? {
+        Token::BeginTagged | Token::BeginMap => {}
+        other => bail!("record root must be TAGGED or MAP, got {other:?}"),
+    }
     let mut component = None;
     let mut method = None;
     let mut id = None;
@@ -154,8 +234,9 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
     let mut timeout = None;
     let mut data = None;
 
-    for _ in 0..fields {
-        match decoder.u64()? {
+    while !decoder.consume_break() {
+        let key = decoder.u64().map_err(map_wire_err)?;
+        match key {
             1 => component = Some(decode_name_or_tag(&decode_value(&mut decoder)?)?),
             2 => method = Some(decode_name_or_tag(&decode_value(&mut decoder)?)?),
             3 => id = Some(decode_value(&mut decoder)?),
@@ -163,18 +244,14 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
                 params = decode_value(&mut decoder)?
                     .as_array()
                     .cloned()
-                    .ok_or_else(|| anyhow!("tagged-CBOR params must be an array"))?;
+                    .ok_or_else(|| anyhow!("tagged record params must be an array"))?;
             }
             5 => {
                 let values = decode_value(&mut decoder)?;
                 let values = values
                     .as_object()
-                    .ok_or_else(|| anyhow!("tagged-CBOR fields must be a map"))?;
+                    .ok_or_else(|| anyhow!("tagged record fields must be a map"))?;
                 for (key, value) in values {
-                    // `decode_value` represents a CBOR map key as a JSON object key.
-                    // Recover the numeric tagged-CBOR spelling here; text keys remain
-                    // names. Native TaggedValue will remove this bridge entirely, but
-                    // this keeps generated numeric schemas correct in the interim.
                     let key = key
                         .parse::<u32>()
                         .map(NameOrTag::Tag)
@@ -184,18 +261,14 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
             }
             6 => result = Some(decode_value(&mut decoder)?),
             7 => error = Some(decode_value(&mut decoder)?),
-            8 => timeout = Some(decoder.u64()?),
+            8 => timeout = Some(decoder.u64().map_err(map_wire_err)?),
             9 => to = Some(decode_value(&mut decoder)?),
-            // Unlike ordinary handler fields, data is never materialized as
-            // the `base64:` JSON compatibility value. This is the one owned
-            // copy required by the host session object; forwarding and
-            // re-encoding use these bytes directly.
-            10 => data = Some(decoder.bytes()?.to_vec()),
-            _ => decoder.skip()?,
+            10 => data = Some(decoder.bytes().map_err(map_wire_err)?.to_vec()),
+            _ => decoder.skip().map_err(map_wire_err)?,
         }
     }
-    if decoder.position() != bytes.len() {
-        bail!("trailing CBOR data");
+    if !decoder.is_finished() {
+        bail!("trailing wire data");
     }
     let is_reply = result.is_some() || error.is_some();
     let mut record = TaggedRecord {
@@ -218,10 +291,6 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
         timeout,
         data,
     };
-    // DMesh tagged-CBOR responses retain the numeric component and method
-    // that selected the handler. The generic gateway response form leaves
-    // both empty. They describe the same correlation result, so normalize
-    // the former at this boundary before enforcing the generic envelope kind.
     if is_reply {
         record.component = NameOrTag::default();
         record.method = NameOrTag::default();
@@ -230,79 +299,66 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
     Ok(record)
 }
 
-fn encode_name_or_tag(encoder: &mut Encoder<&mut Vec<u8>>, value: &NameOrTag) -> Result<()> {
+fn encode_name_or_tag(encoder: &mut Encoder<Vec<u8>>, value: &NameOrTag) -> Result<()> {
     match value {
-        NameOrTag::Name(value) => encoder.str(value)?,
-        NameOrTag::Tag(value) => encoder.u32(*value)?,
+        NameOrTag::Name(value) => encoder.bytes(value.as_bytes()).map_err(map_wire_err)?,
+        NameOrTag::Tag(value) => encoder.u64(u64::from(*value)).map_err(map_wire_err)?,
     };
     Ok(())
 }
 
-/// Encode only a record's tagged field map for a native minicbor handler.
+/// Encode only a record's tagged field map as Part 1 wire bytes.
 pub fn encode_record_fields(record: &TaggedRecord) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes);
-    encoder.map(record.env.len() as u64)?;
-    for (key, value) in &record.env {
-        encode_name_or_tag(&mut encoder, key)?;
-        encode_value(&mut encoder, value)?;
-    }
-    Ok(bytes)
+    let mut encoder = Encoder::to_vec();
+    encode_env_map(&mut encoder, &record.env)?;
+    Ok(encoder.finish_vec())
 }
 
-/// Decode one native minicbor value into the generic response envelope.
-/// Encode one JSON value as a CBOR item: the inverse of [`decode_value_bytes`],
+/// Encode one JSON value as a Part 1 wire item: the inverse of [`decode_value_bytes`],
 /// with the same conventions (numeric string keys become integer keys, and a
 /// `_hex` or `_b64` key suffix marks a byte string).
 pub fn encode_value_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes);
+    let mut encoder = Encoder::to_vec();
     encode_value(&mut encoder, value)?;
-    Ok(bytes)
+    Ok(encoder.finish_vec())
 }
 
-/// Encode a JSON value as definite-length CBOR keeping all JSON object keys as
-/// CBOR text strings (no numeric-key or `_hex`/`_b64` translation), matching
-/// `mesh-api-gen`'s `api.cbor` encoding.
+/// Encode a JSON value as Part 1 wire keeping all JSON object keys as byte/text strings
+/// (no numeric-key or `_hex`/`_b64` translation), matching `mesh-api-gen`'s `api.cbor` encoding.
 pub fn encode_plain_value_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes);
+    let mut encoder = Encoder::to_vec();
     encode_plain_value(&mut encoder, value)?;
-    Ok(bytes)
+    Ok(encoder.finish_vec())
 }
 
-pub(crate) fn encode_plain_value(encoder: &mut Encoder<&mut Vec<u8>>, value: &Value) -> Result<()> {
+pub(crate) fn encode_plain_value(encoder: &mut Encoder<Vec<u8>>, value: &Value) -> Result<()> {
     match value {
-        Value::Null => {
-            encoder.null()?;
-        }
-        Value::Bool(value) => {
-            encoder.bool(*value)?;
-        }
+        Value::Null => encoder.none().map_err(map_wire_err)?,
+        Value::Bool(value) => encoder.bool(*value).map_err(map_wire_err)?,
         Value::Number(value) => {
             if let Some(value) = value.as_u64() {
-                encoder.u64(value)?;
+                encoder.u64(value).map_err(map_wire_err)?;
             } else if let Some(value) = value.as_i64() {
-                encoder.i64(value)?;
+                encoder.i64(value).map_err(map_wire_err)?;
             } else {
-                encoder.f64(value.as_f64().unwrap())?;
+                encoder.f64(value.as_f64().unwrap()).map_err(map_wire_err)?;
             }
         }
-        Value::String(value) => {
-            encoder.str(value)?;
-        }
+        Value::String(value) => encoder.bytes(value.as_bytes()).map_err(map_wire_err)?,
         Value::Array(values) => {
-            encoder.array(values.len() as u64)?;
+            encoder.begin_list().map_err(map_wire_err)?;
             for value in values {
                 encode_plain_value(encoder, value)?;
             }
+            encoder.end().map_err(map_wire_err)?;
         }
         Value::Object(values) => {
-            encoder.map(values.len() as u64)?;
+            encoder.begin_map().map_err(map_wire_err)?;
             for (key, value) in values {
-                encoder.str(key)?;
+                encoder.bytes(key.as_bytes()).map_err(map_wire_err)?;
                 encode_plain_value(encoder, value)?;
             }
+            encoder.end().map_err(map_wire_err)?;
         }
     }
     Ok(())
@@ -311,8 +367,8 @@ pub(crate) fn encode_plain_value(encoder: &mut Encoder<&mut Vec<u8>>, value: &Va
 pub fn decode_value_bytes(bytes: &[u8]) -> Result<Value> {
     let mut decoder = Decoder::new(bytes);
     let value = decode_value(&mut decoder)?;
-    if decoder.position() != bytes.len() {
-        bail!("trailing CBOR value data");
+    if !decoder.is_finished() {
+        bail!("trailing wire value data");
     }
     Ok(value)
 }
@@ -351,7 +407,6 @@ impl Catalog {
                 continue;
             };
             let annotation = tool.get("x-mesh-cbor").or_else(|| tool.get("x-cbor"));
-            // mesh-api-gen writes the method number as `x-method-index` and each field's tag as `x-protobuf-index`.
             let method_id = annotation
                 .and_then(|a| a.get("id"))
                 .and_then(Value::as_u64)
@@ -360,7 +415,7 @@ impl Catalog {
                 continue;
             }
             if let Some(id) = method_id {
-                let id = u16::try_from(id).context("CBOR method id exceeds u16")?;
+                let id = u16::try_from(id).context("method id exceeds u16")?;
                 catalog.methods.insert(name.to_owned(), id);
                 catalog.method_names.insert(id, name.to_owned());
             }
@@ -378,7 +433,7 @@ impl Catalog {
                     {
                         fields.insert(
                             field.clone(),
-                            u16::try_from(id).context("CBOR field id exceeds u16")?,
+                            u16::try_from(id).context("field id exceeds u16")?,
                         );
                     }
                 }
@@ -401,29 +456,26 @@ pub fn encode_json(value: &Value, catalog: &Catalog) -> Result<Vec<u8>> {
         .get("method")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let mut encoded = Vec::new();
-    let mut encoder = Encoder::new(&mut encoded);
-    // Indefinite maps permit a gateway to stream a payload without first
-    // materialising it merely to calculate its map length.
-    encoder.begin_map()?;
+    let mut encoder = Encoder::to_vec();
+    encoder.begin_map().map_err(map_wire_err)?;
     for (id, name) in COMMON {
         if *id == PAYLOAD {
             continue;
         }
         if let Some(value) = object.get(*name) {
-            encoder.u16(*id)?;
-            if *id == METHOD {
-                if let Some(name) = value.as_str() {
-                    if let Some(id) = catalog.methods.get(name) {
-                        encoder.u16(*id)?;
-                        continue;
-                    }
-                }
+            encoder.u64(u64::from(*id)).map_err(map_wire_err)?;
+            if *id == METHOD
+                && let Some(name) = value.as_str()
+                && let Some(id) = catalog.methods.get(name)
+            {
+                encoder.u64(u64::from(*id)).map_err(map_wire_err)?;
+                continue;
             }
             encode_value(&mut encoder, value)?;
         }
     }
-    encoder.u16(PAYLOAD)?.begin_map()?;
+    encoder.u64(u64::from(PAYLOAD)).map_err(map_wire_err)?;
+    encoder.begin_map().map_err(map_wire_err)?;
     for (name, value) in &object {
         if COMMON.iter().any(|(_, common)| *common == name) {
             continue;
@@ -433,35 +485,37 @@ pub fn encode_json(value: &Value, catalog: &Catalog) -> Result<Vec<u8>> {
             .get(method.as_deref().unwrap_or_default())
             .and_then(|fields| fields.get(name))
         {
-            Some(id) => encoder.u16(*id)?,
-            None => encoder.str(name)?,
+            Some(id) => encoder.u64(u64::from(*id)).map_err(map_wire_err)?,
+            None => encoder.bytes(name.as_bytes()).map_err(map_wire_err)?,
         };
         encode_value(&mut encoder, value)?;
     }
     if let Some(value) = object.get("payload") {
-        encoder.str("data")?;
+        encoder.bytes(b"data").map_err(map_wire_err)?;
         encode_value(&mut encoder, value)?;
     }
-    encoder.end()?.end()?;
+    encoder.end().map_err(map_wire_err)?;
+    encoder.end().map_err(map_wire_err)?;
+    let encoded = encoder.finish_vec();
     if encoded.len() > MAX_RECORD_LEN {
-        bail!("CBOR record exceeds {MAX_RECORD_LEN} bytes");
+        bail!("wire record exceeds {MAX_RECORD_LEN} bytes");
     }
     Ok(encoded)
 }
 
-/// Decode a compact CBOR envelope to a JSON object with a nested `payload`.
+/// Decode a compact wire envelope to a JSON object with a nested `payload`.
 pub fn decode_json(bytes: &[u8], catalog: &Catalog) -> Result<Value> {
     if bytes.len() > MAX_RECORD_LEN {
-        bail!("CBOR record exceeds {MAX_RECORD_LEN} bytes");
+        bail!("wire record exceeds {MAX_RECORD_LEN} bytes");
     }
     let mut decoder = Decoder::new(bytes);
     let root = decode_value(&mut decoder)?;
-    if decoder.position() != bytes.len() {
-        bail!("trailing CBOR data");
+    if !decoder.is_finished() {
+        bail!("trailing wire data");
     }
     let root = root
         .as_object()
-        .ok_or_else(|| anyhow!("CBOR record must be a map"))?;
+        .ok_or_else(|| anyhow!("wire record must be a map"))?;
     let mut object = Map::new();
     let method = root.get(&METHOD.to_string()).and_then(|value| match value {
         Value::String(value) => Some(value.clone()),
@@ -492,7 +546,7 @@ pub fn decode_json(bytes: &[u8], catalog: &Catalog) -> Result<Value> {
 
 fn rename_payload(value: Value, method: Option<&str>, catalog: &Catalog) -> Result<Value> {
     let Value::Object(values) = value else {
-        bail!("CBOR payload must be a map");
+        bail!("wire payload must be a map");
     };
     let mut payload = Map::new();
     for (key, value) in values {
@@ -518,7 +572,7 @@ fn rename_payload(value: Value, method: Option<&str>, catalog: &Catalog) -> Resu
 fn flatten(value: &Value) -> Result<Map<String, Value>> {
     let source = value
         .as_object()
-        .ok_or_else(|| anyhow!("CBOR input must be a JSON object"))?;
+        .ok_or_else(|| anyhow!("wire input must be a JSON object"))?;
     let mut flat = Map::new();
     for (key, value) in source {
         if key == "jsonrpc" {
@@ -535,62 +589,46 @@ fn flatten(value: &Value) -> Result<Map<String, Value>> {
     Ok(flat)
 }
 
-fn encode_value(encoder: &mut Encoder<&mut Vec<u8>>, value: &Value) -> Result<()> {
+fn encode_value(encoder: &mut Encoder<Vec<u8>>, value: &Value) -> Result<()> {
     match value {
-        Value::Null => {
-            encoder.null()?;
-        }
-        Value::Bool(value) => {
-            encoder.bool(*value)?;
-        }
+        Value::Null => encoder.none().map_err(map_wire_err)?,
+        Value::Bool(value) => encoder.bool(*value).map_err(map_wire_err)?,
         Value::Number(value) => {
             if let Some(value) = value.as_u64() {
-                encoder.u64(value)?;
+                encoder.u64(value).map_err(map_wire_err)?;
             } else if let Some(value) = value.as_i64() {
-                encoder.i64(value)?;
+                encoder.i64(value).map_err(map_wire_err)?;
             } else {
-                encoder.f64(value.as_f64().unwrap())?;
+                encoder.f64(value.as_f64().unwrap()).map_err(map_wire_err)?;
             }
         }
-        Value::String(value) => {
-            encoder.str(value)?;
-        }
+        Value::String(value) => encoder.bytes(value.as_bytes()).map_err(map_wire_err)?,
         Value::Array(values) => {
-            encoder.array(values.len() as u64)?;
+            encoder.begin_list().map_err(map_wire_err)?;
             for value in values {
                 encode_value(encoder, value)?;
             }
+            encoder.end().map_err(map_wire_err)?;
         }
         Value::Object(values) => {
-            encoder.map(values.len() as u64)?;
+            encoder.begin_map().map_err(map_wire_err)?;
             for (key, value) in values {
-                // JSON object keys are necessarily strings.  Preserve the
-                // schema-free numeric projection: {"1": 4} is CBOR {1: 4},
-                // not {"1": 4}.  Non-numeric keys remain text and this
-                // applies recursively to nested maps as well.
-                //
-                // JSON has no byte-string scalar, so binary intent is carried
-                // by the key instead of the value: a `_hex` or `_b64` key
-                // suffix marks a text field as an encoded byte string and is
-                // removed after parsing ({"payload_hex": "0a0b"} is CBOR
-                // {"payload": h'0a0b'}). Keys are schema-controlled while
-                // values are arbitrary text, so ordinary string payloads are
-                // never silently reinterpreted as bytes.
                 if let Some((name, bytes)) = encoded_byte_field(key, value)? {
                     if let Ok(tag) = name.parse::<u32>() {
-                        encoder.u32(tag)?;
+                        encoder.u64(u64::from(tag)).map_err(map_wire_err)?;
                     } else {
-                        encoder.str(name)?;
+                        encoder.bytes(name.as_bytes()).map_err(map_wire_err)?;
                     }
-                    encoder.bytes(&bytes)?;
+                    encoder.bytes(&bytes).map_err(map_wire_err)?;
                 } else if let Ok(key) = key.parse::<u32>() {
-                    encoder.u32(key)?;
+                    encoder.u64(u64::from(key)).map_err(map_wire_err)?;
                     encode_value(encoder, value)?;
                 } else {
-                    encoder.str(key)?;
+                    encoder.bytes(key.as_bytes()).map_err(map_wire_err)?;
                     encode_value(encoder, value)?;
                 }
             }
+            encoder.end().map_err(map_wire_err)?;
         }
     }
     Ok(())
@@ -634,131 +672,480 @@ fn decode_hex(value: &str) -> Result<Vec<u8>> {
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(value.len() / 4 * 3);
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    let mut padding = false;
-    for byte in value.bytes() {
-        let digit = match byte {
-            b'A'..=b'Z' => (byte - b'A') as u32,
-            b'a'..=b'z' => (byte - b'a' + 26) as u32,
-            b'0'..=b'9' => (byte - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                padding = true;
-                continue;
-            }
-            _ => bail!("invalid base64 byte string"),
-        };
-        if padding {
-            bail!("base64 byte string has data after padding");
-        }
-        acc = (acc << 6) | digit;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Ok(out)
+    fval_convert::b64_decode(value).map_err(|_| anyhow!("invalid base64 byte string"))
 }
 
 fn decode_key(decoder: &mut Decoder<'_>) -> Result<Key> {
-    match decoder.datatype()? {
-        Type::U8 | Type::U16 | Type::U32 => Ok(Key::Num(decoder.u32()?)),
-        Type::U64 => Ok(Key::Num(
-            u32::try_from(decoder.u64()?).context("CBOR map key exceeds u32")?,
-        )),
-        Type::String => Ok(Key::Text(decoder.str()?.to_owned())),
-        value => bail!("unsupported CBOR map key {value:?}"),
+    match decoder.next().map_err(map_wire_err)? {
+        Token::Uint(v) => Ok(Key::Num(u32::try_from(v).context("map key exceeds u32")?)),
+        Token::Bytes(b) => {
+            let s = std::str::from_utf8(b).context("map key is not valid UTF-8")?;
+            Ok(Key::Text(s.to_owned()))
+        }
+        other => bail!("unsupported map key {other:?}"),
+    }
+}
+
+fn bytes_to_json(b: &[u8]) -> Value {
+    let is_printable_text = !b
+        .iter()
+        .any(|&c| c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r'));
+    if is_printable_text && let Ok(s) = std::str::from_utf8(b) {
+        Value::String(s.to_owned())
+    } else {
+        Value::String(format!("base64:{}", base64(b)))
     }
 }
 
 pub(crate) fn decode_value(decoder: &mut Decoder<'_>) -> Result<Value> {
-    Ok(match decoder.datatype()? {
-        Type::Null => {
-            decoder.null()?;
-            Value::Null
-        }
-        Type::Bool => Value::Bool(decoder.bool()?),
-        Type::U8 | Type::U16 | Type::U32 => Value::Number(Number::from(decoder.u64()?)),
-        Type::U64 => Value::Number(Number::from(decoder.u64()?)),
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
-            Value::Number(Number::from(decoder.i64()?))
-        }
-        Type::F16 | Type::F32 | Type::F64 => Number::from_f64(decoder.f64()?)
+    Ok(match decoder.next().map_err(map_wire_err)? {
+        Token::None => Value::Null,
+        Token::Bool(b) => Value::Bool(b),
+        Token::Uint(v) => Value::Number(Number::from(v)),
+        Token::Neg(v) => Value::Number(Number::from(v)),
+        Token::F32(v) => Number::from_f64(f64::from(v))
             .map(Value::Number)
-            .ok_or_else(|| anyhow!("non-finite CBOR float"))?,
-        Type::String => Value::String(decoder.str()?.to_owned()),
-        Type::Bytes => Value::String(format!("base64:{}", base64(decoder.bytes()?))),
-        Type::Array | Type::ArrayIndef => {
-            let count = decoder.array()?;
-            let mut out = Vec::new();
-            while count
-                .map(|count| out.len() < count as usize)
-                .unwrap_or_else(|| decoder.datatype().ok() != Some(Type::Break))
-            {
-                out.push(decode_value(decoder)?);
+            .ok_or_else(|| anyhow!("non-finite float"))?,
+        Token::F64(v) => Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| anyhow!("non-finite float"))?,
+        Token::Bytes(b) => bytes_to_json(b),
+        Token::BeginChunkedBytes => {
+            let mut raw = Vec::new();
+            while let Some(chunk) = decoder.next_chunk().map_err(map_wire_err)? {
+                raw.extend_from_slice(chunk);
             }
-            if count.is_none() {
-                decoder.skip()?;
+            bytes_to_json(&raw)
+        }
+        Token::BeginList | Token::BeginSet => {
+            let mut out = Vec::new();
+            while !decoder.consume_break() {
+                out.push(decode_value(decoder)?);
             }
             Value::Array(out)
         }
-        Type::Map | Type::MapIndef => {
-            let count = decoder.map()?;
+        Token::BeginMap | Token::BeginTagged => {
             let mut out = Map::new();
-            while count
-                .map(|count| out.len() < count as usize)
-                .unwrap_or_else(|| decoder.datatype().ok() != Some(Type::Break))
-            {
+            while !decoder.consume_break() {
                 let key = match decode_key(decoder)? {
                     Key::Num(id) => id.to_string(),
                     Key::Text(key) => key,
                 };
                 out.insert(key, decode_value(decoder)?);
             }
-            if count.is_none() {
-                decoder.skip()?;
+            Value::Object(out)
+        }
+        Token::Vec { stride, count, data } => {
+            let mut arr = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let off = i * stride as usize;
+                let elem = &data[off..off + stride as usize];
+                arr.push(match stride {
+                    1 => Value::Number(Number::from(elem[0])),
+                    2 => Value::Number(Number::from(u16::from_le_bytes([elem[0], elem[1]]))),
+                    4 => Value::Number(Number::from(u32::from_le_bytes([
+                        elem[0], elem[1], elem[2], elem[3],
+                    ]))),
+                    8 => Value::Number(Number::from(u64::from_le_bytes([
+                        elem[0], elem[1], elem[2], elem[3], elem[4], elem[5], elem[6], elem[7],
+                    ]))),
+                    _ => Value::String(format!("base64:{}", base64(elem))),
+                });
+            }
+            Value::Array(arr)
+        }
+        other => bail!("unsupported wire token {other:?}"),
+    })
+}
+
+/// Encode the format-neutral gateway record as an FVal4 (`fval::flat`, 4-byte aligned)
+/// `TAGGED` buffer for local IPC (`SOCK_SEQPACKET`).
+pub fn encode_flat_record(record: &TaggedRecord) -> Result<Vec<u8>> {
+    record.kind()?;
+    let mut b = FlatBuilder::new_vec();
+    b.begin_tagged().map_err(map_wire_err)?;
+    b.u64(1).map_err(map_wire_err)?;
+    encode_flat_name_or_tag(&mut b, &record.component)?;
+    b.u64(2).map_err(map_wire_err)?;
+    encode_flat_name_or_tag(&mut b, &record.method)?;
+    if let Some(id) = &record.id {
+        b.u64(3).map_err(map_wire_err)?;
+        encode_flat_value(&mut b, id)?;
+    }
+    if !record.params.is_empty() {
+        b.u64(4).map_err(map_wire_err)?;
+        b.begin_list().map_err(map_wire_err)?;
+        for value in &record.params {
+            encode_flat_value(&mut b, value)?;
+        }
+        b.end().map_err(map_wire_err)?;
+    }
+    if !record.env.is_empty() {
+        b.u64(5).map_err(map_wire_err)?;
+        encode_flat_env_map(&mut b, &record.env)?;
+    }
+    if let Some(result) = &record.result {
+        b.u64(6).map_err(map_wire_err)?;
+        encode_flat_value(&mut b, result)?;
+    }
+    if let Some(error) = &record.error {
+        b.u64(7).map_err(map_wire_err)?;
+        encode_flat_value(&mut b, error)?;
+    }
+    if let Some(timeout) = record.timeout {
+        b.u64(8).map_err(map_wire_err)?;
+        b.u64(timeout).map_err(map_wire_err)?;
+    }
+    if let Some(to) = &record.to {
+        b.u64(9).map_err(map_wire_err)?;
+        encode_flat_value(&mut b, to)?;
+    }
+    if let Some(data) = &record.data {
+        b.u64(10).map_err(map_wire_err)?;
+        b.bytes(data).map_err(map_wire_err)?;
+    }
+    b.end().map_err(map_wire_err)?;
+    b.finish_vec().map_err(map_wire_err)
+}
+
+/// Decode an FVal4 (`fval::flat`, 4-byte aligned) gateway record directly without
+/// converting through FVal2 wire bytes.
+pub fn decode_flat_record(bytes: &[u8]) -> Result<TaggedRecord> {
+    let flat = Flat::from_bytes(bytes).map_err(map_wire_err)?;
+    flat.validate_all().map_err(map_wire_err)?;
+    let root = flat.root();
+    let kind = root.kind().map_err(map_wire_err)?;
+    if !matches!(kind, FlatKind::Tagged | FlatKind::Map) {
+        bail!("flat record root must be TAGGED or MAP, got {kind:?}");
+    }
+    let count = root.len().map_err(map_wire_err)?;
+    let mut component = None;
+    let mut method = None;
+    let mut id = None;
+    let mut params = Vec::new();
+    let mut env = BTreeMap::new();
+    let mut result = None;
+    let mut error = None;
+    let mut to = None;
+    let mut timeout = None;
+    let mut data = None;
+
+    for i in 0..count {
+        let (k, v) = root.pair_at(i).map_err(map_wire_err)?;
+        let key = k.as_u64().map_err(map_wire_err)?;
+        match key {
+            1 => component = Some(decode_name_or_tag(&decode_flat_val(v)?)?),
+            2 => method = Some(decode_name_or_tag(&decode_flat_val(v)?)?),
+            3 => id = Some(decode_flat_val(v)?),
+            4 => {
+                params = decode_flat_val(v)?
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("tagged record params must be an array"))?;
+            }
+            5 => {
+                let values = decode_flat_val(v)?;
+                let values = values
+                    .as_object()
+                    .ok_or_else(|| anyhow!("tagged record fields must be a map"))?;
+                for (key, value) in values {
+                    let key = key
+                        .parse::<u32>()
+                        .map(NameOrTag::Tag)
+                        .unwrap_or_else(|_| NameOrTag::parse(key));
+                    env.insert(key, value.clone());
+                }
+            }
+            6 => result = Some(decode_flat_val(v)?),
+            7 => error = Some(decode_flat_val(v)?),
+            8 => timeout = Some(v.as_u64().map_err(map_wire_err)?),
+            9 => to = Some(decode_flat_val(v)?),
+            10 => data = Some(v.as_bytes().map_err(map_wire_err)?.to_vec()),
+            _ => {}
+        }
+    }
+
+    let is_reply = result.is_some() || error.is_some();
+    let mut record = TaggedRecord {
+        component: match component {
+            Some(c) => c,
+            None if is_reply => NameOrTag::default(),
+            None => bail!("record lacks component"),
+        },
+        method: match method {
+            Some(m) => m,
+            None if is_reply => NameOrTag::default(),
+            None => bail!("record lacks method"),
+        },
+        id,
+        params,
+        env,
+        result,
+        error,
+        to,
+        timeout,
+        data,
+    };
+    if is_reply {
+        record.component = NameOrTag::default();
+        record.method = NameOrTag::default();
+    }
+    record.kind()?;
+    Ok(record)
+}
+
+/// Encode one JSON value as an FVal4 (`fval::flat`) buffer with the same numeric-key
+/// and `_hex`/`_b64` conventions as [`encode_value_bytes`].
+pub fn encode_flat_value_bytes(value: &Value) -> Result<Vec<u8>> {
+    let mut b = FlatBuilder::new_vec();
+    encode_flat_value(&mut b, value)?;
+    b.finish_vec().map_err(map_wire_err)
+}
+
+/// Encode a JSON value as an FVal4 (`fval::flat`) buffer keeping all JSON object keys
+/// as byte/text strings (no numeric-key or `_hex`/`_b64` translation).
+pub fn encode_flat_plain_value_bytes(value: &Value) -> Result<Vec<u8>> {
+    let wire = encode_plain_value_bytes(value)?;
+    fval::flat::from_wire_value(&wire).map_err(map_wire_err)
+}
+
+/// Decode one FVal4 (`fval::flat`) buffer directly into a JSON [`Value`].
+pub fn decode_flat_value_bytes(bytes: &[u8]) -> Result<Value> {
+    let flat = Flat::from_bytes(bytes).map_err(map_wire_err)?;
+    flat.validate_all().map_err(map_wire_err)?;
+    decode_flat_val(flat.root())
+}
+
+fn encode_flat_name_or_tag(
+    b: &mut FlatBuilder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    value: &NameOrTag,
+) -> Result<()> {
+    match value {
+        NameOrTag::Name(value) => b.bytes(value.as_bytes()).map_err(map_wire_err)?,
+        NameOrTag::Tag(value) => b.u64(u64::from(*value)).map_err(map_wire_err)?,
+    }
+    Ok(())
+}
+
+fn encode_flat_env_map(
+    b: &mut FlatBuilder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    env: &BTreeMap<NameOrTag, Value>,
+) -> Result<()> {
+    enum EnvEntry<'a> {
+        Tag(u32, &'a Value, Option<Vec<u8>>),
+        Name(&'a str, &'a Value, Option<Vec<u8>>),
+    }
+    let mut entries = Vec::with_capacity(env.len());
+    let mut all_valid_tags = true;
+    for (key, value) in env {
+        if let NameOrTag::Name(name) = key
+            && let Some((stripped, bytes)) = encoded_byte_field(name, value)?
+        {
+            if let Ok(tag) = stripped.parse::<u32>()
+                && tag >= 1
+                && tag <= fval::MAX_TAG
+            {
+                entries.push(EnvEntry::Tag(tag, value, Some(bytes)));
+            } else {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Name(stripped, value, Some(bytes)));
+            }
+            continue;
+        }
+        match key {
+            NameOrTag::Tag(tag) if *tag >= 1 && *tag <= fval::MAX_TAG => {
+                entries.push(EnvEntry::Tag(*tag, value, None));
+            }
+            NameOrTag::Tag(tag) => {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Tag(*tag, value, None));
+            }
+            NameOrTag::Name(name) => {
+                all_valid_tags = false;
+                entries.push(EnvEntry::Name(name.as_str(), value, None));
+            }
+        }
+    }
+
+    if all_valid_tags {
+        entries.sort_by_key(|e| match e {
+            EnvEntry::Tag(t, _, _) => *t,
+            EnvEntry::Name(_, _, _) => 0,
+        });
+        let strictly_ascending = entries.windows(2).all(|w| {
+            let EnvEntry::Tag(a, _, _) = w[0] else {
+                return false;
+            };
+            let EnvEntry::Tag(b, _, _) = w[1] else {
+                return false;
+            };
+            a < b
+        });
+        if strictly_ascending {
+            b.begin_tagged().map_err(map_wire_err)?;
+            for entry in entries {
+                if let EnvEntry::Tag(tag, value, raw_bytes) = entry {
+                    b.u64(u64::from(tag)).map_err(map_wire_err)?;
+                    if let Some(bytes) = raw_bytes {
+                        b.bytes(&bytes).map_err(map_wire_err)?;
+                    } else {
+                        encode_flat_value(b, value)?;
+                    }
+                }
+            }
+            b.end().map_err(map_wire_err)?;
+            return Ok(());
+        }
+    }
+
+    b.begin_map().map_err(map_wire_err)?;
+    for entry in entries {
+        match entry {
+            EnvEntry::Tag(tag, value, raw_bytes) => {
+                b.u64(u64::from(tag)).map_err(map_wire_err)?;
+                if let Some(bytes) = raw_bytes {
+                    b.bytes(&bytes).map_err(map_wire_err)?;
+                } else {
+                    encode_flat_value(b, value)?;
+                }
+            }
+            EnvEntry::Name(name, value, raw_bytes) => {
+                b.bytes(name.as_bytes()).map_err(map_wire_err)?;
+                if let Some(bytes) = raw_bytes {
+                    b.bytes(&bytes).map_err(map_wire_err)?;
+                } else {
+                    encode_flat_value(b, value)?;
+                }
+            }
+        }
+    }
+    b.end().map_err(map_wire_err)?;
+    Ok(())
+}
+
+pub(crate) fn encode_flat_value(
+    b: &mut FlatBuilder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    value: &Value,
+) -> Result<()> {
+    match value {
+        Value::Null => b.none().map_err(map_wire_err)?,
+        Value::Bool(value) => b.bool(*value).map_err(map_wire_err)?,
+        Value::Number(value) => {
+            if let Some(value) = value.as_u64() {
+                b.u64(value).map_err(map_wire_err)?;
+            } else if let Some(value) = value.as_i64() {
+                b.i64(value).map_err(map_wire_err)?;
+            } else {
+                b.f64(value.as_f64().unwrap()).map_err(map_wire_err)?;
+            }
+        }
+        Value::String(value) => b.bytes(value.as_bytes()).map_err(map_wire_err)?,
+        Value::Array(values) => {
+            b.begin_list().map_err(map_wire_err)?;
+            for value in values {
+                encode_flat_value(b, value)?;
+            }
+            b.end().map_err(map_wire_err)?;
+        }
+        Value::Object(values) => {
+            b.begin_map().map_err(map_wire_err)?;
+            for (key, value) in values {
+                if let Some((name, bytes)) = encoded_byte_field(key, value)? {
+                    if let Ok(tag) = name.parse::<u32>() {
+                        b.u64(u64::from(tag)).map_err(map_wire_err)?;
+                    } else {
+                        b.bytes(name.as_bytes()).map_err(map_wire_err)?;
+                    }
+                    b.bytes(&bytes).map_err(map_wire_err)?;
+                } else if let Ok(key) = key.parse::<u32>() {
+                    b.u64(u64::from(key)).map_err(map_wire_err)?;
+                    encode_flat_value(b, value)?;
+                } else {
+                    b.bytes(key.as_bytes()).map_err(map_wire_err)?;
+                    encode_flat_value(b, value)?;
+                }
+            }
+            b.end().map_err(map_wire_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_flat_val(val: FlatVal<'_>) -> Result<Value> {
+    Ok(match val.kind().map_err(map_wire_err)? {
+        FlatKind::None => Value::Null,
+        FlatKind::Bool => Value::Bool(val.as_bool().map_err(map_wire_err)?),
+        FlatKind::Uint => Value::Number(Number::from(val.as_u64().map_err(map_wire_err)?)),
+        FlatKind::Neg => Value::Number(Number::from(val.as_i64().map_err(map_wire_err)?)),
+        FlatKind::F32 => Number::from_f64(f64::from(val.as_f32().map_err(map_wire_err)?))
+            .map(Value::Number)
+            .ok_or_else(|| anyhow!("non-finite float"))?,
+        FlatKind::F64 => Number::from_f64(val.as_f64().map_err(map_wire_err)?)
+            .map(Value::Number)
+            .ok_or_else(|| anyhow!("non-finite float"))?,
+        FlatKind::Bytes => bytes_to_json(val.as_bytes().map_err(map_wire_err)?),
+        FlatKind::List | FlatKind::Set => {
+            let count = val.len().map_err(map_wire_err)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                out.push(decode_flat_val(val.at(i).map_err(map_wire_err)?)?);
+            }
+            Value::Array(out)
+        }
+        FlatKind::Map | FlatKind::Tagged => {
+            let count = val.len().map_err(map_wire_err)?;
+            let mut out = Map::with_capacity(count);
+            for i in 0..count {
+                let (k, v) = val.pair_at(i).map_err(map_wire_err)?;
+                let key = match k.kind().map_err(map_wire_err)? {
+                    FlatKind::Uint => u32::try_from(k.as_u64().map_err(map_wire_err)?)
+                        .context("map key exceeds u32")?
+                        .to_string(),
+                    FlatKind::Bytes => std::str::from_utf8(k.as_bytes().map_err(map_wire_err)?)
+                        .context("map key is not valid UTF-8")?
+                        .to_owned(),
+                    other => bail!("unsupported map key {other:?}"),
+                };
+                out.insert(key, decode_flat_val(v)?);
             }
             Value::Object(out)
         }
-        value => bail!("unsupported CBOR value {value:?}"),
+        FlatKind::Vec => {
+            let (stride, count, data) = val.as_vec().map_err(map_wire_err)?;
+            let mut arr = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let off = i * stride as usize;
+                let elem = &data[off..off + stride as usize];
+                arr.push(match stride {
+                    1 => Value::Number(Number::from(elem[0])),
+                    2 => Value::Number(Number::from(u16::from_le_bytes([elem[0], elem[1]]))),
+                    4 => Value::Number(Number::from(u32::from_le_bytes([
+                        elem[0], elem[1], elem[2], elem[3],
+                    ]))),
+                    8 => Value::Number(Number::from(u64::from_le_bytes([
+                        elem[0], elem[1], elem[2], elem[3], elem[4], elem[5], elem[6], elem[7],
+                    ]))),
+                    _ => Value::String(format!("base64:{}", base64(elem))),
+                });
+            }
+            Value::Array(arr)
+        }
+        other => bail!("unsupported flat value kind {other:?}"),
     })
 }
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(TABLE[((value >> 18) & 63) as usize] as char);
-        out.push(TABLE[((value >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((value >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(value & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    fval_convert::b64_encode(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fval::wire::op;
     use serde_json::json;
+
     #[test]
     fn tagged_record_envelope_bytes_are_stable() {
-        // Lock the canonical envelope encoding: generated Java marshalling in
-        // mesh-api-gen must produce these exact bytes for the same record.
         let record = TaggedRecord {
             component: crate::tagged::NameOrTag::Tag(3),
             method: crate::tagged::NameOrTag::Tag(2),
@@ -771,7 +1158,21 @@ mod tests {
         assert_eq!(
             encode_record(&record).unwrap(),
             vec![
-                0xa4, 0x01, 0x03, 0x02, 0x02, 0x03, 0x07, 0x05, 0xa1, 0x01, 0x62, 0x68, 0x69
+                op::TAGGED,
+                0x01,
+                0x03,
+                0x02,
+                0x02,
+                0x03,
+                0x07,
+                0x05,
+                op::TAGGED,
+                0x01,
+                0x82,
+                b'h',
+                b'i',
+                op::BREAK,
+                op::BREAK
             ]
         );
     }
@@ -780,9 +1181,9 @@ mod tests {
     fn jsonrpc_is_flattened() {
         let input =
             json!({"jsonrpc":"2.0","id":7,"method":"wifi.status","params":{"iface":"wlan0"}});
-        let cbor = encode_json(&input, &Catalog::default()).unwrap();
+        let wire = encode_json(&input, &Catalog::default()).unwrap();
         assert_eq!(
-            decode_json(&cbor, &Catalog::default()).unwrap(),
+            decode_json(&wire, &Catalog::default()).unwrap(),
             json!({"id":7,"method":"wifi.status","payload":{"iface":"wlan0"}})
         );
     }
@@ -812,10 +1213,21 @@ mod tests {
 
     #[test]
     fn retained_dmesh_handler_tags_normalize_to_a_gateway_response() {
-        // {1: 6, 2: 9, 3: 201, 6: {}}. DMesh stream handlers retain the
-        // numeric component/method in a response; the generic gateway uses
-        // an empty pair for the same response envelope.
-        let wire = [0xa4, 1, 6, 2, 9, 3, 0x18, 201, 6, 0xa0];
+        // {1: 6, 2: 9, 3: 201, 6: {}}.
+        let wire = [
+            op::TAGGED,
+            1,
+            6,
+            2,
+            9,
+            3,
+            0xe0,
+            201,
+            6,
+            op::TAGGED,
+            op::BREAK,
+            op::BREAK,
+        ];
         assert_eq!(
             decode_record(&wire).unwrap(),
             TaggedRecord {
@@ -837,13 +1249,13 @@ mod tests {
             ..Default::default()
         };
         let encoded = encode_record(&record).unwrap();
-        // Key 10 is a CBOR byte string, not an array or a base64 text field.
-        assert!(encoded.windows(2).any(|window| window == [10, 0x44]));
+        // Key 10 is a Part 1 byte string (0x84 = major 2, len 4).
+        assert!(encoded.windows(2).any(|window| window == [10, 0x84]));
         assert_eq!(decode_record(&encoded).unwrap(), record);
     }
 
     #[test]
-    fn hex_and_b64_key_suffixes_encode_as_cbor_bytes() {
+    fn hex_and_b64_key_suffixes_encode_as_wire_bytes() {
         let record = TaggedRecord {
             component: NameOrTag::Tag(104),
             method: NameOrTag::Tag(86),
@@ -856,8 +1268,6 @@ mod tests {
             ..Default::default()
         };
         let encoded = encode_record(&record).unwrap();
-        // The suffix is consumed: each byte string is stored under the
-        // stripped key, not the `_hex`/`_b64` name.
         let decoded = decode_record(&encoded).unwrap();
         assert_eq!(
             decoded.env.get(&NameOrTag::Tag(2)),
@@ -886,7 +1296,6 @@ mod tests {
             }))
         );
 
-        // Malformed or non-text byte fields are rejected, not silently text.
         for bad in [
             json!({"payload_hex": "not-hex"}),
             json!({"payload_hex": 5}),
@@ -906,8 +1315,6 @@ mod tests {
 
     #[test]
     fn text_values_starting_with_hex_stay_text() {
-        // The convention lives in the key, so ordinary string payloads that
-        // merely begin with `hex:` survive the JSON -> CBOR hop unchanged.
         let record = TaggedRecord {
             component: NameOrTag::Tag(1),
             method: NameOrTag::Tag(1),
@@ -924,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_numeric_json_keys_encode_as_cbor_integer_keys() {
+    fn nested_numeric_json_keys_encode_as_integer_keys() {
         let record = TaggedRecord {
             component: NameOrTag::Tag(4),
             method: NameOrTag::Tag(7),

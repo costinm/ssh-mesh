@@ -237,11 +237,11 @@ fn directory_access(path: &std::path::Path, write: bool) -> bool {
     }
 }
 
-/// Conventional Tagged-CBOR seqpacket socket for a system service.
+/// Conventional FVal4 seqpacket socket for a system service.
 pub fn system_service_cbor_socket(service: impl AsRef<str>) -> PathBuf {
     PathBuf::from("/run/mesh")
         .join(service.as_ref())
-        .join("mesh.sock.cbor")
+        .join("mesh.sock.fval")
 }
 
 /// Conventional mesh socket for a system service.
@@ -251,13 +251,13 @@ pub fn system_service_socket(service: impl AsRef<str>) -> PathBuf {
         .join("mesh.sock")
 }
 
-/// Conventional Tagged-CBOR seqpacket socket for a service owned by `$HOME`.
+/// Conventional FVal4 seqpacket socket for a service owned by `$HOME`.
 pub fn user_service_cbor_socket(service: impl AsRef<str>) -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join(".local/run")
             .join(service.as_ref())
-            .join("mesh.sock.cbor")
+            .join("mesh.sock.fval")
     })
 }
 
@@ -273,7 +273,7 @@ pub fn user_service_socket(service: impl AsRef<str>) -> Option<PathBuf> {
 
 /// Candidate local endpoints for a service, in caller-appropriate order.
 ///
-/// Within each scope (system vs user), `.cbor` (`SOCK_SEQPACKET`) precedes `.sock`.
+/// Within each scope (system vs user), `.fval` (`SOCK_SEQPACKET`) precedes `.sock`.
 pub fn service_socket_candidates(service: impl AsRef<str>) -> Vec<PathBuf> {
     let service = service.as_ref();
     let system_cbor = system_service_cbor_socket(service);
@@ -296,7 +296,7 @@ pub fn service_socket_candidates(service: impl AsRef<str>) -> Vec<PathBuf> {
 /// Resolve a service socket consistently for clients and libraries.
 ///
 /// A socket owned by the caller is preferred in user mode; root prefers the
-/// system endpoint, and within each scope `.cbor` (`SOCK_SEQPACKET`) is
+/// system endpoint, and within each scope `.fval` (`SOCK_SEQPACKET`) is
 /// preferred over `.sock`. A candidate only wins when a client can actually
 /// connect to it, so a stale socket file left behind by a dead service does
 /// not shadow a live endpoint. If no candidate is connectable, the caller's
@@ -368,7 +368,7 @@ pub fn stream_is_connectable(_path: &std::path::Path) -> bool {
     false
 }
 
-/// True when `path` is a socket (`.cbor` seqpacket or stream) a client can connect to right now.
+/// True when `path` is a socket (`.fval` seqpacket or stream) a client can connect to right now.
 fn socket_is_connectable(path: &std::path::Path) -> bool {
     if path.extension().and_then(|ext| ext.to_str()) == Some("cbor") {
         seqpacket_is_connectable(path)
@@ -547,11 +547,11 @@ mod tests {
     #[test]
     fn select_connectable_socket_prefers_cbor_seqpacket_and_falls_back() {
         let dir = tempfile::tempdir().unwrap();
-        let cbor_path = dir.path().join("mesh.sock.cbor");
+        let cbor_path = dir.path().join("mesh.sock.fval");
         let stream_path = dir.path().join("mesh.sock");
         let fallback_path = dir.path().join("fallback.sock");
 
-        // Stale non-socket `.cbor` file should be skipped in favor of live stream socket.
+        // Stale non-socket `.fval` file should be skipped in favor of live stream socket.
         std::fs::write(&cbor_path, "stale").unwrap();
         let _stream_listener = std::os::unix::net::UnixListener::bind(&stream_path).unwrap();
         assert_eq!(
@@ -562,7 +562,7 @@ mod tests {
             stream_path
         );
 
-        // Live `.cbor` seqpacket listener wins over live stream socket.
+        // Live `.fval` seqpacket listener wins over live stream socket.
         std::fs::remove_file(&cbor_path).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -199,25 +199,25 @@ impl TaggedSchema {
         Ok(catalog)
     }
 
-    /// Read a `mesh-api/1` or `mesh-api/2` catalog (`api.json` or decoded `api.cbor`).
+    /// Read an `fval-schema/1` or legacy `mesh-api/1`/`mesh-api/2` catalog (`api.json` or decoded `api.cbor`).
     pub fn from_api_json(value: &Value) -> Result<Self> {
-        if let Ok(doc) = crate::api_schema::SchemaDoc::from_json_value(value) {
+        if let Ok(doc) = crate::catalog::parse_schema_doc_json(value) {
             return Ok(Self::from_schema_doc(&doc));
         }
         let tools = crate::catalog::tools_from_api_json(value)?;
         Self::from_tools_json(&Value::Array(tools))
     }
 
-    /// Read a binary `api.cbor` catalog (`mesh-api/2` or legacy `mesh-api/1` CBOR).
+    /// Read a binary `api.cbor` catalog (`fval-schema/1` or legacy `mesh-api/2`/`mesh-api/1`).
     pub fn from_api_cbor(bytes: &[u8]) -> Result<Self> {
-        if let Ok(doc) = crate::api_schema::SchemaDoc::decode_cbor(bytes) {
+        if let Ok(doc) = crate::catalog::decode_schema_doc_binary(bytes) {
             return Ok(Self::from_schema_doc(&doc));
         }
-        let value = crate::cbor::decode_value_bytes(bytes)?;
+        let value = crate::cbor::decode_flat_value_bytes(bytes)?;
         Self::from_api_json(&value)
     }
 
-    /// Build the public translation schema from a canonical `mesh-api/2` [`SchemaDoc`].
+    /// Build the public translation schema from a canonical `fval-schema/1` [`SchemaDoc`].
     ///
     /// Non-public methods (`visibility != "public"`) are omitted to match
     /// `SchemaDoc::to_tools_json`.
@@ -765,7 +765,8 @@ fn property_tag(property: &Value) -> Option<u32> {
 
 fn property_kind(property: &Value) -> Option<String> {
     property
-        .get("x-mesh-cbor-type")
+        .get("x-fval-type")
+        .or_else(|| property.get("x-mesh-cbor-type"))
         .or_else(|| property.get("x-dmesh-kind"))
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -779,7 +780,8 @@ fn property_kind(property: &Value) -> Option<String> {
 
 fn property_enum_values(property: &Value) -> BTreeMap<String, i64> {
     property
-        .get("x-mesh-values")
+        .get("x-enum-values")
+        .or_else(|| property.get("x-mesh-values"))
         .or_else(|| property.get("x-dmesh-values"))
         .and_then(Value::as_object)
         .map(|values| {
@@ -2143,12 +2145,12 @@ mod tests {
     #[test]
     fn schema_doc_signed_enums_recursive_collections_and_flat_oneof_round_trip() {
         use crate::api_schema::{
-            ComponentDef, EnumValueDef, FieldDef, MapKeyKind, MethodDef, SchemaDoc, ShapeDef,
-            TypeDef, TypeKind, SCHEMA_FORMAT_V2,
+            ComponentDef, EnumValueDef, FieldDef, MapKeyKind, MethodDef, SCHEMA_FORMAT, SchemaDoc,
+            ShapeDef, TypeDef, TypeKind,
         };
 
         let doc = SchemaDoc {
-            format: SCHEMA_FORMAT_V2.into(),
+            format: SCHEMA_FORMAT.into(),
             package: Some("mesh.test.v1".into()),
             version: Some("1.0.0".into()),
             components: vec![ComponentDef {
@@ -2360,10 +2362,10 @@ mod tests {
 
     #[test]
     fn private_methods_in_schema_doc_are_excluded_from_public_translation_catalog() {
-        use crate::api_schema::{ComponentDef, MethodDef, SchemaDoc, SCHEMA_FORMAT_V2};
+        use crate::api_schema::{ComponentDef, MethodDef, SCHEMA_FORMAT, SchemaDoc};
 
         let doc = SchemaDoc {
-            format: SCHEMA_FORMAT_V2.into(),
+            format: SCHEMA_FORMAT.into(),
             components: vec![ComponentDef {
                 name: "demo".into(),
                 index: Some(12),

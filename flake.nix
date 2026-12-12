@@ -221,8 +221,6 @@
 
         # Aggregate: main runtime binaries built in a single cargo invocation.
         ssh-mesh = mkPackage "ssh-mesh" mainCargoExtraArgs;
-        # The API generator used by esp-xip-modules (scripts/gen.sh): a tool, not part of the ssh-mesh binary.
-        mesh-api-gen = mkPackage "mesh-api-gen" "--package mesh-api-gen";
 
         # ── Docker image ──────────────────────────────────────────
 
@@ -285,7 +283,7 @@
       in
       {
         packages = {
-            inherit ssh-mesh mesh-api-gen sshm sshm-config musl-toolchain musl-aarch64-toolchain musl-armv7-toolchain build-deps runtime-deps python-tools rust-sdk zig cargo-zigbuild;
+            inherit ssh-mesh sshm sshm-config musl-toolchain musl-aarch64-toolchain musl-armv7-toolchain build-deps runtime-deps python-tools rust-sdk zig cargo-zigbuild;
             default = ssh-mesh;
         };
 

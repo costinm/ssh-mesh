@@ -47,9 +47,9 @@ struct Cli {
     /// Maximum time to wait for an RPC response or streaming subscription.
     #[arg(long, default_value_t = 9)]
     timeout_sec: u64,
-    /// RPC codec: auto (selected by endpoint), cbor, json-rpc, jsonl, or text.
+    /// RPC codec: auto (selected by endpoint), fval, cbor, json-rpc, jsonl, or text.
     /// Environment `MESH_DEST_FORMAT` supplies the same default.
-    #[arg(long, value_parser = ["auto", "cbor", "json-rpc", "jsonl", "text"])]
+    #[arg(long, value_parser = ["auto", "fval", "cbor", "json-rpc", "jsonl", "text"])]
     rpc_format: Option<String>,
     /// Read streaming responses continuously until EOF or timeout.
     #[arg(long)]
@@ -369,10 +369,10 @@ where
         .first()
         .copied()
         .context("empty RPC response")?;
-    if first == 0 || (first >> 5) == 5 {
+    if first == 0 || mesh::wire::is_wire_record_prefix(first) {
         let mut count = 0usize;
         while let Some(next) = reader.fill_buf().await?.first().copied() {
-            if next != 0 && (next >> 5) != 5 {
+            if next != 0 && !mesh::wire::is_wire_record_prefix(next) {
                 break;
             }
             let Some(response) = read_cbor_record(&mut reader).await? else {
@@ -752,9 +752,9 @@ mod tests {
     #[test]
     fn automatic_codec_follows_endpoint_instead_of_catalog_presence() {
         assert_eq!(
-            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", None).unwrap(),
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.fval", None).unwrap(),
             RpcEndpoint {
-                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo.sock.cbor".into()),
+                transport: RpcTransport::UdsSeqpacket("/run/mesh/demo.sock.fval".into()),
                 encoding: RpcEncoding::TaggedCbor,
             }
         );
@@ -785,7 +785,7 @@ mod tests {
             RpcEncoding::JsonRpc
         );
         assert!(
-            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.cbor", Some("json-rpc"))
+            RpcEndpoint::detect_destination("unix:///run/mesh/demo.sock.fval", Some("json-rpc"))
                 .is_err()
         );
         assert!(
@@ -961,7 +961,7 @@ mod tests {
     fn explicit_socket_destinations_map_to_conventional_components() {
         // Conventional control socket: the directory owns the component.
         assert_eq!(
-            catalog_components_for_target("/run/mesh/lmesh/mesh.sock.cbor", None),
+            catalog_components_for_target("/run/mesh/lmesh/mesh.sock.fval", None),
             ["lmesh"]
         );
         assert_eq!(
@@ -980,7 +980,7 @@ mod tests {
         );
         // Named activation socket under a namespace directory.
         assert_eq!(
-            catalog_components_for_target("/run/mesh/example/demo.sock.cbor", None),
+            catalog_components_for_target("/run/mesh/example/demo.sock.fval", None),
             ["demo.example", "example"]
         );
         assert_eq!(
@@ -1018,7 +1018,7 @@ mod tests {
         // MESH_SCHEMA_DIR is checked before installed package locations.
         let previous = std::env::var_os("MESH_SCHEMA_DIR");
         unsafe { std::env::set_var("MESH_SCHEMA_DIR", dir.path()) };
-        let resolved = resolve_catalog_for_target("/run/mesh/lmesh/mesh.sock.cbor", None).unwrap();
+        let resolved = resolve_catalog_for_target("/run/mesh/lmesh/mesh.sock.fval", None).unwrap();
         assert!(resolved.is_some());
         match previous {
             Some(previous) => unsafe { std::env::set_var("MESH_SCHEMA_DIR", previous) },
@@ -1227,13 +1227,13 @@ mod tests {
         );
 
         // Full path stays local UDS.
-        let cli = Cli::try_parse_from(["mesh", "/run/mesh/lmesh/mesh.sock.cbor", "status"]).unwrap();
+        let cli = Cli::try_parse_from(["mesh", "/run/mesh/lmesh/mesh.sock.fval", "status"]).unwrap();
         let ep = resolve_cli_endpoint(&cli, &registry, None)
             .unwrap()
             .expect("full path should stay local UDS");
         assert_eq!(
             ep.transport,
-            RpcTransport::UdsSeqpacket("/run/mesh/lmesh/mesh.sock.cbor".into())
+            RpcTransport::UdsSeqpacket("/run/mesh/lmesh/mesh.sock.fval".into())
         );
 
         // Interactive shell (no arguments), user@host, and SSH flags fall back to SSH.
@@ -1297,10 +1297,11 @@ mod tests {
             let request = read_cbor_record(&mut server).await.unwrap().unwrap();
             assert_eq!(request.component, mesh::tagged::NameOrTag::Tag(47));
             assert_eq!(request.method, mesh::tagged::NameOrTag::Tag(5));
-            // Must arrive as a real CBOR byte string (decoded as base64:IQ== for [0x21]), not text "hex:21".
+            // Must arrive as raw wire bytes [0x21] (decoded as "!" without schema because Part 1
+            // unifies bytes/text on the wire), NOT the literal 6-byte string "hex:21".
             assert_eq!(
                 request.env.get(&mesh::tagged::NameOrTag::Tag(1)),
-                Some(&json!("base64:IQ=="))
+                Some(&json!("!"))
             );
             write_cbor_stream_frame(
                 &mut server,

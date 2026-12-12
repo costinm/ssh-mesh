@@ -1,6 +1,6 @@
 # JSON-RPC echo service
 
-This is the Serde/JSON-RPC counterpart to the native-minicbor
+This is the Serde/JSON-RPC counterpart to the native-fval
 [`echo`](../echo) example. It uses newline-delimited JSON-RPC 2.0, delegates
 the common mesh methods to `ServiceRegistry`, and uses Serde for its
 application request.

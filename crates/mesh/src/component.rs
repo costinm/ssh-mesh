@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use mesh_api::cbor::{Decoder, Encoder};
+use fval::wire::{Decoder, Encoder};
 use mesh_api::component::{ComponentSpec, MethodExecution, MethodSpec};
 use mesh_api::envelope::{Name, encode_error_header};
 use parking_lot::RwLock;
@@ -121,12 +121,8 @@ impl DynamicComponentSpec {
     /// - `13`: wire components `[[component_id, version], ...]`
     pub fn from_manifest_cbor(bytes: &[u8]) -> Result<Self> {
         let mut dec = Decoder::new(bytes);
-        let (major, count) = dec
-            .head()
-            .ok_or_else(|| anyhow!("manifest is not a valid CBOR item"))?;
-        if major != 5 {
-            bail!("manifest root must be a CBOR map");
-        }
+        dec.begin_tagged_or_map()
+            .map_err(|_| anyhow!("manifest root must be a tagged/map container"))?;
         let mut name: Option<String> = None;
         let mut id: Option<u32> = None;
         let mut version: u32 = 1;
@@ -134,15 +130,15 @@ impl DynamicComponentSpec {
         let mut extra_wire_ids: Vec<(u32, u32)> = Vec::new();
         let mut methods: Vec<DynamicMethodSpec> = Vec::new();
 
-        for _ in 0..count {
+        while !dec.at_container_end() {
             let key = dec
-                .uint()
-                .ok_or_else(|| anyhow!("manifest map key must be uint"))?;
+                .u64()
+                .map_err(|_| anyhow!("manifest map key must be uint"))?;
             match key {
                 1 => {
                     let raw = dec
-                        .text_ref()
-                        .ok_or_else(|| anyhow!("manifest key 1 (name) must be text"))?;
+                        .bytes()
+                        .map_err(|_| anyhow!("manifest key 1 (name) must be text"))?;
                     name = Some(
                         std::str::from_utf8(raw)
                             .context("manifest name is not UTF-8")?
@@ -151,46 +147,38 @@ impl DynamicComponentSpec {
                 }
                 2 => {
                     let v = dec
-                        .uint()
-                        .ok_or_else(|| anyhow!("manifest key 2 (component id) must be uint"))?;
+                        .u64()
+                        .map_err(|_| anyhow!("manifest key 2 (component id) must be uint"))?;
                     id = Some(u32::try_from(v).context("manifest component id out of u32 range")?);
                 }
                 3 => {
-                    let (arr_major, arr_len) = dec
-                        .head()
-                        .ok_or_else(|| anyhow!("manifest key 3 (methods) invalid"))?;
-                    if arr_major != 4 {
-                        bail!("manifest key 3 (methods) must be an array");
-                    }
-                    for _ in 0..arr_len {
-                        let (m_major, m_entries) = dec
-                            .head()
-                            .ok_or_else(|| anyhow!("manifest method entry must be a map"))?;
-                        if m_major != 5 {
-                            bail!("manifest method entry must be a map");
-                        }
+                    dec.begin_list()
+                        .map_err(|_| anyhow!("manifest key 3 (methods) must be a list"))?;
+                    while !dec.at_container_end() {
+                        dec.begin_tagged_or_map()
+                            .map_err(|_| anyhow!("manifest method entry must be a map"))?;
                         let mut m_id: Option<u32> = None;
                         let mut m_name: Option<String> = None;
-                        for _ in 0..m_entries {
+                        while !dec.at_container_end() {
                             let m_key = dec
-                                .uint()
-                                .ok_or_else(|| anyhow!("manifest method key must be uint"))?;
+                                .u64()
+                                .map_err(|_| anyhow!("manifest method key must be uint"))?;
                             match m_key {
                                 1 => {
-                                    let v = dec.uint().ok_or_else(|| {
+                                    let v = dec.u64().map_err(|_| {
                                         anyhow!("manifest method id must be uint")
                                     })?;
                                     m_id = Some(u32::try_from(v)?);
                                 }
                                 2 => {
-                                    let raw = dec.text_ref().ok_or_else(|| {
+                                    let raw = dec.bytes().map_err(|_| {
                                         anyhow!("manifest method name must be text")
                                     })?;
                                     m_name = Some(std::str::from_utf8(raw)?.to_owned());
                                 }
                                 _ => {
                                     dec.skip()
-                                        .ok_or_else(|| anyhow!("corrupt manifest method field"))?;
+                                        .map_err(|_| anyhow!("corrupt manifest method field"))?;
                                 }
                             }
                         }
@@ -205,48 +193,40 @@ impl DynamicComponentSpec {
                 }
                 8 => {
                     let v = dec
-                        .uint()
-                        .ok_or_else(|| anyhow!("manifest key 8 (version) must be uint"))?;
+                        .u64()
+                        .map_err(|_| anyhow!("manifest key 8 (version) must be uint"))?;
                     version = u32::try_from(v).context("manifest version out of u32 range")?;
                 }
                 10 => {
                     let v = dec
-                        .uint()
-                        .ok_or_else(|| anyhow!("manifest key 10 (stream) must be uint"))?;
+                        .u64()
+                        .map_err(|_| anyhow!("manifest key 10 (stream) must be uint"))?;
                     stream_method_id = Some(u32::try_from(v)?);
                 }
                 13 => {
-                    let (arr_major, arr_len) = dec
-                        .head()
-                        .ok_or_else(|| anyhow!("manifest key 13 (wire) invalid"))?;
-                    if arr_major != 4 {
-                        bail!("manifest key 13 (wire) must be an array");
-                    }
-                    for _ in 0..arr_len {
-                        let (pair_major, pair_len) = dec
-                            .head()
-                            .ok_or_else(|| anyhow!("manifest wire entry must be an array"))?;
-                        if pair_major != 4 || pair_len < 2 {
-                            bail!("manifest wire entry must be [id, version]");
-                        }
+                    dec.begin_list()
+                        .map_err(|_| anyhow!("manifest key 13 (wire) must be a list"))?;
+                    while !dec.at_container_end() {
+                        dec.begin_list()
+                            .map_err(|_| anyhow!("manifest wire entry must be [id, version]"))?;
                         let cid = u32::try_from(
-                            dec.uint()
-                                .ok_or_else(|| anyhow!("wire component id must be uint"))?,
+                            dec.u64()
+                                .map_err(|_| anyhow!("wire component id must be uint"))?,
                         )?;
                         let ver = u32::try_from(
-                            dec.uint()
-                                .ok_or_else(|| anyhow!("wire component version must be uint"))?,
+                            dec.u64()
+                                .map_err(|_| anyhow!("wire component version must be uint"))?,
                         )?;
-                        for _ in 2..pair_len {
+                        while !dec.at_container_end() {
                             dec.skip()
-                                .ok_or_else(|| anyhow!("corrupt manifest wire tuple"))?;
+                                .map_err(|_| anyhow!("corrupt manifest wire tuple"))?;
                         }
                         extra_wire_ids.push((cid, ver));
                     }
                 }
                 _ => {
                     dec.skip()
-                        .ok_or_else(|| anyhow!("corrupt manifest value for key {key}"))?;
+                        .map_err(|_| anyhow!("corrupt manifest value for key {key}"))?;
                 }
             }
         }
@@ -825,7 +805,7 @@ impl ComponentDirectory {
             );
         }
         let payload = if fields_cbor.is_empty() {
-            &[0xa0][..]
+            &[fval::wire::op::TAGGED, fval::wire::op::BREAK][..]
         } else {
             fields_cbor
         };
@@ -965,7 +945,9 @@ impl ComponentDirectory {
         }
 
         // Unary call over stream: execute `call_cbor` and write correlated response header.
-        let payload = fields_opt.as_deref().unwrap_or(&[0xa0]);
+        let payload = fields_opt
+            .as_deref()
+            .unwrap_or(&[fval::wire::op::TAGGED, fval::wire::op::BREAK]);
         match guard.handler.call_cbor(method_call, payload).await {
             Ok(result_cbor) => {
                 if let Some(id) = req_id {
@@ -1094,27 +1076,29 @@ fn encode_stream_response_envelope(
 ) -> Result<Vec<u8>> {
     let mut out = vec![0u8; result_cbor.len() + comp_name.len() + method_name.len() + 48];
     let used = {
-        let mut enc = Encoder::new(&mut out);
-        enc.map(4)
-            .ok_or_else(|| anyhow!("response envelope buffer overflow"))?;
-        enc.uint(1).ok_or_else(|| anyhow!("encode key 1"))?;
+        let mut enc = Encoder::from_slice(&mut out);
+        enc.begin_tagged()
+            .map_err(|_| anyhow!("response envelope buffer overflow"))?;
+        enc.u64(1).map_err(|_| anyhow!("encode key 1"))?;
         match comp_id {
-            Some(cid) => enc.uint(u64::from(cid)),
-            None => enc.str(comp_name.as_bytes()),
+            Some(cid) => enc.u64(u64::from(cid)),
+            None => enc.bytes(comp_name.as_bytes()),
         }
-        .ok_or_else(|| anyhow!("encode component"))?;
-        enc.uint(2).ok_or_else(|| anyhow!("encode key 2"))?;
+        .map_err(|_| anyhow!("encode component"))?;
+        enc.u64(2).map_err(|_| anyhow!("encode key 2"))?;
         match method_id {
-            Some(mid) => enc.uint(u64::from(mid)),
-            None => enc.str(method_name.as_bytes()),
+            Some(mid) => enc.u64(u64::from(mid)),
+            None => enc.bytes(method_name.as_bytes()),
         }
-        .ok_or_else(|| anyhow!("encode method"))?;
-        enc.uint(3)
-            .and_then(|()| enc.uint(id))
-            .ok_or_else(|| anyhow!("encode request id"))?;
-        enc.uint(6)
+        .map_err(|_| anyhow!("encode method"))?;
+        enc.u64(3)
+            .and_then(|()| enc.u64(id))
+            .map_err(|_| anyhow!("encode request id"))?;
+        enc.u64(6)
             .and_then(|()| enc.encoded_value(result_cbor))
-            .ok_or_else(|| anyhow!("encode response result"))?;
+            .map_err(|_| anyhow!("encode response result"))?;
+        enc.end()
+            .map_err(|_| anyhow!("encode response break"))?;
         enc.len()
     };
     out.truncate(used);
@@ -1194,7 +1178,14 @@ mod tests {
             let mut body = Vec::new();
             stream.read_to_end(&mut body).await?;
             body.reverse();
-            let resp = encode_stream_response_envelope(Some(42), "echo", Some(2), "pipe", 9, &[0xa0])?;
+            let resp = encode_stream_response_envelope(
+                Some(42),
+                "echo",
+                Some(2),
+                "pipe",
+                9,
+                &[fval::wire::op::TAGGED, fval::wire::op::BREAK],
+            )?;
             stream.write_all(&resp).await?;
             stream.write_all(&body).await?;
             stream.shutdown().await?;
@@ -1323,25 +1314,28 @@ mod tests {
         // Build a real CBOR manifest `{1: "sensor", 2: 77, 3: [{1: 1, 2: "read", 3: 0, 4: 0}], 8: 1}`.
         let mut buf = [0u8; 128];
         let len = {
-            let mut e = Encoder::new(&mut buf);
-            e.map(4).unwrap();
-            e.uint(1).unwrap();
-            e.str(b"sensor").unwrap();
-            e.uint(2).unwrap();
-            e.uint(77).unwrap();
-            e.uint(3).unwrap();
-            e.array(1).unwrap();
-            e.map(4).unwrap();
-            e.uint(1).unwrap();
-            e.uint(1).unwrap();
-            e.uint(2).unwrap();
-            e.str(b"read").unwrap();
-            e.uint(3).unwrap();
-            e.uint(0).unwrap();
-            e.uint(4).unwrap();
-            e.uint(0).unwrap();
-            e.uint(8).unwrap();
-            e.uint(1).unwrap();
+            let mut e = Encoder::from_slice(&mut buf);
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap();
+            e.bytes(b"sensor").unwrap();
+            e.u64(2).unwrap();
+            e.u64(77).unwrap();
+            e.u64(3).unwrap();
+            e.begin_list().unwrap();
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap();
+            e.u64(1).unwrap();
+            e.u64(2).unwrap();
+            e.bytes(b"read").unwrap();
+            e.u64(3).unwrap();
+            e.u64(0).unwrap();
+            e.u64(4).unwrap();
+            e.u64(0).unwrap();
+            e.end().unwrap();
+            e.end().unwrap();
+            e.u64(8).unwrap();
+            e.u64(1).unwrap();
+            e.end().unwrap();
             e.len()
         };
         std::fs::write(temp.path().join("mod_sensor.manifest"), &buf[..len]).unwrap();
@@ -1362,7 +1356,11 @@ mod tests {
 
         // Calling by numeric ID (77, 1) triggers on-demand loading and resolves method name "read"!
         let cbor_out = dir
-            .call_cbor(Name::Tag(77), Name::Tag(1), &[0xa0])
+            .call_cbor(
+                Name::Tag(77),
+                Name::Tag(1),
+                &[fval::wire::op::TAGGED, fval::wire::op::BREAK],
+            )
             .await
             .unwrap();
         let val = crate::cbor::decode_value_bytes(&cbor_out).unwrap();

@@ -175,7 +175,7 @@ fn exec_preserves_pid_stops_services_restores_stdio_closes_fds_and_resets_signal
     let config_dir = base.join("etc");
     let log_dir = base.join("logs");
     let sock = base.join("mesh.sock");
-    let seq_sock = base.join("mesh.sock.cbor");
+    let seq_sock = base.join("mesh.sock.fval");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&log_dir).unwrap();
     write_sleep_service(&config_dir, &base.join("homes/sleeper"));
@@ -507,7 +507,7 @@ fn pivot_via_dynamic_schema_tagged_cbor() {
     let expected_pid = child.id();
     wait_for_control_ready(&sock, &mut child);
 
-    let seq_sock = base.join("mesh.sock.cbor");
+    let seq_sock = base.join("mesh.sock.fval");
     let tools_json: Value =
         serde_json::from_str(include_str!("../resources/tools.json")).expect("valid tools.json");
     let catalog = mesh::tagged::TaggedCatalog::from_tools_json(&tools_json).expect("valid catalog");

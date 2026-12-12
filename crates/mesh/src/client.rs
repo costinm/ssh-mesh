@@ -280,8 +280,8 @@ mod tests {
             ..Default::default()
         };
         let wire = crate::cbor::encode_record(&record).unwrap();
-        // 8 then 2500 (0x19 0x09c4) appears in the map.
-        assert!(wire.windows(4).any(|w| w == [8, 0x19, 0x09, 0xc4]));
+        // 8 then 2500 (0xE1 0xc4 0x09 LE u16) appears in the TAGGED envelope.
+        assert!(wire.windows(4).any(|w| w == [8, 0xE1, 0xc4, 0x09]));
         assert_eq!(crate::cbor::decode_record(&wire).unwrap().timeout, Some(2500));
         assert_eq!(crate::tagged::to_json(&record, None)["timeout"], 2500);
         let parsed = crate::tagged::record_from_json(

@@ -25,6 +25,9 @@ pub const TABLE_MAX: usize = 64;
 pub const VERSION_DMESH: u32 = 0x444d_0001;
 
 /// CBOR datagram long-header version (`0x444d_0002`), matching `XIP_QUIC_VERSION_CBOR`.
+///
+/// Retained intentionally (with encryption planned in a separate change) because on ESP32 direct
+/// CBOR datagrams have lower overhead and are simpler than QUIC datagrams inside a framed QUIC payload.
 pub const VERSION_CBOR: u32 = 0x444d_0002;
 
 /// Reply note retention window in milliseconds (`5000` ms), matching `XIP_QUIC_REPLY_MS`.

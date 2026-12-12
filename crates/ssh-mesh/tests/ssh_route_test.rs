@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use mesh::route::{MeshRouter, Route};
+use mesh::route::MeshRouter;
 use mesh::tagged::NameOrTag;
 use mesh::wire::{TaggedRecordHandler, response_ok, serve_cbor_session};
 use ssh_mesh::route_ssh::{SshRoute, ssh_destination};

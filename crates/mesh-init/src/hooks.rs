@@ -18,7 +18,7 @@ use mesh::config::AppConfig;
 use mesh::hooks::{HookError, cel_cbor_to_json, json_to_cel_cbor_sanitized};
 use mesh::hooks::{TriggerConfig, TriggerSpec};
 #[cfg(feature = "advanced-hooks")]
-use micro_cel::hooks::{AsyncMeshCaller, MeshCallDescriptor};
+use mesh_cel::{AsyncMeshCaller, MeshCallDescriptor};
 use serde_json::Value;
 #[cfg(feature = "advanced-hooks")]
 use serde_json::json;

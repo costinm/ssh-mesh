@@ -47,7 +47,7 @@ pub use mesh::rpc::RpcEncoding as MeshServiceEncoding;
 
 impl MeshServiceBackend {
     /// Parse a target address or URL (`quic://host:port`, `udp://host:port`,
-    /// `seqpacket:///path`, `unix:///path`, or `/path/to/sock[.cbor|.text]`)
+    /// `seqpacket:///path`, `unix:///path`, or `/path/to/sock[.fval|.text]`)
     /// into an orthogonal backend transport and wire encoding.
     pub fn parse_target(target: &str) -> Result<(Self, MeshServiceEncoding)> {
         let target = target.trim();
@@ -208,7 +208,7 @@ impl MeshServiceRegistry {
     }
 
     /// Register the services named by `SSH_MESH_MESH_SERVICES`: comma-separated
-    /// `catalog=target` entries (such as `/path/to/mesh.sock.cbor`,
+    /// `catalog=target` entries (such as `/path/to/mesh.sock.fval`,
     /// `/path/to/mesh.sock`, `unix://...`, `seqpacket://...`, `quic://host:port`,
     /// or `udp://host:port`). An entry that cannot be loaded is reported and
     /// skipped, so one absent service does not stop the others.
@@ -1253,7 +1253,7 @@ mod tests {
             .unwrap();
         let cases = [
             (
-                MeshServiceBackend::UdsSeqpacket(PathBuf::from("/run/x/mesh.sock.cbor")),
+                MeshServiceBackend::UdsSeqpacket(PathBuf::from("/run/x/mesh.sock.fval")),
                 MeshServiceEncoding::TaggedCbor,
             ),
             (
@@ -1294,8 +1294,8 @@ mod tests {
     #[test]
     fn parse_target_selects_backend_and_encoding_orthogonally() {
         let (backend, encoding) =
-            MeshServiceBackend::parse_target("/run/x/mesh.sock.cbor").unwrap();
-        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.cbor")));
+            MeshServiceBackend::parse_target("/run/x/mesh.sock.fval").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.fval")));
         assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
 
         let (backend, encoding) = MeshServiceBackend::parse_target("/run/x/mesh.sock").unwrap();
@@ -1307,8 +1307,8 @@ mod tests {
         assert_eq!(encoding, MeshServiceEncoding::Text);
 
         let (backend, encoding) =
-            MeshServiceBackend::parse_target("unix:///run/x/mesh.sock.cbor").unwrap();
-        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.cbor")));
+            MeshServiceBackend::parse_target("unix:///run/x/mesh.sock.fval").unwrap();
+        assert!(matches!(backend, MeshServiceBackend::UdsSeqpacket(ref p) if p == &PathBuf::from("/run/x/mesh.sock.fval")));
         assert_eq!(encoding, MeshServiceEncoding::TaggedCbor);
 
         let (backend, encoding) =
@@ -1336,7 +1336,7 @@ mod tests {
     #[tokio::test]
     async fn seqpacket_backend_uses_one_record_per_packet() {
         let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("mesh.sock.cbor");
+        let socket = directory.path().join("mesh.sock.fval");
         let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let connection = listener.accept().await.unwrap();
@@ -1701,7 +1701,7 @@ mod tests {
         });
         std::fs::write(
             comp_dir.join("api.cbor"),
-            mesh::cbor::encode_plain_value_bytes(&api).unwrap(),
+            mesh::cbor::encode_flat_plain_value_bytes(&api).unwrap(),
         )
         .unwrap();
 
@@ -1745,7 +1745,7 @@ mod tests {
             .await
             .unwrap();
         let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor_bytes).unwrap();
-        assert_eq!(doc.format, "mesh-api/2");
+        assert_eq!(doc.format, mesh::api_schema::SCHEMA_FORMAT);
         assert_eq!(doc.methods[0].name, "demo.ping");
 
         let json_resp = get_schema_version(
@@ -1763,7 +1763,7 @@ mod tests {
             .await
             .unwrap();
         let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
-        assert_eq!(json_val["format"], "mesh-api/2");
+        assert_eq!(json_val["format"], mesh::api_schema::SCHEMA_FORMAT);
         assert_eq!(json_val["methods"][0]["name"], "demo.ping");
 
         let tools_resp = get_schema(

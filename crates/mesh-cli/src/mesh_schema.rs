@@ -75,7 +75,7 @@ enum Sub {
         /// Component spec: COMPONENT or COMPONENT@VERSION.
         spec: String,
     },
-    /// Export a cached schema as canonical mesh-api/2 CBOR, JSON, or tools.json.
+    /// Export a cached schema as canonical mesh-api/2 CBOR, JSON, tools.json, or .proto.
     Export {
         /// Inspect only this schema cache root instead of all active roots.
         #[arg(long)]
@@ -93,6 +93,7 @@ enum ExportFormat {
     Cbor,
     Json,
     Tools,
+    Proto,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -183,7 +184,7 @@ async fn main() -> Result<()> {
                 "version": resolved.version,
                 "dir": resolved.dir,
                 "path": resolved.path,
-                "format": if resolved.schema.is_some() || resolved.api.is_some() { "mesh-api/2" } else { "tools" },
+                "format": if resolved.schema.is_some() || resolved.api.is_some() { mesh::api_schema::SCHEMA_FORMAT } else { "tools" },
                 "methods": methods,
                 "versions": versions,
                 "artifacts": artifacts,
@@ -272,6 +273,11 @@ fn export_bytes(resolved: &ResolvedCatalog, format: ExportFormat) -> Result<Vec<
             let mut out = serde_json::to_vec_pretty(resolved.tools.as_ref())?;
             out.push(b'\n');
             Ok(out)
+        }
+        ExportFormat::Proto => {
+            let cbor = resolved.api_cbor_bytes()?;
+            let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor)?;
+            Ok(doc.to_proto().into_bytes())
         }
     }
 }
@@ -488,15 +494,23 @@ fn import_markdown_via_api_gen(
     let cbor_path = tmp.join("api.cbor");
     let tools_path = tmp.join("tools.json");
     std::fs::write(&md_path, markdown)?;
-    let status = Command::new("mesh-api-gen")
-        .arg("--api")
-        .arg(&md_path)
-        .arg("--out-api-cbor")
-        .arg(&cbor_path)
-        .arg("--out-tools")
-        .arg(&tools_path)
-        .status()
-        .context("failed to run mesh-api-gen to convert fetched API.md")?;
+    let run_gen = |args: &[&std::ffi::OsStr]| -> std::io::Result<std::process::ExitStatus> {
+        match Command::new("fval-gen").args(args).status() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Command::new("mesh-api-gen").args(args).status()
+            }
+            other => other,
+        }
+    };
+    let status = run_gen(&[
+        std::ffi::OsStr::new("--api"),
+        md_path.as_os_str(),
+        std::ffi::OsStr::new("--out-api-cbor"),
+        cbor_path.as_os_str(),
+        std::ffi::OsStr::new("--out-tools"),
+        tools_path.as_os_str(),
+    ])
+    .context("failed to run fval-gen to convert fetched API.md")?;
     let result = if status.success() {
         let cbor = std::fs::read(&cbor_path)?;
         let tools = std::fs::read(&tools_path)?;
@@ -510,16 +524,16 @@ fn import_markdown_via_api_gen(
             force,
         )
     } else {
-        let fallback = Command::new("mesh-api-gen")
-            .arg("--api")
-            .arg(&md_path)
-            .arg("--out-tools")
-            .arg(&tools_path)
-            .status()
-            .context("failed to run mesh-api-gen --out-tools fallback")?;
+        let fallback = run_gen(&[
+            std::ffi::OsStr::new("--api"),
+            md_path.as_os_str(),
+            std::ffi::OsStr::new("--out-tools"),
+            tools_path.as_os_str(),
+        ])
+        .context("failed to run fval-gen --out-tools fallback")?;
         if !fallback.success() {
             let _ = std::fs::remove_dir_all(&tmp);
-            bail!("mesh-api-gen failed converting API.md for {component}");
+            bail!("fval-gen failed converting API.md for {component}");
         }
         let tools = std::fs::read(&tools_path)?;
         import_bytes_to_cache(
@@ -669,11 +683,11 @@ mod tests {
         let cbor = export_bytes(&resolved, ExportFormat::Cbor).unwrap();
         assert!(!cbor.is_empty());
         let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor).unwrap();
-        assert_eq!(doc.format, "mesh-api/2");
+        assert_eq!(doc.format, mesh::api_schema::SCHEMA_FORMAT);
         assert_eq!(doc.methods[0].name, "demo.status");
         let json_bytes = export_bytes(&resolved, ExportFormat::Json).unwrap();
         let api: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
-        assert_eq!(api["format"], "mesh-api/2");
+        assert_eq!(api["format"], mesh::api_schema::SCHEMA_FORMAT);
         let tools_bytes = export_bytes(&resolved, ExportFormat::Tools).unwrap();
         let tools: serde_json::Value = serde_json::from_slice(&tools_bytes).unwrap();
         assert_eq!(tools[0]["name"], "demo.status");

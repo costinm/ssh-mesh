@@ -1,34 +1,26 @@
-//! Reading the request fields of a method (a CBOR map keyed by the field tags of its `API.md`).
+//! Reading the request fields of a method (a Part 1 `TAGGED`/`MAP`/`LIST` keyed by field tags).
 //! Every failure is `ERR_ARG`, an absent field is `Ok(None)`.
 
 use crate::ERR_ARG;
-use crate::cbor::{self, Item};
+use fval::compat;
+
+fn tag_u32(tag: u64) -> Result<u32, i32> {
+    u32::try_from(tag).map_err(|_| ERR_ARG)
+}
 
 /// The unsigned integer under `tag`.
 pub fn get_uint(fields: &[u8], tag: u64) -> Result<Option<u64>, i32> {
-    match cbor::get(fields, tag).map_err(|_| ERR_ARG)? {
-        None => Ok(None),
-        Some(mut r) => match r.next() {
-            Some(Item::Uint(v)) => Ok(Some(v)),
-            _ => Err(ERR_ARG),
-        },
-    }
+    compat::get_uint(fields, tag_u32(tag)?).map_err(|_| ERR_ARG)
 }
 
 /// The signed integer under `tag`.
 pub fn get_int(fields: &[u8], tag: u64) -> Result<Option<i64>, i32> {
-    cbor::get_int(fields, tag).map_err(|_| ERR_ARG)
+    compat::get_int(fields, tag_u32(tag)?).map_err(|_| ERR_ARG)
 }
 
-/// The boolean under `tag`.
+/// The boolean (`0` / `1`) under `tag`.
 pub fn get_bool(fields: &[u8], tag: u64) -> Result<Option<bool>, i32> {
-    match cbor::get(fields, tag).map_err(|_| ERR_ARG)? {
-        None => Ok(None),
-        Some(mut r) => match r.next() {
-            Some(Item::Bool(b)) => Ok(Some(b)),
-            _ => Err(ERR_ARG),
-        },
-    }
+    compat::get_bool(fields, tag_u32(tag)?).map_err(|_| ERR_ARG)
 }
 
 fn hex_decode(digits: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -47,49 +39,61 @@ fn hex_decode(digits: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(digits.len() / 2)
 }
 
-/// The bytes under `tag`, copied to the front of `out`: CBOR bytes, or the text `hex:` and digits
-/// as DMesh clients send it. Returns the length; `ERR_ARG` when it does not fit.
+/// The bytes under `tag`, copied to the front of `out`: raw Part 1 bytes, or `hex:`-prefixed ASCII
+/// digits. Returns the length; `ERR_ARG` when it does not fit.
 pub fn get_bytes(fields: &[u8], tag: u64, out: &mut [u8]) -> Result<Option<usize>, i32> {
-    match cbor::get(fields, tag).map_err(|_| ERR_ARG)? {
+    match compat::get_bytes(fields, tag_u32(tag)?).map_err(|_| ERR_ARG)? {
         None => Ok(None),
-        Some(mut r) => match r.next() {
-            Some(Item::Bytes(b)) if b.len() <= out.len() => {
-                out[..b.len()].copy_from_slice(b);
-                Ok(Some(b.len()))
+        Some(b) => {
+            if let Some(digits) = b.strip_prefix(b"hex:") {
+                return hex_decode(digits, out).map(Some).ok_or(ERR_ARG);
             }
-            Some(Item::Text(t)) => match t.strip_prefix(b"hex:") {
-                Some(digits) => hex_decode(digits, out).map(Some).ok_or(ERR_ARG),
-                None => Err(ERR_ARG),
-            },
-            _ => Err(ERR_ARG),
-        },
+            if b.len() > out.len() {
+                return Err(ERR_ARG);
+            }
+            out[..b.len()].copy_from_slice(b);
+            Ok(Some(b.len()))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fval::compat::Writer;
 
     #[test]
     fn fields_are_typed_and_bounded() {
-        let m = [
-            0xa5, 1, 0x05, 2, 0xf5, 3, 0x43, 1, 2, 3, 4, 0x68, b'h', b'e', b'x', b':', b'0', b'a',
-            b'F', b'f', 5, 0x20,
-        ];
-        assert_eq!(get_uint(&m, 1), Ok(Some(5)));
-        assert_eq!(get_uint(&m, 9), Ok(None));
-        assert_eq!(get_uint(&m, 2), Err(ERR_ARG));
-        assert_eq!(get_bool(&m, 2), Ok(Some(true)));
-        assert_eq!(get_int(&m, 5), Ok(Some(-1)));
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        w.begin_tagged()
+            .uint(1)
+            .uint(5)
+            .uint(2)
+            .boolean(true)
+            .uint(3)
+            .bytes(&[1, 2, 3])
+            .uint(4)
+            .text("hex:0aFf")
+            .uint(5)
+            .int(-1)
+            .end();
+        let m = w.finish().unwrap();
+        assert_eq!(get_uint(m, 1), Ok(Some(5)));
+        assert_eq!(get_uint(m, 9), Ok(None));
+        assert_eq!(get_bool(m, 1), Err(ERR_ARG)); // 5 is not 0/1
+        assert_eq!(get_bool(m, 2), Ok(Some(true)));
+        assert_eq!(get_int(m, 5), Ok(Some(-1)));
         let mut out = [0u8; 3];
-        assert_eq!(get_bytes(&m, 3, &mut out), Ok(Some(3)));
+        assert_eq!(get_bytes(m, 3, &mut out), Ok(Some(3)));
         assert_eq!(out, [1, 2, 3]);
-        assert_eq!(get_bytes(&m, 4, &mut out), Ok(Some(2)));
+        assert_eq!(get_bytes(m, 4, &mut out), Ok(Some(2)));
         assert_eq!(&out[..2], &[0x0a, 0xff]);
-        assert_eq!(get_bytes(&m, 3, &mut [0u8; 2]), Err(ERR_ARG));
-        assert_eq!(
-            get_bytes(&[0xa1, 3, 0x66, b'h', b'e', b'x', b':', b'z', b'z'], 3, &mut out),
-            Err(ERR_ARG)
-        );
+        assert_eq!(get_bytes(m, 3, &mut [0u8; 2]), Err(ERR_ARG));
+
+        let mut bad_buf = [0u8; 32];
+        let mut bw = Writer::new(&mut bad_buf);
+        bw.begin_tagged().uint(3).text("hex:zz").end();
+        assert_eq!(get_bytes(bw.finish().unwrap(), 3, &mut out), Err(ERR_ARG));
     }
 }

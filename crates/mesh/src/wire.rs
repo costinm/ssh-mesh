@@ -208,33 +208,41 @@ where
     Ok(response_ok(id, value))
 }
 
-/// Decode a request field map directly with a minicbor-derived type.
-pub fn decode_minicbor_request<T>(record: &TaggedRecord) -> Result<T>
+/// Decode a request field map directly into a Serde type from Part 1 wire bytes.
+///
+/// Struct fields may match numeric tags via `#[serde(rename = "1")]` or UTF-8 names.
+pub fn decode_wire_request<T>(record: &TaggedRecord) -> Result<T>
 where
-    T: for<'bytes> minicbor::Decode<'bytes, ()>,
+    T: serde::de::DeserializeOwned,
 {
     match record.kind()? {
         RecordKind::Request | RecordKind::Message => {}
         RecordKind::Response | RecordKind::Error => bail!("record is not a request"),
     }
-    minicbor::decode(&crate::cbor::encode_record_fields(record)?)
-        .context("decode native minicbor request")
+    let bytes = crate::cbor::encode_record_fields(record)?;
+    fval_convert::serde_bridge::from_wire(&bytes).context("decode wire request")
 }
 
-/// Encode a minicbor-derived response into the correlated mesh envelope.
-pub fn encode_minicbor_response<T>(request: &TaggedRecord, result: T) -> Result<TaggedRecord>
+/// Encode a Serde response via Part 1 wire bytes into the correlated mesh envelope.
+pub fn encode_wire_response<T>(request: &TaggedRecord, result: &T) -> Result<TaggedRecord>
 where
-    T: minicbor::Encode<()>,
+    T: serde::Serialize,
 {
     let id = request
         .id
         .clone()
         .context("one-way tagged message cannot receive a response")?;
-    let bytes = minicbor::to_vec(result).context("encode native minicbor response")?;
+    let bytes = fval_convert::serde_bridge::to_wire(result).context("encode wire response")?;
     Ok(response_ok(id, crate::cbor::decode_value_bytes(&bytes)?))
 }
 
-/// One self-delimiting CBOR stream message: the opening envelope (`record` + `raw_header`)
+/// Returns true if `byte` can start a Part 1 (`fval::wire`) record (`TAGGED` `0xF4` or `MAP` `0xF3`).
+#[inline]
+pub const fn is_wire_record_prefix(byte: u8) -> bool {
+    matches!(byte, fval::wire::op::TAGGED | fval::wire::op::MAP)
+}
+
+/// One self-delimiting wire stream message: the opening envelope (`record` + `raw_header`)
 /// and any raw stream body bytes that follow before EOF (`body`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CborStreamFrame {
@@ -243,26 +251,26 @@ pub struct CborStreamFrame {
     pub body: Vec<u8>,
 }
 
-/// Inspect a candidate self-delimiting CBOR map buffer: returns `Ok(Some(end))` when a
-/// complete map has been buffered, `Ok(None)` when more bytes are needed, or `Err` on
-/// invalid CBOR / oversize record.
+/// Inspect a candidate self-delimiting Part 1 wire map buffer: returns `Ok(Some(end))` when a
+/// complete record has been buffered, `Ok(None)` when more bytes are needed, or `Err` on
+/// invalid wire bytes / oversize record.
 fn probe_cbor_map_end(buf: &[u8]) -> Result<Option<usize>> {
-    let mut dec = minicbor::Decoder::new(buf);
+    let mut dec = fval::wire::Decoder::new(buf);
     match dec.skip() {
         Ok(()) => Ok(Some(dec.position())),
-        Err(err) if err.is_end_of_input() => {
+        Err(fval::Error::NeedMore) => {
             if buf.len() >= MAX_RECORD_LEN {
-                bail!("self-delimiting tagged-CBOR record exceeds {MAX_RECORD_LEN} bytes");
+                bail!("self-delimiting wire record exceeds {MAX_RECORD_LEN} bytes");
             }
             Ok(None)
         }
         Err(err) => {
-            Err(anyhow::Error::new(err).context("invalid self-delimiting tagged-CBOR stream record"))
+            bail!("invalid self-delimiting wire stream record: {err}")
         }
     }
 }
 
-/// Read the raw CBOR bytes of one self-delimiting CBOR map header from an async byte
+/// Read the raw wire bytes of one self-delimiting record header from an async byte
 /// stream without consuming trailing body bytes. Returns `Ok(None)` on clean EOF before
 /// the first byte.
 pub async fn read_cbor_header_bytes<S>(stream: &mut S) -> Result<Option<Vec<u8>>>
@@ -275,9 +283,9 @@ where
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    if (first[0] >> 5) != 5 {
+    if !is_wire_record_prefix(first[0]) {
         bail!(
-            "invalid self-delimiting tagged-CBOR stream byte 0x{:02x}",
+            "invalid self-delimiting wire stream byte 0x{:02x}",
             first[0]
         );
     }
@@ -290,7 +298,7 @@ where
         let mut byte = [0_u8; 1];
         let n = stream.read(&mut byte).await?;
         if n == 0 {
-            bail!("truncated self-delimiting tagged-CBOR stream record");
+            bail!("truncated self-delimiting wire stream record");
         }
         buf.push(byte[0]);
     }
@@ -305,9 +313,9 @@ pub fn read_cbor_header_bytes_sync<R: Read>(reader: &mut R) -> Result<Option<Vec
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    if (first[0] >> 5) != 5 {
+    if !is_wire_record_prefix(first[0]) {
         bail!(
-            "invalid self-delimiting tagged-CBOR stream byte 0x{:02x}",
+            "invalid self-delimiting wire stream byte 0x{:02x}",
             first[0]
         );
     }
@@ -943,22 +951,20 @@ mod tests {
         assert_eq!(response.result, Some(json!({"1": true})));
     }
 
-    #[derive(Debug, PartialEq, minicbor::Decode)]
-    #[cbor(map)]
+    #[derive(Debug, PartialEq, Deserialize)]
     struct NativeRequest {
-        #[n(1)]
+        #[serde(rename = "1")]
         value: String,
     }
 
-    #[derive(minicbor::Encode)]
-    #[cbor(map)]
+    #[derive(Serialize)]
     struct NativeResponse {
-        #[n(1)]
+        #[serde(rename = "1")]
         value: String,
     }
 
     #[test]
-    fn minicbor_adapter_uses_derived_field_tags() {
+    fn wire_adapter_uses_derived_field_tags() {
         let request = TaggedRecord {
             component: NameOrTag::Name("echo".to_string()),
             method: NameOrTag::Name("echo".to_string()),
@@ -967,14 +973,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            decode_minicbor_request::<NativeRequest>(&request).unwrap(),
+            decode_wire_request::<NativeRequest>(&request).unwrap(),
             NativeRequest {
                 value: "hello".to_string()
             }
         );
-        let response = encode_minicbor_response(
+        let response = encode_wire_response(
             &request,
-            NativeResponse {
+            &NativeResponse {
                 value: "hello".to_string(),
             },
         )
@@ -1176,7 +1182,7 @@ mod tests {
         tokio::io::AsyncReadExt::read_to_end(&mut capture_r, &mut canonical_wire)
             .await
             .unwrap();
-        assert_eq!(canonical_wire[0] >> 5, 5);
+        assert!(is_wire_record_prefix(canonical_wire[0]));
         assert_eq!(
             &canonical_wire[canonical_wire.len() - body.len()..],
             body.as_slice()

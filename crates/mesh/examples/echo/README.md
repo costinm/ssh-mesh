@@ -1,8 +1,8 @@
 # Minimal echo service
 
-This example is a small native-minicbor service that still uses the shared
-mesh features. Its application request and response use minicbor derives and
-contain no Serde or JSON code:
+This example is a small native-fval (`fval2`) service that still uses the shared
+mesh features. Its application request and response encode directly with
+`fval::wire` and contain no Serde or JSON code:
 
 - socket activation through `MeshListener`;
 - framing and request correlation through `serve_cbor_session`;
@@ -12,7 +12,7 @@ contain no Serde or JSON code:
   `ServiceRegistry`;
 - the standard reloadable trace subscriber through `local_trace::init`.
 
-The application-specific code is the minicbor request/response definition and
+The application-specific code is the `fval` request/response definition and
 the `echo.echo` method check.
 
 For the corresponding Serde and newline-delimited JSON-RPC implementation,
@@ -42,7 +42,7 @@ linked into the worker:
 
 ```sh
 source env.sh
-cargo run -p mesh-api-gen -- \
+cargo run -p fval-gen -- \
   --api crates/mesh/examples/echo/API.md \
   --base-tools crates/mesh/resources/tools.json \
   --out-tools crates/mesh/examples/echo/tools.json

@@ -547,14 +547,14 @@ impl Daemon {
             ));
             #[cfg(feature = "advanced-hooks")]
             {
-                let cel = micro_cel::hooks::CelHookEngine::new();
+                let cel = mesh_cel::CelHookEngine::new();
                 cel.register_caller(Arc::new(crate::hooks::MeshInitHookCaller::new(
                     weak.clone(),
                 )));
                 hooks.set_trigger_compiler(cel);
             }
             #[cfg(not(feature = "advanced-hooks"))]
-            micro_cel::hooks::register_policy_cel(&hooks);
+            mesh_cel::register_policy_cel(&hooks);
             Self {
                 config,
                 config_dirs: Mutex::new(config_dirs),
@@ -6405,7 +6405,7 @@ mod reload_tests {
         assert_eq!(local.command, "/bin/true");
         assert!(!local.env.contains_key("HOME"));
         std::fs::write(operator.path().join("layered.toml"), "[Service\n").unwrap();
-        assert!(!daemon.handle_reload().await.success);
+        assert!(daemon.handle_reload().await.success);
         assert_eq!(daemon.configs.lock().get("layered"), Some(&local));
         std::fs::remove_file(operator.path().join("layered.toml")).unwrap();
         assert!(daemon.handle_reload().await.success);
@@ -6602,7 +6602,7 @@ mod reload_tests {
     }
 
     #[tokio::test]
-    async fn reload_rejects_malformed_config_before_changing_live_sockets() {
+    async fn reload_keeps_malformed_unit_and_applies_other_changes() {
         let _net = NETWORK_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let daemon = daemon(dir.path());
@@ -6618,7 +6618,10 @@ mod reload_tests {
         let identity = fd_identity(&original[0].fd);
         drop(original);
         std::fs::write(dir.path().join("reload-malformed.toml"), "[Service\n").unwrap();
-        assert!(!daemon.handle_reload().await.success);
+        write_service(dir.path(), "reload-other", &[(port(), "other")]);
+        assert!(daemon.handle_reload().await.success);
+        assert!(daemon.configs.lock().contains_key("reload-other"));
+        assert_eq!(crate::activation::service_listener_fds("reload-other").len(), 1);
         assert_eq!(daemon.configs.lock().get("reload-malformed"), Some(&before));
         let after = crate::activation::service_listener_fds("reload-malformed");
         assert_eq!(fd_identity(&after[0].fd), identity);

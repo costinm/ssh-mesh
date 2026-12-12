@@ -119,30 +119,10 @@ pub fn load_system_configs(dirs: &[&str]) -> Vec<AppConfig> {
     configs
 }
 
-/// Read a complete reload snapshot, failing before live state changes if any
-/// selected configuration file cannot be read or parsed. Shadowed files are
-/// not parsed, matching startup's whole-unit precedence.
 #[cfg(test)]
 pub(crate) fn load_system_configs_for_reload(dirs: &[&str]) -> Result<Vec<AppConfig>, ConfigError> {
-    let mut configs = Vec::new();
-    let mut seen = HashSet::new();
-    for dir in dirs.iter().rev() {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("toml")
-                && seen.insert(entry.file_name())
-            {
-                configs.push(load_app_config(&path)?);
-            }
-        }
-    }
-    Ok(configs)
+    let entries: Vec<_> = dirs.iter().map(ConfigDirEntry::plain).collect();
+    load_configs_from_entries(&entries, None, None)
 }
 
 /// Runtime configuration directory entry with optional workload policy overrides.
@@ -444,10 +424,15 @@ fn load_entries_inner(
                         claimed_names.insert(cfg.name.clone(), entry.dir.clone());
                         configs.push(cfg);
                     }
-                    Err(e) if !strict_non_uid => {
+                    Err(e) => {
                         warn!(path = %path.display(), error = %e, "parse_config_failed");
+                        // Keep the last good unit from this exact file, but
+                        // never revive a shadowed fallback from another path.
+                        if let Some(cfg) = previous_config_for_path(previous, &path) {
+                            claimed_names.insert(cfg.name.clone(), entry.dir.clone());
+                            configs.push(cfg.clone());
+                        }
                     }
-                    Err(e) => return Err(e),
                 }
             }
         }
@@ -531,13 +516,7 @@ fn load_entries_inner(
                 Err(e) if is_strict => return Err(e),
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "parse_uid_config_failed");
-                    if let Some(name) = service_name
-                        && let Some(prev) = previous.and_then(|map| map.get(name))
-                        && prev
-                            .source_path
-                            .as_deref()
-                            .is_some_and(|src| src == path.to_string_lossy())
-                    {
+                    if let Some(prev) = previous_config_for_path(previous, &path) {
                         claimed_names.insert(prev.name.clone(), entry.dir.clone());
                         configs.push(prev.clone());
                     }
@@ -547,6 +526,14 @@ fn load_entries_inner(
     }
 
     Ok(configs)
+}
+
+fn previous_config_for_path<'a>(
+    previous: Option<&'a HashMap<String, AppConfig>>,
+    path: &Path,
+) -> Option<&'a AppConfig> {
+    let config = previous?.get(path.file_stem()?.to_str()?)?;
+    (config.source_path.as_deref() == Some(path.to_str()?)).then_some(config)
 }
 
 /// Resolve core config directories in load order.
@@ -1085,7 +1072,7 @@ mod tests {
             operator.path().to_str().unwrap(),
         ];
         assert!(load_system_configs(&dirs).is_empty());
-        assert!(load_system_configs_for_reload(&dirs).is_err());
+        assert!(load_system_configs_for_reload(&dirs).unwrap().is_empty());
 
         // A malformed shadowed package file is irrelevant to the selected unit.
         std::fs::write(fallback.path().join("shared.toml"), "[Service\n").unwrap();

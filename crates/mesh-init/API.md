@@ -3,7 +3,7 @@
 Transport, framing, JSON-RPC, tagged-CBOR, and descriptor-passing rules are
 shared in [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init
 exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
-`/run/mesh/mesh-init/mesh.sock.cbor` and a JSON-RPC 2.0 stream compatibility
+`/run/mesh/mesh-init/mesh.sock.fval` and a JSON-RPC 2.0 stream compatibility
 endpoint at `/run/mesh/mesh-init/mesh.sock`. Common `mesh.*` (component `2000`)
 and `trace.*` (component `2001`) methods from `mesh::registry::ServiceRegistry`
 are also served on both sockets, with mutating methods (`trace.set_level`,
@@ -94,8 +94,10 @@ On-demand service configs outside the core directories remain loaded.
 Core units use whole-file operator-over-fallback precedence when
 `MESH_INIT_FALLBACK_DIR` is set. Removing an operator override reveals the
 fallback; shadowed fallback files are not parsed.
-Unreadable or malformed selected config files reject the reload before changing live
-state. Binding, stopping, starting or `ExecReload` failures return an error;
+Unreadable or malformed core unit files are logged without blocking other units.
+Reload keeps the last valid config from the same file, if available, and
+does not enable a shadowed fallback. Binding, stopping, starting or
+`ExecReload` failures return an error;
 a bind failure can leave other successfully reconciled sockets active. After
 fixing a failed bind, call `reload` again even if the config is unchanged.
 Unchanged running services still run their configured `ExecReload` commands.

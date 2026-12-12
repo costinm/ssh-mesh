@@ -14,10 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use mesh::mesh_api::{
-    cbor::{Decoder as ApiDecoder, Encoder as ApiEncoder},
-    envelope::{self as api_envelope, Name as ApiName},
-};
+use fval::wire::{Decoder as WireDecoder, Encoder as WireEncoder, op as wire_op};
+use mesh::mesh_api::envelope::{self as api_envelope, Name as ApiName};
 use mesh::tagged::{NameOrTag, TaggedRecord};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -36,8 +34,8 @@ pub const ANNOUNCE_METHOD: u64 = 2;
 pub const DISCOVERY_NODES_METHOD: u64 = 9;
 /// Method ID for active discovery trigger (`discovery.active`).
 pub const DISCOVERY_ACTIVE_METHOD: u64 = 10;
-/// Canonical terminal CBOR map `{0: 0}` ending a `discovery.nodes` stream.
-pub const DISCOVERY_NODES_END: &[u8] = &[0xa1, 0x00, 0x00];
+/// Canonical terminal wire map `{0: 0}` ending a `discovery.nodes` stream.
+pub const DISCOVERY_NODES_END: &[u8] = &[wire_op::MAP, 0x00, 0x00, wire_op::BREAK];
 /// Maximum `discovery.nodes` window accepted on the wire (matches `dmesh_discovery`).
 pub const MAX_DISCOVERY_DURATION_MS: u32 = 300_000;
 /// Environment variable overriding configured discovery servers (comma-separated).
@@ -66,7 +64,7 @@ const FIELD_RECOVERY: u64 = 17;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscoveryConfig {
     /// Discovery server endpoints speaking `discovery.nodes` (e.g.
-    /// `qmux:///run/mesh/lmesh/mesh.mux.sock`, `/run/mesh/lmesh/mesh.sock.cbor`,
+    /// `qmux:///run/mesh/lmesh/mesh.mux.sock`, `/run/mesh/lmesh/mesh.sock.fval`,
     /// `quic://host:5228`, `qmux://host:5229`, `via://...`, or a peer FQDN).
     ///
     /// When empty (and `SSH_MESH_DISCOVERY_SERVERS` is unset), defaults to the local
@@ -151,88 +149,78 @@ impl AnnounceRecord {
         }
         let has_signature = include_signature && supplied_sig;
         let has_descriptor = self.device_class != 0 || self.probe_capabilities != 0;
-        let field_count = 2
-            + u64::from(has_key)
-            + u64::from(has_signature)
-            + 2 * u64::from(has_descriptor)
-            + u64::from(self.device_name.is_some())
-            + u64::from(self.device_domain.is_some())
-            + u64::from(self.network_name.is_some())
-            + u64::from(self.wifi_channel != 0)
-            + u64::from(self.sta_link_local_v6.is_some())
-            + u64::from(has_udp_port)
-            + u64::from(self.udp_link_local_v6.is_some())
-            + u64::from(self.recovery);
 
         let mut buf = [0u8; 512];
-        let mut e = ApiEncoder::new(&mut buf);
+        let mut e = WireEncoder::from_slice(&mut buf);
         let id = if include_signature { self.id } else { None };
-        e.map(if id.is_some() { 4 } else { 3 })?;
-        e.uint(1)?;
-        e.uint(DISCOVERY_COMPONENT)?;
-        e.uint(2)?;
-        e.uint(self.kind)?;
+        e.begin_tagged().ok()?;
+        e.u64(1).ok()?;
+        e.u64(DISCOVERY_COMPONENT).ok()?;
+        e.u64(2).ok()?;
+        e.u64(self.kind).ok()?;
         if let Some(id) = id {
-            e.uint(3)?;
-            e.uint(id)?;
+            e.u64(3).ok()?;
+            e.u64(id).ok()?;
         }
-        e.uint(5)?;
-        e.map(field_count)?;
-        e.uint(FIELD_DEVICE_ID)?;
-        e.bytes_value(&self.device_id)?;
-        e.uint(FIELD_UPTIME_SECS)?;
-        e.uint(u64::from(self.uptime_secs))?;
-        if has_descriptor {
-            e.uint(FIELD_DEVICE_CLASS)?;
-            e.uint(u64::from(self.device_class))?;
-            e.uint(FIELD_PROBE_CAPABILITIES)?;
-            e.uint(u64::from(self.probe_capabilities))?;
-        }
+        e.u64(5).ok()?;
+        e.begin_tagged().ok()?;
+        e.u64(FIELD_DEVICE_ID).ok()?;
+        e.bytes(&self.device_id).ok()?;
+        e.u64(FIELD_UPTIME_SECS).ok()?;
+        e.u64(u64::from(self.uptime_secs)).ok()?;
         if has_key {
-            e.uint(FIELD_PUBLIC_KEY)?;
-            e.bytes_value(&self.public_key)?;
+            e.u64(FIELD_PUBLIC_KEY).ok()?;
+            e.bytes(&self.public_key).ok()?;
         }
         if has_signature {
-            e.uint(FIELD_SIGNATURE)?;
-            e.bytes_value(&self.signature)?;
+            e.u64(FIELD_SIGNATURE).ok()?;
+            e.bytes(&self.signature).ok()?;
+        }
+        if has_descriptor {
+            e.u64(FIELD_DEVICE_CLASS).ok()?;
+            e.u64(u64::from(self.device_class)).ok()?;
+            e.u64(FIELD_PROBE_CAPABILITIES).ok()?;
+            e.u64(u64::from(self.probe_capabilities)).ok()?;
         }
         if let Some(name) = &self.device_name {
-            e.uint(FIELD_DEVICE_NAME)?;
-            e.bytes_value(name.as_bytes())?;
-        }
-        if let Some(domain) = &self.device_domain {
-            e.uint(FIELD_DEVICE_DOMAIN)?;
-            e.bytes_value(domain.as_bytes())?;
+            e.u64(FIELD_DEVICE_NAME).ok()?;
+            e.bytes(name.as_bytes()).ok()?;
         }
         if let Some(network) = &self.network_name {
-            e.uint(FIELD_NETWORK_NAME)?;
-            e.bytes_value(network.as_bytes())?;
-        }
-        if self.wifi_channel != 0 {
-            e.uint(FIELD_WIFI_CHANNEL)?;
-            e.uint(u64::from(self.wifi_channel))?;
+            e.u64(FIELD_NETWORK_NAME).ok()?;
+            e.bytes(network.as_bytes()).ok()?;
         }
         if let Some(v6) = &self.sta_link_local_v6 {
-            e.uint(FIELD_STA_LINK_LOCAL_V6)?;
-            e.bytes_value(v6)?;
+            e.u64(FIELD_STA_LINK_LOCAL_V6).ok()?;
+            e.bytes(v6).ok()?;
+        }
+        if self.wifi_channel != 0 {
+            e.u64(FIELD_WIFI_CHANNEL).ok()?;
+            e.u64(u64::from(self.wifi_channel)).ok()?;
         }
         if has_udp_port {
-            e.uint(FIELD_UDP_PORT)?;
-            e.uint(u64::from(self.udp_port))?;
+            e.u64(FIELD_UDP_PORT).ok()?;
+            e.u64(u64::from(self.udp_port)).ok()?;
         }
         if let Some(v6) = &self.udp_link_local_v6 {
-            e.uint(FIELD_UDP_LINK_LOCAL_V6)?;
-            e.bytes_value(v6)?;
+            e.u64(FIELD_UDP_LINK_LOCAL_V6).ok()?;
+            e.bytes(v6).ok()?;
+        }
+        if let Some(domain) = &self.device_domain {
+            e.u64(FIELD_DEVICE_DOMAIN).ok()?;
+            e.bytes(domain.as_bytes()).ok()?;
         }
         if self.recovery {
-            e.uint(FIELD_RECOVERY)?;
-            e.boolean(true)?;
+            e.u64(FIELD_RECOVERY).ok()?;
+            e.bool(true).ok()?;
         }
+        e.end().ok()?;
+        e.end().ok()?;
         let len = e.len();
         Some(buf[..len].to_vec())
     }
 
-    /// Decode a bearer-neutral tagged-CBOR announce packet.
+    /// Decode a bearer-neutral tagged wire announce packet.
     pub fn decode(packet: &[u8]) -> Option<Self> {
         let rec = api_envelope::decode(packet)?;
         if rec.to.is_some()
@@ -247,49 +235,51 @@ impl AnnounceRecord {
             _ => return None,
         };
         let fields = rec.fields?;
-        let mut d = ApiDecoder::new(fields);
-        let (major, count) = d.head()?;
-        if major != 5 {
-            return None;
-        }
+        let mut d = WireDecoder::new(fields);
+        d.begin_tagged_or_map().ok()?;
         let mut out = Self {
             kind,
             id: rec.id,
             ..Default::default()
         };
-        for _ in 0..count {
-            let key = d.uint()?;
+        let mut prev_tag: Option<u64> = None;
+        while !d.consume_break() {
+            let key = d.u64().ok()?;
+            if key == 0 || prev_tag.is_some_and(|p| key <= p) {
+                return None;
+            }
+            prev_tag = Some(key);
             match key {
-                FIELD_DEVICE_ID => out.device_id = d.bytes_ref()?.to_vec(),
-                FIELD_UPTIME_SECS => out.uptime_secs = u32::try_from(d.uint()?).ok()?,
-                FIELD_PUBLIC_KEY => out.public_key = d.bytes_ref()?.to_vec(),
-                FIELD_SIGNATURE => out.signature = d.bytes_ref()?.to_vec(),
-                FIELD_DEVICE_CLASS => out.device_class = u8::try_from(d.uint()?).ok()?,
+                FIELD_DEVICE_ID => out.device_id = d.bytes().ok()?.to_vec(),
+                FIELD_UPTIME_SECS => out.uptime_secs = u32::try_from(d.u64().ok()?).ok()?,
+                FIELD_PUBLIC_KEY => out.public_key = d.bytes().ok()?.to_vec(),
+                FIELD_SIGNATURE => out.signature = d.bytes().ok()?.to_vec(),
+                FIELD_DEVICE_CLASS => out.device_class = u8::try_from(d.u64().ok()?).ok()?,
                 FIELD_PROBE_CAPABILITIES => {
-                    out.probe_capabilities = u32::try_from(d.uint()?).ok()?
+                    out.probe_capabilities = u32::try_from(d.u64().ok()?).ok()?
                 }
                 FIELD_DEVICE_NAME => {
                     out.device_name =
-                        Some(std::str::from_utf8(d.bytes_or_text_ref()?).ok()?.to_owned())
+                        Some(std::str::from_utf8(d.bytes().ok()?).ok()?.to_owned())
                 }
                 FIELD_DEVICE_DOMAIN => {
                     out.device_domain =
-                        Some(std::str::from_utf8(d.bytes_or_text_ref()?).ok()?.to_owned())
+                        Some(std::str::from_utf8(d.bytes().ok()?).ok()?.to_owned())
                 }
                 FIELD_NETWORK_NAME => {
                     out.network_name =
-                        Some(std::str::from_utf8(d.bytes_or_text_ref()?).ok()?.to_owned())
+                        Some(std::str::from_utf8(d.bytes().ok()?).ok()?.to_owned())
                 }
                 FIELD_STA_LINK_LOCAL_V6 => {
-                    out.sta_link_local_v6 = Some(d.bytes_ref()?.try_into().ok()?);
+                    out.sta_link_local_v6 = Some(d.bytes().ok()?.try_into().ok()?);
                 }
-                FIELD_WIFI_CHANNEL => out.wifi_channel = u8::try_from(d.uint()?).ok()?,
-                FIELD_UDP_PORT => out.udp_port = u16::try_from(d.uint()?).ok()?,
+                FIELD_WIFI_CHANNEL => out.wifi_channel = u8::try_from(d.u64().ok()?).ok()?,
+                FIELD_UDP_PORT => out.udp_port = u16::try_from(d.u64().ok()?).ok()?,
                 FIELD_UDP_LINK_LOCAL_V6 => {
-                    out.udp_link_local_v6 = Some(d.bytes_ref()?.try_into().ok()?);
+                    out.udp_link_local_v6 = Some(d.bytes().ok()?.try_into().ok()?);
                 }
-                FIELD_RECOVERY => out.recovery = d.boolean()?,
-                _ => d.skip()?,
+                FIELD_RECOVERY => out.recovery = d.bool().ok()?,
+                _ => d.validate_value().ok()?,
             }
         }
         if !d.is_finished() || out.device_id.is_empty() {
@@ -298,15 +288,33 @@ impl AnnounceRecord {
         Some(out)
     }
 
-    /// Verify that a signed announce carries a valid P-256 ECDSA signature matching
-    /// `public_key` and `device_id == sha256(public_key)[..device_id.len()]`.
-    pub fn verify_signature(&self) -> bool {
+    /// Verify that a signed announce carries a valid P-256 ECDSA signature over the
+    /// received `fields` bytes (with field `6` removed), requiring strictly ascending
+    /// tags and matching `public_key` / `device_id`.
+    pub fn verify_signature(&self, raw_packet: &[u8]) -> bool {
         if !self.has_identity() {
             return false;
         }
         if self.public_key.len() != PUBLIC_KEY_COMPRESSED_LEN || self.signature.len() != 64 {
             return false;
         }
+        if Self::decode(raw_packet).as_ref() != Some(self) {
+            return false;
+        }
+        let Some(rec) = api_envelope::decode(raw_packet) else {
+            return false;
+        };
+        if rec.to.is_some()
+            || rec.component != Some(ApiName::Tag(DISCOVERY_COMPONENT))
+            || rec.method != Some(ApiName::Tag(self.kind))
+            || rec.error.is_some()
+            || rec.result.is_some()
+        {
+            return false;
+        }
+        let Some(fields) = rec.fields else {
+            return false;
+        };
         let hash = sha256_digest(&SHA256, &self.public_key);
         let hash_bytes = hash.as_ref();
         if self.device_id.is_empty()
@@ -321,11 +329,49 @@ impl AnnounceRecord {
         let Ok(vk) = VerifyingKey::from_sec1_bytes(&self.public_key) else {
             return false;
         };
-        let Some(signing_bytes) = self.encode(false) else {
+        let Some(signing_bytes) = signing_bytes_from_fields(self.kind, fields) else {
             return false;
         };
         vk.verify(&signing_bytes, &sig).is_ok()
     }
+}
+
+/// Construct announce signing bytes `{1: 6, 2: kind, 5: <fields without tag 6>}`
+/// directly from received field bytes, requiring `TAGGED` (`0xF4`) and strictly
+/// ascending unique tags (`> 0`).
+pub fn signing_bytes_from_fields(kind: u64, fields: &[u8]) -> Option<Vec<u8>> {
+    let mut d = WireDecoder::new(fields);
+    d.begin_tagged().ok()?;
+    let mut prev_tag: Option<u64> = None;
+    let mut sig_span: Option<(usize, usize)> = None;
+    while !d.consume_break() {
+        let start = d.position();
+        let tag = d.u64().ok()?;
+        if tag == 0 || prev_tag.is_some_and(|p| tag <= p) {
+            return None;
+        }
+        prev_tag = Some(tag);
+        d.validate_value().ok()?;
+        let end = d.position();
+        if tag == FIELD_SIGNATURE {
+            sig_span = Some((start, end));
+        }
+    }
+    if !d.is_finished() {
+        return None;
+    }
+    let (sig_start, sig_end) = sig_span?;
+    let mut e = WireEncoder::to_vec();
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(DISCOVERY_COMPONENT).ok()?;
+    e.u64(2).ok()?;
+    e.u64(kind).ok()?;
+    e.u64(5).ok()?;
+    e.raw(&fields[..sig_start]).ok()?;
+    e.raw(&fields[sig_end..]).ok()?;
+    e.end().ok()?;
+    Some(e.finish_vec())
 }
 
 /// Sign a local presence announce using `ssh-mesh`'s P-256 host key (`id_ecdsa`).
@@ -391,11 +437,8 @@ pub struct DiscoveryObservation {
 
 impl DiscoveryObservation {
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut d = ApiDecoder::new(data);
-        let (major, count) = d.head()?;
-        if major != 5 {
-            return None;
-        }
+        let mut d = WireDecoder::new(data);
+        d.begin_tagged_or_map().ok()?;
         let mut kind = None;
         let mut obs = Self {
             record: Vec::new(),
@@ -410,28 +453,28 @@ impl DiscoveryObservation {
             retained: false,
             via: None,
         };
-        for _ in 0..count {
-            let key = d.uint()?;
+        while !d.at_container_end() {
+            let key = d.u64().ok()?;
             match key {
-                0 => kind = Some(d.uint()?),
-                1 => obs.peer_mac = Some(d.bytes_ref()?.try_into().ok()?),
-                2 => obs.rssi_dbm = Some(i16::try_from(d.int()?).ok()?),
-                3 => obs.channel = Some(u8::try_from(d.uint()?).ok()?),
-                4 => obs.received_us = Some(d.uint()?),
-                6 => obs.record = d.bytes_ref()?.to_vec(),
-                7 => obs.last_seen_ms = Some(d.uint()?),
+                0 => kind = Some(d.u64().ok()?),
+                1 => obs.peer_mac = Some(d.bytes().ok()?.try_into().ok()?),
+                2 => obs.rssi_dbm = Some(i16::try_from(d.i64().ok()?).ok()?),
+                3 => obs.channel = Some(u8::try_from(d.u64().ok()?).ok()?),
+                4 => obs.received_us = Some(d.u64().ok()?),
+                6 => obs.record = d.bytes().ok()?.to_vec(),
+                7 => obs.last_seen_ms = Some(d.u64().ok()?),
                 8 => {
-                    obs.origin_crawled = match d.uint()? {
+                    obs.origin_crawled = match d.u64().ok()? {
                         0 => false,
                         1 => true,
                         _ => return None,
                     }
                 }
-                9 => obs.bearer = std::str::from_utf8(d.text_ref()?).ok()?.to_owned(),
-                10 => obs.retained = d.boolean()?,
-                11 => obs.via = Some(d.bytes_ref()?.to_vec()),
-                12 => obs.age_ms = Some(d.uint()?),
-                _ => d.skip()?,
+                9 => obs.bearer = std::str::from_utf8(d.bytes().ok()?).ok()?.to_owned(),
+                10 => obs.retained = d.bool().ok()?,
+                11 => obs.via = Some(d.bytes().ok()?.to_vec()),
+                12 => obs.age_ms = Some(d.u64().ok()?),
+                _ => d.skip().ok()?,
             }
         }
         (d.is_finished() && kind == Some(1) && !obs.record.is_empty() && !obs.bearer.is_empty())
@@ -443,54 +486,47 @@ impl DiscoveryObservation {
             return None;
         }
         let mut buf = vec![0u8; self.record.len() + 192];
-        let mut e = ApiEncoder::new(&mut buf);
-        let count = 5
-            + usize::from(self.peer_mac.is_some())
-            + usize::from(self.rssi_dbm.is_some())
-            + usize::from(self.channel.is_some())
-            + usize::from(self.received_us.is_some())
-            + usize::from(self.last_seen_ms.is_some())
-            + usize::from(self.age_ms.is_some())
-            + usize::from(self.via.is_some());
-        e.map(count as u64)?;
-        e.uint(0)?;
-        e.uint(1)?;
+        let mut e = WireEncoder::from_slice(&mut buf);
+        e.begin_map().ok()?;
+        e.u64(0).ok()?;
+        e.u64(1).ok()?;
         if let Some(mac) = self.peer_mac {
-            e.uint(1)?;
-            e.bytes_value(&mac)?;
+            e.u64(1).ok()?;
+            e.bytes(&mac).ok()?;
         }
         if let Some(rssi) = self.rssi_dbm {
-            e.uint(2)?;
-            e.int(i64::from(rssi))?;
+            e.u64(2).ok()?;
+            e.i64(i64::from(rssi)).ok()?;
         }
         if let Some(ch) = self.channel {
-            e.uint(3)?;
-            e.uint(u64::from(ch))?;
+            e.u64(3).ok()?;
+            e.u64(u64::from(ch)).ok()?;
         }
         if let Some(us) = self.received_us {
-            e.uint(4)?;
-            e.uint(us)?;
+            e.u64(4).ok()?;
+            e.u64(us).ok()?;
         }
-        e.uint(6)?;
-        e.bytes_value(&self.record)?;
+        e.u64(6).ok()?;
+        e.bytes(&self.record).ok()?;
         if let Some(ts) = self.last_seen_ms {
-            e.uint(7)?;
-            e.uint(ts)?;
+            e.u64(7).ok()?;
+            e.u64(ts).ok()?;
         }
-        e.uint(8)?;
-        e.uint(u64::from(self.origin_crawled))?;
-        e.uint(9)?;
-        e.text_value(self.bearer.as_bytes())?;
-        e.uint(10)?;
-        e.boolean(self.retained)?;
+        e.u64(8).ok()?;
+        e.u64(u64::from(self.origin_crawled)).ok()?;
+        e.u64(9).ok()?;
+        e.bytes(self.bearer.as_bytes()).ok()?;
+        e.u64(10).ok()?;
+        e.bool(self.retained).ok()?;
         if let Some(via) = &self.via {
-            e.uint(11)?;
-            e.bytes_value(via)?;
+            e.u64(11).ok()?;
+            e.bytes(via).ok()?;
         }
         if let Some(age) = self.age_ms {
-            e.uint(12)?;
-            e.uint(age)?;
+            e.u64(12).ok()?;
+            e.u64(age).ok()?;
         }
+        e.end().ok()?;
         let len = e.len();
         buf.truncate(len);
         Some(buf)
@@ -505,23 +541,25 @@ pub fn encode_discovery_nodes_request(
     active: bool,
 ) -> Result<Vec<u8>> {
     let mut buf = [0u8; 64];
-    let mut e = ApiEncoder::new(&mut buf);
-    e.map(4).context("encode map")?;
-    e.uint(1).context("k1")?;
-    e.uint(DISCOVERY_COMPONENT).context("v1")?;
-    e.uint(2).context("k2")?;
-    e.uint(DISCOVERY_NODES_METHOD).context("v2")?;
-    e.uint(3).context("k3")?;
-    e.uint(id).context("v3")?;
-    e.uint(5).context("k5")?;
-    e.map(3).context("fields")?;
-    e.uint(1).context("f1")?;
-    e.uint(u64::from(duration_ms.min(MAX_DISCOVERY_DURATION_MS)))
+    let mut e = WireEncoder::from_slice(&mut buf);
+    e.begin_tagged().context("encode map")?;
+    e.u64(1).context("k1")?;
+    e.u64(DISCOVERY_COMPONENT).context("v1")?;
+    e.u64(2).context("k2")?;
+    e.u64(DISCOVERY_NODES_METHOD).context("v2")?;
+    e.u64(3).context("k3")?;
+    e.u64(id).context("v3")?;
+    e.u64(5).context("k5")?;
+    e.begin_tagged().context("fields")?;
+    e.u64(1).context("f1")?;
+    e.u64(u64::from(duration_ms.min(MAX_DISCOVERY_DURATION_MS)))
         .context("v_dur")?;
-    e.uint(2).context("f2")?;
-    e.boolean(retained).context("v_ret")?;
-    e.uint(3).context("f3")?;
-    e.boolean(active).context("v_act")?;
+    e.u64(2).context("f2")?;
+    e.bool(retained).context("v_ret")?;
+    e.u64(3).context("f3")?;
+    e.bool(active).context("v_act")?;
+    e.end().context("fields end")?;
+    e.end().context("map end")?;
     let len = e.len();
     Ok(buf[..len].to_vec())
 }
@@ -533,7 +571,7 @@ pub fn encode_discovery_nodes_header(id: u64) -> Option<Vec<u8>> {
         DISCOVERY_COMPONENT,
         DISCOVERY_NODES_METHOD,
         id,
-        &[0xa1, 1, 1],
+        &[wire_op::TAGGED, 1, 1, wire_op::BREAK],
         &mut buf,
     )?;
     Some(buf[..n].to_vec())
@@ -568,8 +606,8 @@ fn next_cbor_item<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
         return None;
     }
     let slice = &data[*pos..];
-    let mut d = ApiDecoder::new(slice);
-    d.skip()?;
+    let mut d = WireDecoder::new(slice);
+    d.skip().ok()?;
     let consumed = d.position();
     if consumed == 0 {
         return None;
@@ -900,7 +938,7 @@ impl DiscoveryInventory {
             return Ok(None);
         };
         let verified = if ann.has_identity() {
-            if !ann.verify_signature() {
+            if !ann.verify_signature(raw_announce) {
                 debug!(source, bearer, "rejecting announce with invalid P-256 signature");
                 return Ok(None);
             }
@@ -1986,7 +2024,7 @@ mod tests {
             .unwrap();
 
         let decoded = AnnounceRecord::decode(&wire).expect("decode signed announce");
-        assert!(decoded.verify_signature());
+        assert!(decoded.verify_signature(&wire));
         assert_eq!(decoded.device_name.as_deref(), Some("lora1"));
         assert_eq!(decoded.device_domain.as_deref(), Some("mesh"));
         assert_eq!(decoded.udp_port, 5228);
@@ -2036,6 +2074,117 @@ mod tests {
         assert_eq!(rows[0].bearer, "now");
         assert_eq!(rows[0].peer_mac, Some([2; 6]));
         assert_eq!(rows[0].rssi_dbm, Some(-44));
+    }
+
+    #[test]
+    fn announce_signature_preserves_unknown_fields_and_requires_ascending_tags() {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_generate_keys_save(dir.path());
+        let ecdsa = key.key_data().ecdsa().unwrap();
+        let secret = p256::SecretKey::from_slice(ecdsa.private_key_bytes()).unwrap();
+        let pub_bytes = secret.public_key().to_sec1_point(true).as_bytes().to_vec();
+        let dev_id = sha256_digest(&SHA256, &pub_bytes).as_ref()[..16].to_vec();
+
+        // Build an unsigned announce containing an unknown future field 99.
+        let mut unsigned = WireEncoder::to_vec();
+        unsigned.begin_tagged().unwrap();
+        unsigned.u64(1).unwrap();
+        unsigned.u64(DISCOVERY_COMPONENT).unwrap();
+        unsigned.u64(2).unwrap();
+        unsigned.u64(ANNOUNCE_METHOD).unwrap();
+        unsigned.u64(5).unwrap();
+        unsigned.begin_tagged().unwrap();
+        unsigned.u64(FIELD_DEVICE_ID).unwrap();
+        unsigned.bytes(&dev_id).unwrap();
+        unsigned.u64(FIELD_UPTIME_SECS).unwrap();
+        unsigned.u64(12).unwrap();
+        unsigned.u64(FIELD_PUBLIC_KEY).unwrap();
+        unsigned.bytes(&pub_bytes).unwrap();
+        unsigned.u64(99).unwrap();
+        unsigned.bytes(b"future").unwrap();
+        unsigned.end().unwrap();
+        unsigned.end().unwrap();
+        let unsigned_wire = unsigned.finish_vec();
+        let sig: Signature = SigningKey::from(&secret).sign(&unsigned_wire);
+
+        // Insert field 6 (signature) in ascending tag order before tag 99.
+        let mut signed = WireEncoder::to_vec();
+        signed.begin_tagged().unwrap();
+        signed.u64(1).unwrap();
+        signed.u64(DISCOVERY_COMPONENT).unwrap();
+        signed.u64(2).unwrap();
+        signed.u64(ANNOUNCE_METHOD).unwrap();
+        signed.u64(5).unwrap();
+        signed.begin_tagged().unwrap();
+        signed.u64(FIELD_DEVICE_ID).unwrap();
+        signed.bytes(&dev_id).unwrap();
+        signed.u64(FIELD_UPTIME_SECS).unwrap();
+        signed.u64(12).unwrap();
+        signed.u64(FIELD_PUBLIC_KEY).unwrap();
+        signed.bytes(&pub_bytes).unwrap();
+        signed.u64(FIELD_SIGNATURE).unwrap();
+        signed.bytes(&sig.to_bytes()).unwrap();
+        signed.u64(99).unwrap();
+        signed.bytes(b"future").unwrap();
+        signed.end().unwrap();
+        signed.end().unwrap();
+        let signed_wire = signed.finish_vec();
+        let dec = AnnounceRecord::decode(&signed_wire).unwrap();
+        assert!(dec.verify_signature(&signed_wire));
+
+        // Appending an unsigned field 99 onto an already-signed announce must fail verification.
+        let base_wire = sign_local_announce(&key, None, None, 0, None, 12).unwrap();
+        let base_rec = api_envelope::decode(&base_wire).unwrap();
+        let bf = base_rec.fields.unwrap();
+        let mut injected = WireEncoder::to_vec();
+        injected.begin_tagged().unwrap();
+        injected.u64(1).unwrap();
+        injected.u64(DISCOVERY_COMPONENT).unwrap();
+        injected.u64(2).unwrap();
+        injected.u64(ANNOUNCE_METHOD).unwrap();
+        injected.u64(5).unwrap();
+        injected.raw(&bf[..bf.len() - 1]).unwrap();
+        injected.u64(99).unwrap();
+        injected.bytes(b"tamper").unwrap();
+        injected.end().unwrap();
+        injected.end().unwrap();
+        let injected_wire = injected.finish_vec();
+        let injected_dec = AnnounceRecord::decode(&injected_wire).unwrap();
+        assert!(!injected_dec.verify_signature(&injected_wire));
+
+        // Out-of-order tags (2 before 1) and duplicate tags (1, 1) fail decode & verify.
+        let mut ooo = WireEncoder::to_vec();
+        ooo.begin_tagged().unwrap();
+        ooo.u64(1).unwrap();
+        ooo.u64(DISCOVERY_COMPONENT).unwrap();
+        ooo.u64(2).unwrap();
+        ooo.u64(ANNOUNCE_METHOD).unwrap();
+        ooo.u64(5).unwrap();
+        ooo.begin_tagged().unwrap();
+        ooo.u64(FIELD_UPTIME_SECS).unwrap();
+        ooo.u64(1).unwrap();
+        ooo.u64(FIELD_DEVICE_ID).unwrap();
+        ooo.bytes(&dev_id).unwrap();
+        ooo.end().unwrap();
+        ooo.end().unwrap();
+        assert!(AnnounceRecord::decode(&ooo.finish_vec()).is_none());
+
+        let mut dup = WireEncoder::to_vec();
+        dup.begin_tagged().unwrap();
+        dup.u64(1).unwrap();
+        dup.u64(DISCOVERY_COMPONENT).unwrap();
+        dup.u64(2).unwrap();
+        dup.u64(ANNOUNCE_METHOD).unwrap();
+        dup.u64(5).unwrap();
+        dup.begin_tagged().unwrap();
+        dup.u64(FIELD_DEVICE_ID).unwrap();
+        dup.bytes(&dev_id).unwrap();
+        dup.u64(FIELD_DEVICE_ID).unwrap();
+        dup.bytes(&dev_id).unwrap();
+        dup.end().unwrap();
+        dup.end().unwrap();
+        assert!(AnnounceRecord::decode(&dup.finish_vec()).is_none());
     }
 
     #[test]

@@ -102,7 +102,7 @@ processes:
 
 The mesh components define their own APIs in `API.md` files: ordinary
 Markdown documentation with tables that give every field a stable numeric tag.
-`mesh-api-gen` generates Rust types, numeric IDs, JSON Schema and `tools.json`
+`fval-gen` generates Rust types, numeric IDs, JSON Schema and `tools.json`
 catalogs from them. Services can use the same approach, but it is optional:
 most services are expected to use JSON-RPC or other protocols, and `ssh-mesh`
 translates between protocols based on a `tools.json` catalog, however it was
@@ -133,9 +133,9 @@ The project consists of several Rust crates:
 
 - **[ssh-mesh](crates/ssh-mesh)**: Core SSH/HTTP server/client and ControlMaster multiplexer. Also builds the `h2t` and `meshkeys` binaries.
 - **[mesh-init](crates/mesh-init)**: Minimal system init/supervisor daemon and root process observer.
-- **[mesh](crates/mesh)**: Common mesh library (config, auth, JSONL and tagged-CBOR protocols, UDS helpers, activation).
-- **[mesh-api](crates/mesh-api)**: Platform-neutral shared structures and tagged-CBOR encoding, also used by firmware and Android.
-- **[mesh-api-gen](crates/mesh-api-gen)**: Build tool that generates types, IDs, schemas and `tools.json` from `API.md`.
+- **[mesh](crates/mesh)**: Common mesh library (config, auth, JSONL and `fval` protocols, UDS helpers, activation).
+- **[mesh-api](crates/mesh-api)**: Platform-neutral shared structures and service constants, also used by firmware and Android.
+- **[mesh-cel](crates/mesh-cel)**: Integration between `micro-cel`, `fval`, and mesh hook registries (with `fval`, `fval-gen`, and `micro-cel` hosted in [costinm/fval](https://github.com/costinm/fval)).
 - **[mesh-cli](crates/mesh-cli)**: The `mesh` command-line client for local mesh services.
 - **[mesh-mcp](crates/mesh-mcp)**: Optional Model Context Protocol adapter for mesh gateways.
 - **[ws](crates/ws)**: WebSocket bridging and client management.

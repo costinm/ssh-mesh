@@ -2,8 +2,7 @@ pub mod activity;
 /// Generated API data types from the normative mesh API.md catalog.
 #[doc(hidden)]
 pub mod api;
-pub mod api_schema;
-pub mod proto_import;
+pub use fval_schema::{api_schema, proto_export, proto_import};
 pub mod auth;
 pub mod catalog;
 pub mod cbor;

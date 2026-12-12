@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use mesh::hooks::{HookError, cel_cbor_to_json, json_to_cel_cbor_sanitized};
 use mesh::hooks::{HookRegistry, TriggerConfig, TriggerSpec};
 #[cfg(feature = "advanced-hooks")]
-use micro_cel::hooks::{AsyncMeshCaller, MeshCallDescriptor};
+use mesh_cel::{AsyncMeshCaller, MeshCallDescriptor};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -333,7 +333,7 @@ pub fn try_build_node_hooks(
     let registry = Arc::new(HookRegistry::new(SSH_MESH_TRIGGERS));
     #[cfg(feature = "advanced-hooks")]
     {
-        let cel = micro_cel::hooks::CelHookEngine::new();
+        let cel = mesh_cel::CelHookEngine::new();
         cel.register_caller(Arc::new(SshMeshHookCaller::new(
             table,
             connected_clients,
@@ -342,7 +342,7 @@ pub fn try_build_node_hooks(
         registry.set_trigger_compiler(cel);
     }
     #[cfg(not(feature = "advanced-hooks"))]
-    micro_cel::hooks::register_policy_cel(&registry);
+    mesh_cel::register_policy_cel(&registry);
     registry.load_configs(configs)?;
     Ok(registry)
 }
@@ -473,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn mesh_init_stop_and_signal_validation_encode_generated_stop_request() {
         let dir = tempfile::tempdir().unwrap();
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let listener = UnixSeqpacketListener::bind(&seq_path).unwrap();
 
         let server = tokio::spawn(async move {
@@ -547,7 +547,7 @@ mod tests {
     async fn mesh_init_restart_stops_then_starts_and_propagates_stop_failure() {
         // 1. Success path: Stop then Start in order.
         let dir = tempfile::tempdir().unwrap();
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let listener = UnixSeqpacketListener::bind(&seq_path).unwrap();
 
         let server = tokio::spawn(async move {
@@ -611,7 +611,7 @@ mod tests {
 
         // 2. Failure path: Stop error aborts restart and never invokes Start.
         let fail_dir = tempfile::tempdir().unwrap();
-        let fail_seq = fail_dir.path().join("mesh.sock.cbor");
+        let fail_seq = fail_dir.path().join("mesh.sock.fval");
         let fail_listener = UnixSeqpacketListener::bind(&fail_seq).unwrap();
 
         let fail_server = tokio::spawn(async move {

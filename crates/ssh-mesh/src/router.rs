@@ -535,7 +535,7 @@ pub enum Endpoint {
     /// A component served in this process (a `Direct` backend in
     /// [`MeshServiceRegistry`]).
     InProcess(Arc<dyn TaggedRecordHandler>),
-    /// A tagged-CBOR seqpacket socket (`.cbor`).
+    /// An FVal4 seqpacket socket (`.fval`).
     Seqpacket(PathBuf),
     /// A JSONL stream socket.
     UdsStream(PathBuf),
@@ -921,7 +921,7 @@ impl Locator for ConventionLocator {
             .mesh_socket()
             .clone();
         let mut cbor = path.clone().into_os_string();
-        cbor.push(".cbor");
+        cbor.push(".fval");
         let cbor = PathBuf::from(cbor);
         // Prefer the stream socket while route_stream cannot bridge
         // seqpacket record by record.

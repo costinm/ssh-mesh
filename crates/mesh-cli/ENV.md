@@ -3,7 +3,7 @@
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MESH_DEST_FORMAT` | `auto` | Encoding override. `auto` uses tagged-CBOR for a `.cbor` seqpacket endpoint and JSON-RPC for other current RPC endpoints. Catalog presence does not select the transport or encoding. `cbor` requires numeric tags; `mux` is a transport selector and is rejected here. |
+| `MESH_DEST_FORMAT` | `auto` | Encoding override. `auto` uses FVal4 for a `.fval` seqpacket endpoint and JSON-RPC for other current RPC endpoints. Catalog presence does not select the transport or encoding. `fval`/`cbor` requires numeric tags; `mux` is a transport selector and is rejected here. |
 | `MESH_SCHEMA_DIR` | `$HOME/var/schemas:/var/schemas` | Colon-separated schema cache root override. For logical service `S`, `mesh` resolves `<root>/S/<highest_version>/` (`api.cbor` preferred over `api.json`/`tools.json`). |
 | `MESH_SERVICE_DIR` | unset | Common mesh service TOML file, or directory containing `<service>.toml`. A bare service name resolves its `[Mesh].Address` or standard mesh socket from this definition. |
 | `MESH_SSH_COMMAND` | `/usr/bin/ssh` | Real OpenSSH binary used for an unresolved bare host. This avoids recursion when `mesh` is symlinked as `ssh`. |

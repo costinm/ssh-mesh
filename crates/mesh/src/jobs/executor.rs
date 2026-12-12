@@ -82,10 +82,10 @@ impl JobExecutor for MeshInitExecutor {
         }
 
         let seqpacket_path = std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| {
-            if self.socket_path.ends_with(".cbor") {
+            if self.socket_path.ends_with(".fval") {
                 self.socket_path.clone()
             } else {
-                format!("{}.cbor", self.socket_path)
+                format!("{}.fval", self.socket_path)
             }
         });
         let record = crate::tagged::TaggedRecord {
@@ -129,7 +129,7 @@ mod tests {
     async fn mesh_init_executor_sends_seqpacket_cbor_start() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
-        let seq_path = dir.path().join("mesh.sock.cbor");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let listener = crate::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
 
         let server = tokio::spawn(async move {

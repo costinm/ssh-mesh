@@ -3,7 +3,7 @@
 //! Specification: `crates/quic-tools/API.md`.
 
 use alloc::vec::Vec;
-use mesh_api::cbor::{Decoder, Encoder};
+use fval::wire::{Decoder, Encoder, Token};
 use mesh_api::envelope::{Name, PrefixDecode, Record, decode_envelope_prefix};
 
 use crate::probe::{
@@ -331,32 +331,20 @@ fn encode_probe_request(
     id: u64,
     output: &mut [u8],
 ) -> Option<usize> {
-    let optional = usize::from(request.ack_frequency.is_some())
-        + usize::from(request.ack_delay_ms.is_some())
-        + usize::from(request.low_priority_bytes.is_some())
-        + usize::from(request.high_priority_bytes.is_some())
-        + usize::from(request.parallel_streams.is_some())
-        + usize::from(request.initial_consume_delay_ms.is_some())
-        + usize::from(request.consume_delay_ms.is_some())
-        + usize::from(request.peer.is_some())
-        + usize::from(request.direction != ProbeDirection::Download)
-        + usize::from(request.verify)
-        + usize::from(request.link.is_some())
-        + usize::from(request.via.is_some());
-    let mut e = Encoder::new(output);
-    e.map(4)?;
-    e.uint(1)?;
-    e.uint(PROBE_COMPONENT)?;
-    e.uint(2)?;
-    e.uint(method)?;
-    e.uint(3)?;
-    e.uint(id)?;
-    e.uint(5)?;
-    e.map((2 + optional) as u64)?;
-    e.uint(FIELD_BYTES)?;
-    e.uint(request.bytes)?;
-    e.uint(FIELD_PACKET_SIZE)?;
-    e.uint(u64::from(request.packet_size))?;
+    let mut e = Encoder::from_slice(output);
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(PROBE_COMPONENT).ok()?;
+    e.u64(2).ok()?;
+    e.u64(method).ok()?;
+    e.u64(3).ok()?;
+    e.u64(id).ok()?;
+    e.u64(5).ok()?;
+    e.begin_tagged().ok()?;
+    e.u64(FIELD_BYTES).ok()?;
+    e.u64(request.bytes).ok()?;
+    e.u64(FIELD_PACKET_SIZE).ok()?;
+    e.u64(u64::from(request.packet_size)).ok()?;
     for (field, value) in [
         (FIELD_ACK_FREQUENCY, request.ack_frequency.map(u64::from)),
         (FIELD_ACK_DELAY_MS, request.ack_delay_ms.map(u64::from)),
@@ -382,30 +370,32 @@ fn encode_probe_request(
         ),
     ] {
         if let Some(value) = value {
-            e.uint(field)?;
-            e.uint(value)?;
+            e.u64(field).ok()?;
+            e.u64(value).ok()?;
         }
     }
     if let Some(peer) = request.peer {
-        e.uint(FIELD_PEER)?;
-        e.text_value(peer.as_str().as_bytes())?;
+        e.u64(FIELD_PEER).ok()?;
+        e.bytes(peer.as_str().as_bytes()).ok()?;
     }
     if request.direction != ProbeDirection::Download {
-        e.uint(FIELD_DIRECTION)?;
-        e.text_value(request.direction.as_str().as_bytes())?;
+        e.u64(FIELD_DIRECTION).ok()?;
+        e.bytes(request.direction.as_str().as_bytes()).ok()?;
     }
     if request.verify {
-        e.uint(FIELD_VERIFY)?;
-        e.bool(true)?;
+        e.u64(FIELD_VERIFY).ok()?;
+        e.bool(true).ok()?;
     }
     if let Some(link) = request.link {
-        e.uint(FIELD_LINK)?;
-        e.text_value(link.as_str().as_bytes())?;
+        e.u64(FIELD_LINK).ok()?;
+        e.bytes(link.as_str().as_bytes()).ok()?;
     }
     if let Some(via) = request.via {
-        e.uint(FIELD_VIA)?;
-        e.text_value(via.as_str().as_bytes())?;
+        e.u64(FIELD_VIA).ok()?;
+        e.bytes(via.as_str().as_bytes()).ok()?;
     }
+    e.end().ok()?;
+    e.end().ok()?;
     Some(e.len())
 }
 
@@ -441,16 +431,18 @@ fn decode_probe_record(record: Record<'_>, method: u64) -> Option<(u64, ProbeSer
 /// UTF-8 field names.
 pub fn decode_probe_fields(fields: &[u8]) -> Option<ProbeServiceRequest> {
     let mut d = Decoder::new(fields);
-    let (major, count) = d.head()?;
-    if major != 5 || count == u64::MAX || count > 18 {
-        return None;
-    }
+    d.begin_tagged_or_map().ok()?;
     let mut seen = 0u32;
+    let mut count = 0usize;
     let mut request = ProbeServiceRequest::new(0, 0);
-    for _ in 0..count {
-        let field = match d.head()? {
-            (0, tag) => tag,
-            (3, len) => match d.take(usize::try_from(len).ok()?)? {
+    while !d.at_container_end() {
+        count += 1;
+        if count > 18 {
+            return None;
+        }
+        let field = match d.next().ok()? {
+            Token::Uint(tag) => tag,
+            Token::Bytes(name) => match name {
                 b"bytes" => FIELD_BYTES,
                 b"packet_size" => FIELD_PACKET_SIZE,
                 b"ack_frequency" => FIELD_ACK_FREQUENCY,
@@ -478,41 +470,41 @@ pub fn decode_probe_fields(fields: &[u8]) -> Option<ProbeServiceRequest> {
         }
         seen |= bit;
         match field {
-            FIELD_VERIFY => request.verify = d.boolean()?,
-            FIELD_DIRECTION => request.direction = ProbeDirection::parse(d.text_ref()?)?,
+            FIELD_VERIFY => request.verify = d.bool().ok()?,
+            FIELD_DIRECTION => request.direction = ProbeDirection::parse(d.bytes().ok()?)?,
             FIELD_PEER => {
                 request.peer = Some(ProbeDestination::parse(
-                    core::str::from_utf8(d.text_ref()?).ok()?,
+                    core::str::from_utf8(d.bytes().ok()?).ok()?,
                 )?)
             }
             FIELD_LINK => {
                 request.link = Some(ProbeSelector::parse(
-                    core::str::from_utf8(d.text_ref()?).ok()?,
+                    core::str::from_utf8(d.bytes().ok()?).ok()?,
                 )?)
             }
             FIELD_VIA => {
                 request.via = Some(ProbeSelector::parse(
-                    core::str::from_utf8(d.text_ref()?).ok()?,
+                    core::str::from_utf8(d.bytes().ok()?).ok()?,
                 )?)
             }
-            FIELD_BYTES => request.bytes = d.uint()?,
-            FIELD_PACKET_SIZE => request.packet_size = u16::try_from(d.uint()?).ok()?,
-            FIELD_ACK_FREQUENCY => request.ack_frequency = Some(u8::try_from(d.uint()?).ok()?),
-            FIELD_ACK_DELAY_MS => request.ack_delay_ms = Some(u8::try_from(d.uint()?).ok()?),
+            FIELD_BYTES => request.bytes = d.u64().ok()?,
+            FIELD_PACKET_SIZE => request.packet_size = u16::try_from(d.u64().ok()?).ok()?,
+            FIELD_ACK_FREQUENCY => request.ack_frequency = Some(u8::try_from(d.u64().ok()?).ok()?),
+            FIELD_ACK_DELAY_MS => request.ack_delay_ms = Some(u8::try_from(d.u64().ok()?).ok()?),
             FIELD_LOW_PRIORITY_BYTES => {
-                request.low_priority_bytes = Some(u32::try_from(d.uint()?).ok()?)
+                request.low_priority_bytes = Some(u32::try_from(d.u64().ok()?).ok()?)
             }
             FIELD_HIGH_PRIORITY_BYTES => {
-                request.high_priority_bytes = Some(u32::try_from(d.uint()?).ok()?)
+                request.high_priority_bytes = Some(u32::try_from(d.u64().ok()?).ok()?)
             }
             FIELD_PARALLEL_STREAMS => {
-                request.parallel_streams = Some(u8::try_from(d.uint()?).ok()?)
+                request.parallel_streams = Some(u8::try_from(d.u64().ok()?).ok()?)
             }
             FIELD_INITIAL_CONSUME_DELAY_MS => {
-                request.initial_consume_delay_ms = Some(u32::try_from(d.uint()?).ok()?)
+                request.initial_consume_delay_ms = Some(u32::try_from(d.u64().ok()?).ok()?)
             }
             FIELD_CONSUME_DELAY_MS => {
-                request.consume_delay_ms = Some(u32::try_from(d.uint()?).ok()?)
+                request.consume_delay_ms = Some(u32::try_from(d.u64().ok()?).ok()?)
             }
             _ => return None,
         }
@@ -538,16 +530,17 @@ fn encode_numeric_response(
     result: &[u8],
     out: &mut [u8],
 ) -> Option<usize> {
-    let mut encoder = Encoder::new(out);
-    encoder.map(4)?;
-    encoder.uint(1)?;
-    encoder.uint(component)?;
-    encoder.uint(2)?;
-    encoder.uint(method)?;
-    encoder.uint(3)?;
-    encoder.uint(id)?;
-    encoder.uint(6)?;
-    encoder.encoded_value(result)?;
+    let mut encoder = Encoder::from_slice(out);
+    encoder.begin_tagged().ok()?;
+    encoder.u64(1).ok()?;
+    encoder.u64(component).ok()?;
+    encoder.u64(2).ok()?;
+    encoder.u64(method).ok()?;
+    encoder.u64(3).ok()?;
+    encoder.u64(id).ok()?;
+    encoder.u64(6).ok()?;
+    encoder.encoded_value(result).ok()?;
+    encoder.end().ok()?;
     Some(encoder.len())
 }
 
@@ -567,27 +560,27 @@ pub fn encode_probe_result_value(
     } else {
         b"error".as_slice()
     };
-    let count = 5 + u64::from(request.link.is_some()) + u64::from(request.via.is_some());
-    let mut e = Encoder::new(output);
-    e.map(count)?;
-    e.uint(1)?;
-    e.text_value(status)?;
-    e.uint(2)?;
-    e.text_value(peer.as_str().as_bytes())?;
-    e.uint(3)?;
-    e.uint(request.bytes)?;
-    e.uint(4)?;
-    e.uint(received_bytes)?;
-    e.uint(5)?;
-    e.uint(elapsed_us)?;
+    let mut e = Encoder::from_slice(output);
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.bytes(status).ok()?;
+    e.u64(2).ok()?;
+    e.bytes(peer.as_str().as_bytes()).ok()?;
+    e.u64(3).ok()?;
+    e.u64(request.bytes).ok()?;
+    e.u64(4).ok()?;
+    e.u64(received_bytes).ok()?;
+    e.u64(5).ok()?;
+    e.u64(elapsed_us).ok()?;
     if let Some(link) = request.link {
-        e.uint(6)?;
-        e.text_value(link.as_str().as_bytes())?;
+        e.u64(6).ok()?;
+        e.bytes(link.as_str().as_bytes()).ok()?;
     }
     if let Some(via) = request.via {
-        e.uint(7)?;
-        e.text_value(via.as_str().as_bytes())?;
+        e.u64(7).ok()?;
+        e.bytes(via.as_str().as_bytes()).ok()?;
     }
+    e.end().ok()?;
     Some(e.len())
 }
 
@@ -622,12 +615,13 @@ pub fn encode_probe_handler_response(
     output: &mut [u8],
 ) -> Option<usize> {
     let mut value = [0u8; 32];
-    let mut e = Encoder::new(&mut value);
-    e.map(2)?;
-    e.uint(1)?;
-    e.uint(bytes)?;
-    e.uint(2)?;
-    e.uint(packet_size as u64)?;
+    let mut e = Encoder::from_slice(&mut value);
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(bytes).ok()?;
+    e.u64(2).ok()?;
+    e.u64(packet_size as u64).ok()?;
+    e.end().ok()?;
     let value_len = e.len();
     encode_numeric_response(
         PROBE_COMPONENT,
@@ -650,14 +644,15 @@ pub fn encode_probe_handler_upload_response(
         return encode_probe_handler_response(id, download_bytes, packet_size, output);
     }
     let mut value = [0u8; 48];
-    let mut e = Encoder::new(&mut value);
-    e.map(3)?;
-    e.uint(1)?;
-    e.uint(download_bytes)?;
-    e.uint(2)?;
-    e.uint(packet_size as u64)?;
-    e.uint(3)?;
-    e.uint(upload_bytes)?;
+    let mut e = Encoder::from_slice(&mut value);
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(download_bytes).ok()?;
+    e.u64(2).ok()?;
+    e.u64(packet_size as u64).ok()?;
+    e.u64(3).ok()?;
+    e.u64(upload_bytes).ok()?;
+    e.end().ok()?;
     let value_len = e.len();
     encode_numeric_response(
         PROBE_COMPONENT,
@@ -745,25 +740,30 @@ impl ProbeResponseReader {
                         return Err(ProbeClientError::Header);
                     }
                     let mut d = Decoder::new(record.result.ok_or(ProbeClientError::Header)?);
-                    let (major, count) = d.head().ok_or(ProbeClientError::Header)?;
-                    if major != 5 || !(2..=3).contains(&count) {
-                        return Err(ProbeClientError::Header);
-                    }
+                    d.begin_tagged_or_map().map_err(|_| ProbeClientError::Header)?;
                     let (mut length_field, mut packet_size) = (None, None);
                     let mut uploaded = None;
                     let mut seen = 0u8;
-                    for _ in 0..count {
-                        let field = d.uint().ok_or(ProbeClientError::Header)?;
+                    let mut count = 0u8;
+                    while !d.at_container_end() {
+                        count += 1;
+                        if count > 3 {
+                            return Err(ProbeClientError::Header);
+                        }
+                        let field = d.u64().map_err(|_| ProbeClientError::Header)?;
                         if !(1..=3).contains(&field) || seen & (1 << field) != 0 {
                             return Err(ProbeClientError::Header);
                         }
                         seen |= 1 << field;
                         match field {
-                            1 => length_field = d.uint(),
-                            2 => packet_size = d.uint(),
-                            3 => uploaded = d.uint(),
+                            1 => length_field = d.u64().ok(),
+                            2 => packet_size = d.u64().ok(),
+                            3 => uploaded = d.u64().ok(),
                             _ => return Err(ProbeClientError::Header),
                         }
+                    }
+                    if !(2..=3).contains(&count) {
+                        return Err(ProbeClientError::Header);
                     }
                     if !d.is_finished() || uploaded.unwrap_or(0) != self.expected_upload {
                         return Err(ProbeClientError::Header);

@@ -24,8 +24,19 @@ else
 fi
 nix build "$flake#build-deps" --out-link "$SSH_MESH_DEV/nix/build-deps"
 nix build "$flake#runtime-deps" --out-link "$SSH_MESH_DEV/nix/runtime-deps"
-nix build "$flake#mesh-api-gen" --out-link "$SSH_MESH_DEV/nix/mesh-api-gen"
-ln -sfn "$SSH_MESH_DEV/nix/mesh-api-gen/bin/mesh-api-gen" "$SSH_MESH_DEV/bin/mesh-api-gen"
+fval_gen_bin=""
+for d in "${FVAL_DIR:-}" "$REPO/../../fval" "$REPO/../fval"; do
+    if [ -n "$d" ] && [ -x "$d/target/release/fval-gen" ]; then
+        fval_gen_bin="$d/target/release/fval-gen"
+        break
+    fi
+done
+if [ -n "$fval_gen_bin" ]; then
+    ln -sfn "$fval_gen_bin" "$SSH_MESH_DEV/bin/fval-gen"
+    ln -sfn fval-gen "$SSH_MESH_DEV/bin/mesh-api-gen"
+else
+    echo "Note: fval-gen moved to costinm/fval (/ws/fval); build it with 'cargo build --release -p fval-gen' there and link into $SSH_MESH_DEV/bin/fval-gen" >&2
+fi
 esp="${XIP_ESP_ROOT:-$DEV_ROOT/esp-idf}/rustup/toolchains/esp"
 if [[ -d "$esp" && ! -e "$RUST_SDK_ROOT/rustup/toolchains/esp" ]]; then
     ln -s "$esp" "$RUST_SDK_ROOT/rustup/toolchains/esp"

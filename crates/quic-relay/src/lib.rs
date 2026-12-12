@@ -864,6 +864,17 @@ mod tests {
             (QuicClass::Short, false, &DCID4[..], 5)
         );
         assert_eq!(classify(&[0x00, 1, 2, 3], 0).0, QuicClass::NotQuic);
+        assert_eq!(classify(&[0x80, 0, 0, 0, 1, 0, 0], 0).0, QuicClass::NotQuic);
+        assert_eq!(classify(&[0xf3, 0xff], 0).0, QuicClass::Malformed);
+        assert_eq!(classify(&[0xf4, 0xff], 0).0, QuicClass::Malformed);
+        let (c, hv1) = classify(&[0xf3, 0x00, 0x00, 0x00, 0x01, 0x01, 0x2a, 0x01, 0x05, 0xaa], 0);
+        assert_eq!((c, hv1.version), (QuicClass::Long, 0x0000_0001));
+        let (c, hv2) = classify(&[0xf4, 0x6b, 0x33, 0x43, 0xcf, 0x01, 0x2a, 0x01, 0x05, 0xbb], 0);
+        assert_eq!((c, hv2.version), (QuicClass::Long, 0x6b33_43cf));
+        assert_eq!(
+            classify(&[0xf4, 0x00, 0x00, 0x00, 0x01, 0x01], 0).0,
+            QuicClass::Malformed
+        );
         assert_eq!(
             classify(&[0x40, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8], 0).0,
             QuicClass::Malformed

@@ -7,6 +7,12 @@ exclude = [
 ]
 resolver = "2"
 
+[workspace.dependencies]
+fval = { git = "https://github.com/costinm/fval", default-features = false }
+fval-schema = { git = "https://github.com/costinm/fval" }
+fval-convert = { git = "https://github.com/costinm/fval" }
+micro-cel = { git = "https://github.com/costinm/fval", default-features = false }
+
 [profile.release]
 lto = true
 codegen-units = 1

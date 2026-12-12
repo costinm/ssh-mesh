@@ -30,7 +30,7 @@
 //! | Trail | Protocol |
 //! |---|---|
 //! | Internet IP or FQDN | HTTPS (port 443) |
-//! | Unix seqpacket socket (`.cbor`) | tagged CBOR |
+//! | Unix seqpacket socket (`.fval`) | FVal4 (`fval::flat`) |
 //! | Unix stream socket | JSONL |
 //! | Serial/USB path, local or link-local address | QUIC |
 //!
@@ -355,7 +355,7 @@ pub fn is_fqdn(value: &str) -> bool {
 }
 
 fn protocol_for_unix(path: &str) -> Protocol {
-    if path.ends_with(".cbor") { Protocol::Cbor } else { Protocol::Jsonl }
+    if path.ends_with(".fval") { Protocol::Cbor } else { Protocol::Jsonl }
 }
 
 fn split_host_port(rest: &str) -> Option<(String, Option<u16>)> {
@@ -603,7 +603,7 @@ impl LocalServiceResolver {
             && simple_label(endpoint)
             && simple_label(namespace)
         {
-            let cbor = PathBuf::from(format!("/run/mesh/{namespace}/{endpoint}.sock.cbor"));
+            let cbor = PathBuf::from(format!("/run/mesh/{namespace}/{endpoint}.sock.fval"));
             if crate::paths::seqpacket_is_connectable(&cbor) {
                 return Ok(Some(vec![Trail::new(Address::Unix(cbor), Protocol::Cbor)]));
             }
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn sockets_follow_their_kind_and_serial_paths_speak_quic() {
         assert_eq!(parsed("/run/mesh/lmesh/mesh.sock"), Some(("unix:///run/mesh/lmesh/mesh.sock".into(), Protocol::Jsonl)));
-        assert_eq!(parsed("unix:///run/x/y.cbor"), Some(("unix:///run/x/y.cbor".into(), Protocol::Cbor)));
+        assert_eq!(parsed("unix:///run/x/y.fval"), Some(("unix:///run/x/y.fval".into(), Protocol::Cbor)));
         assert_eq!(parsed("./local.sock").unwrap().1, Protocol::Jsonl);
         assert_eq!(parsed("/dev/serial/by-id/usb-x"), Some(("/dev/serial/by-id/usb-x".into(), Protocol::Quic)));
     }
