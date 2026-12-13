@@ -580,42 +580,42 @@ fn send_mesh_init_exec_fd_blocking(
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect::<serde_json::Map<String, serde_json::Value>>();
     let record = mesh::tagged::TaggedRecord {
-        component: mesh::tagged::NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT),
+        component: mesh::tagged::NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT),
         method: mesh::tagged::NameOrTag::Tag(
-            mesh_api::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL,
+            mesh::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL,
         ),
         id: Some(serde_json::json!(1)),
         env: [
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_NAME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_NAME,
                 serde_json::Value::String("system".to_string()),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_HOME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_HOME,
                 serde_json::json!(home),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_UID,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_UID,
                 serde_json::json!(system_uid),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_GID,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_GID,
                 serde_json::json!(system_gid),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_PTY,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_PTY,
                 serde_json::json!(false),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV,
                 serde_json::Value::Object(request_env),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND,
                 serde_json::json!(Some(cmd.clone())),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_FD_COUNT,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_FD_COUNT,
                 serde_json::json!(1),
             ),
         ]

@@ -10,9 +10,9 @@
 //!   The link writer then prepends a 4-byte `[u16be assoc_id, u16be frame_len]` header (or 2-byte
 //!   `[u16be assoc_id]` on datagram sockets) in-place in front of `packet.range().start` and
 //!   writes the slice directly to the kernel socket with zero payload copies.
-//! - **RX:** The link allocates a `XipLazyPacket` from the shared pool, reads the frame payload
+//! - **RX:** The link allocates a `LazyPacket` from the shared pool, reads the frame payload
 //!   directly into the slot at `headroom..headroom + frame_len`, and passes ownership of the
-//!   `XipLazyPacket` to `QuicMux::receive_packet`.
+//!   `LazyPacket` to `QuicMux::receive_packet`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -27,7 +27,7 @@ use crate::link::{
     AssociationEgress, AssociationId, LinkSendError, TxPacketMeta, default_coalesce_threshold,
     try_coalesce_tx_packet,
 };
-use crate::pool::{PacketPool, PoolPacket, XipLazyPacket, XipLazyPool};
+use crate::pool::{PacketPool, PoolPacket, LazyPacket, LazyPool};
 
 pub use crate::tokio_stream::{
     MuxReadHalf, MuxStream, MuxWriteHalf, OwnedRxChunk, TokioMux, TokioMuxAcceptor, TokioMuxConfig,
@@ -38,11 +38,11 @@ pub struct TokioRxPacket {
     /// Association decoded from the link frame header.
     pub association: AssociationId,
     /// Pool packet lease with `range()` set to the `quic-mux` frame.
-    pub packet: XipLazyPacket,
+    pub packet: LazyPacket,
 }
 
 struct LinkTxRingInner {
-    queue: VecDeque<(TxPacketMeta, XipLazyPacket)>,
+    queue: VecDeque<(TxPacketMeta, LazyPacket)>,
     writing_bytes: bool,
     closed: bool,
     coalesced_packets: u64,
@@ -102,7 +102,7 @@ impl LinkTxRing {
         self.space_notify.notify_waiters();
     }
 
-    fn try_enqueue(&self, meta: TxPacketMeta, pkt: XipLazyPacket) -> Result<(), XipLazyPacket> {
+    fn try_enqueue(&self, meta: TxPacketMeta, pkt: LazyPacket) -> Result<(), LazyPacket> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(pkt);
@@ -139,7 +139,7 @@ impl LinkTxRing {
         Ok(())
     }
 
-    fn try_pop(&self) -> Option<(TxPacketMeta, XipLazyPacket)> {
+    fn try_pop(&self) -> Option<(TxPacketMeta, LazyPacket)> {
         self.inner.lock().unwrap().queue.pop_front()
     }
 
@@ -152,7 +152,7 @@ impl LinkTxRing {
         self.space_notify.notify_waiters();
     }
 
-    async fn pop_or_wait(&self) -> Option<(TxPacketMeta, XipLazyPacket)> {
+    async fn pop_or_wait(&self) -> Option<(TxPacketMeta, LazyPacket)> {
         loop {
             let notified = self.has_pkt_notify.notified();
             tokio::pin!(notified);
@@ -189,14 +189,14 @@ impl Drop for AttachedLink {
     }
 }
 
-/// Multi-link `tokio` egress and ingress router implementing [`AssociationEgress<XipLazyPacket>`].
+/// Multi-link `tokio` egress and ingress router implementing [`AssociationEgress<LazyPacket>`].
 ///
 /// An association can attach one or multiple TCP (`TcpStream`) and UDS (`UnixStream` / `UnixDatagram`)
 /// links with per-link costs. Outgoing packets are offered in cost order (round-robining across
 /// equal-cost links for multipath striping, coalescing small `< 1/3 MTU` packets when a link has
 /// pending packets, and failing over immediately when a link's fixed-capacity ring is full).
 pub struct TokioLinkSet {
-    pool: XipLazyPool,
+    pool: LazyPool,
     rx_tx: mpsc::Sender<TokioRxPacket>,
     rx_rx: Option<mpsc::Receiver<TokioRxPacket>>,
     tx_space_notify: Arc<Notify>,
@@ -207,7 +207,7 @@ pub struct TokioLinkSet {
 
 impl TokioLinkSet {
     /// Create a new `TokioLinkSet` backed by `pool` with an inbound channel capacity of `rx_capacity`.
-    pub fn new(pool: XipLazyPool, rx_capacity: usize) -> Self {
+    pub fn new(pool: LazyPool, rx_capacity: usize) -> Self {
         let (rx_tx, rx_rx) = mpsc::channel(rx_capacity.max(1));
         Self {
             pool,
@@ -654,7 +654,7 @@ impl TokioLinkSet {
     }
 }
 
-impl AssociationEgress<XipLazyPacket> for TokioLinkSet {
+impl AssociationEgress<LazyPacket> for TokioLinkSet {
     fn max_writable_frame_len(&self, assoc: AssociationId) -> usize {
         let Some(list) = self.links.get(&assoc) else {
             return 0;
@@ -675,8 +675,8 @@ impl AssociationEgress<XipLazyPacket> for TokioLinkSet {
     fn send_packet(
         &mut self,
         meta: TxPacketMeta,
-        packet: XipLazyPacket,
-    ) -> Result<(), LinkSendError<XipLazyPacket>> {
+        packet: LazyPacket,
+    ) -> Result<(), LinkSendError<LazyPacket>> {
         let link_key = meta.association;
         let Some(list) = self.links.get(&link_key) else {
             return Err(LinkSendError::NoAssociation(packet));

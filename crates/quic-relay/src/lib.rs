@@ -21,8 +21,8 @@ pub mod xip;
 
 pub use quic_base::{
     ConnectionId, DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, DEFAULT_SLOT_SIZE, DEFAULT_TAIL,
-    PacketPool, PoolError, PoolPacket, ShortHeader, ShortHeaderPrefix, SlabPacket, SlabPool,
-    StaticPacketLease, StaticPacketPool, XipLazyPacket, XipLazyPool,
+    LazyPacket, LazyPool, PacketPool, PoolError, PoolPacket, ShortHeader, ShortHeaderPrefix,
+    StaticPacketLease, StaticPool,
 };
 
 pub use router::{
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(rewritten.packet_number, 2);
 
         // Also test zero-copy in-place PoolPacket dispatch (2-byte DCID 0x234 -> 1-byte DCID 5)
-        let pool: StaticPacketPool<4, 256> = StaticPacketPool::new();
+        let pool: StaticPool<4, 256> = StaticPool::new();
         let mut pkt = (&pool).alloc().unwrap();
         pkt.append(&relay_packet[..relay_len]).unwrap();
         pkt.append(b"payload").unwrap();
@@ -986,7 +986,7 @@ mod tests {
         assert!(replies.find(1, 5, 77, 5000).is_none());
 
         // Circuit header prepend/strip and short_rewrite_packet
-        let pool = XipLazyPool::with_default_geometry(4);
+        let pool = LazyPool::with_default_geometry(4);
         let mut pkt = pool.alloc().unwrap();
         let hdr_bytes = long_build(VERSION_CBOR, &[0x2a], &[0x2b]).unwrap();
         pkt.append(&hdr_bytes).unwrap();
@@ -1017,12 +1017,12 @@ mod tests {
             received: Vec<u8>,
             fin: bool,
         }
-        impl SingleStreamCallbacks<XipLazyPacket> for Collector {
+        impl SingleStreamCallbacks<LazyPacket> for Collector {
             fn on_stream_data(
                 &mut self,
-                chunk: RxStreamChunk<'_, XipLazyPacket>,
+                chunk: RxStreamChunk<'_, LazyPacket>,
                 fin: bool,
-            ) -> RxOutcome<XipLazyPacket> {
+            ) -> RxOutcome<LazyPacket> {
                 let n = chunk.len();
                 self.received.extend_from_slice(chunk.bytes());
                 if fin {
@@ -1030,10 +1030,10 @@ mod tests {
                 }
                 RxOutcome::Consumed(n)
             }
-            fn on_datagram(&mut self, _packet: XipLazyPacket) {}
+            fn on_datagram(&mut self, _packet: LazyPacket) {}
         }
 
-        let pool = XipLazyPool::with_default_geometry(64);
+        let pool = LazyPool::with_default_geometry(64);
         // Hop 1: client sends to relay_cid_ab (2B: 0x0234), relay rewrites in-place to server_cid (4B: 0x0001_2345).
         // Hop 2: server sends to relay_cid_ba (8B: (1<<60)|1), relay rewrites in-place to client_cid (1B: 0x2a).
         let client_cid = ConnectionId::new(0x2a).unwrap();

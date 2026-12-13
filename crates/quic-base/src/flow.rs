@@ -229,7 +229,7 @@ pub struct StreamSendCapacity {
     pub can_send_now: bool,
 }
 
-pub use mesh_api::stream::RxOutcome;
+pub use frpc::stream::RxOutcome;
 
 /// Error returned by a stream handler when rejecting incoming data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,8 +296,8 @@ pub enum AssociationBrokenReason {
 pub trait MuxCallbacks<P: PoolPacket> {
     /// Deliver in-order stream data.
     ///
-    /// - Single-stream packet: `chunk.packet` is `Some(P)` (ownership passed directly to handler).
-    /// - Multi-stream packet or borrowed suffix: `chunk.packet` is `None` and `chunk.small_buf` is populated.
+    /// - Single-stream packet: `RxStreamChunk::Packet(P)` (ownership passed directly to handler).
+    /// - Multi-stream packet or borrowed suffix: `RxStreamChunk::Bytes(&[u8])`.
     fn on_stream_data(
         &mut self,
         assoc: AssociationId,

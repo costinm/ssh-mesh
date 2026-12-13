@@ -7,11 +7,11 @@ publish = false
 [features]
 default = []
 std = ["tokio"]
-tokio = ["dep:tokio", "dep:quic-mux", "quic-mux/tokio", "mesh-api/alloc"]
+tokio = ["dep:tokio", "dep:quic-mux", "quic-mux/tokio", "frpc/alloc"]
 
 [dependencies]
 fval = { workspace = true }
-mesh-api = { path = "../mesh-api", default-features = false }
+frpc = { workspace = true, default-features = false }
 quic-mux = { path = "../quic-mux", default-features = false, optional = true }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"], optional = true }
 

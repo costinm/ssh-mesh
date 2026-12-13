@@ -18,6 +18,8 @@ use crate::config::AppConfig;
 use crate::protocol::{FreezeReason, ServiceState, StopReason};
 use crate::states;
 mod root;
+#[cfg(all(target_os = "linux", feature = "user-runtime-dir"))]
+mod user_runtime;
 
 pub use states::ServiceState as RuntimeState;
 
@@ -1092,6 +1094,12 @@ fn apply_standard_io(
     Ok(())
 }
 
+fn apply_config_environment(cmd: &mut std::process::Command, config: &AppConfig) {
+    cmd.envs(&config.env);
+    #[cfg(all(target_os = "linux", feature = "user-runtime-dir"))]
+    user_runtime::configure(cmd, config);
+}
+
 /// Spawn a new process for a service.
 ///
 /// Uses `std::process::Command` to fork and exec. Sets uid/gid if configured.
@@ -1123,10 +1131,7 @@ pub fn spawn_process(
         cmd.current_dir(config.working_directory.as_deref().unwrap_or(&home));
     }
 
-    // Set environment
-    for (key, value) in &config.env {
-        cmd.env(key, value);
-    }
+    apply_config_environment(&mut cmd, config);
     // Every service receives its own mutable home by default. A config may
     // deliberately override HOME in [Environment] for an exceptional layout.
     cmd.env(
@@ -1448,9 +1453,7 @@ pub fn run_service_command(
     prepare_service_directories(config)?;
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(command);
-    for (key, value) in &config.env {
-        cmd.env(key, value);
-    }
+    apply_config_environment(&mut cmd, config);
     let home = service_home(config);
     cmd.env("HOME", &home);
     cmd.env(

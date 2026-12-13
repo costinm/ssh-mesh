@@ -6,7 +6,7 @@
 //!    `tokio::io::copy_bidirectional`, `AsyncReadExt`, `AsyncWriteExt`, `russh`, `hyper`, etc.
 //! 2. **Zero-copy packet pool ownership passing ([`MuxStream::alloc_packet`], [`MuxStream::send_packet`],
 //!    [`MuxStream::recv_chunk`], [`OwnedRxChunk`]):**
-//!    Transfers exclusive `XipLazyPacket` ownership (`refs == 1`) directly between links, handlers,
+//!    Transfers exclusive `LazyPacket` ownership (`refs == 1`) directly between links, handlers,
 //!    and outbound streams with zero payload copies and RAII end-to-end flow-control credit release.
 //!
 //! Both APIs share the exact same [`MuxStream`] type (and split halves) and can even be mixed on a
@@ -34,7 +34,7 @@ use crate::flow::{
 use crate::link::{AssociationId, RxMeta};
 use crate::mux::{MuxError, MuxLimits, MuxSendError, QuicMux};
 use crate::pool::{
-    PacketPool, PoolError, PoolPacket, XipLazyPacket, XipLazyPool,
+    PacketPool, PoolError, PoolPacket, LazyPacket, LazyPool,
 };
 use crate::streams::{RxStreamChunk, TxStreamData};
 use crate::tokio_mux::{TokioLinkSet, TokioRxPacket};
@@ -47,7 +47,7 @@ pub const DEFAULT_ASSOCIATION_ID: AssociationId = AssociationId(1);
 #[derive(Clone)]
 pub struct TokioMuxConfig {
     /// Shared packet pool used for zero-copy RX/TX framing across all attached links.
-    pub pool: XipLazyPool,
+    pub pool: LazyPool,
     /// `QuicMux` flow-control and resource pressure limits.
     pub limits: MuxLimits,
     /// Inbound packet channel capacity between link readers and the mux pump.
@@ -61,7 +61,7 @@ pub struct TokioMuxConfig {
 
 impl Default for TokioMuxConfig {
     fn default() -> Self {
-        let pool = XipLazyPool::with_default_geometry(128);
+        let pool = LazyPool::with_default_geometry(128);
         pool.set_keep(64);
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
@@ -85,7 +85,7 @@ impl Default for TokioMuxConfig {
 }
 
 enum RxPayload {
-    Packet(XipLazyPacket),
+    Packet(LazyPacket),
     Small { data: Box<[u8]>, start: usize },
 }
 
@@ -122,7 +122,7 @@ struct QueuedRxItem {
 /// Zero-copy RX chunk yielded by [`MuxStream::recv_chunk`] and [`MuxReadHalf::recv_chunk`].
 ///
 /// - For single-stream packets and for the `> 1/2 MTU` frame in a multi-frame packet,
-///   [`Self::take_packet`] returns `Some(XipLazyPacket)` with `is_unique() == true`, ready to be
+///   [`Self::take_packet`] returns `Some(LazyPacket)` with `is_unique() == true`, ready to be
 ///   passed directly to [`MuxStream::send_packet`] on another stream with zero payload copies.
 /// - For small (`<= 1/2 MTU`) frames extracted from a multi-frame packet, [`Self::take_packet`]
 ///   returns `None` and [`Self::bytes`] exposes the compact small buffer slice.
@@ -181,19 +181,19 @@ impl OwnedRxChunk {
         self.fin
     }
 
-    /// Whether this chunk owns an underlying `XipLazyPacket` from the pool (`true` for single-stream
+    /// Whether this chunk owns an underlying `LazyPacket` from the pool (`true` for single-stream
     /// packets and for `> 1/2 MTU` frames in multi-frame packets).
     #[inline]
     pub const fn is_packet_owned(&self) -> bool {
         matches!(self.payload, Some(RxPayload::Packet(_)))
     }
 
-    /// Take exclusive ownership of the underlying `XipLazyPacket`, if backed by a pool packet.
+    /// Take exclusive ownership of the underlying `LazyPacket`, if backed by a pool packet.
     ///
     /// Receive flow-control credit remains held until this `OwnedRxChunk` is dropped (or
     /// [`Self::release_credit_now`] is called), preserving backpressure while forwarding.
     #[inline]
-    pub fn take_packet(&mut self) -> Option<XipLazyPacket> {
+    pub fn take_packet(&mut self) -> Option<LazyPacket> {
         if matches!(self.payload, Some(RxPayload::Packet(_))) {
             if let Some(RxPayload::Packet(pkt)) = self.payload.take() {
                 return Some(pkt);
@@ -308,7 +308,7 @@ impl HandleLifecycle {
 }
 
 struct MuxCore {
-    mux: QuicMux<XipLazyPool>,
+    mux: QuicMux<LazyPool>,
     links: TokioLinkSet,
     default_assoc: AssociationId,
     default_tx_ring_capacity: usize,
@@ -539,15 +539,15 @@ struct DispatcherCallbacks<'a> {
     wakers_out: &'a mut Vec<Waker>,
 }
 
-impl MuxCallbacks<XipLazyPacket> for DispatcherCallbacks<'_> {
+impl MuxCallbacks<LazyPacket> for DispatcherCallbacks<'_> {
     fn on_stream_data(
         &mut self,
         assoc: AssociationId,
         stream_id: StreamId,
         _offset: u64,
-        mut chunk: RxStreamChunk<'_, XipLazyPacket>,
+        chunk: RxStreamChunk<'_, LazyPacket>,
         fin: bool,
-    ) -> Result<RxOutcome<XipLazyPacket>, StreamError> {
+    ) -> Result<RxOutcome<LazyPacket>, StreamError> {
         let is_client = self.assoc_roles.get(&assoc).copied().unwrap_or(true);
         let is_peer_initiated = stream_id.is_client_initiated() != is_client;
 
@@ -591,10 +591,10 @@ impl MuxCallbacks<XipLazyPacket> for DispatcherCallbacks<'_> {
             return Ok(RxOutcome::Consumed(0));
         }
 
-        let payload = match chunk.take_packet() {
-            Some(pkt) => RxPayload::Packet(pkt),
-            None => RxPayload::Small {
-                data: Box::from(chunk.small_buf),
+        let payload = match chunk.into_packet() {
+            Ok(pkt) => RxPayload::Packet(pkt),
+            Err(slice) => RxPayload::Small {
+                data: Box::from(slice),
                 start: 0,
             },
         };
@@ -750,7 +750,7 @@ fn close_reason_to_io_error(reason: StreamCloseReason) -> io::Error {
 /// (`UnixDatagram`) links.
 pub struct TokioMux {
     core: Arc<Mutex<MuxCore>>,
-    pool: XipLazyPool,
+    pool: LazyPool,
     rx_reserve_slots: usize,
     lifecycle: Arc<HandleLifecycle>,
 }
@@ -776,7 +776,7 @@ impl Drop for TokioMux {
 /// Listener accepting peer-initiated [`MuxStream`]s (analogous to `tokio::net::TcpListener`).
 pub struct TokioMuxAcceptor {
     core: Arc<Mutex<MuxCore>>,
-    pool: XipLazyPool,
+    pool: LazyPool,
     rx_reserve_slots: usize,
     lifecycle: Arc<HandleLifecycle>,
 }
@@ -1253,14 +1253,14 @@ impl TokioMux {
 
     /// Access the underlying packet pool for zero-copy packet preparation.
     #[inline]
-    pub const fn pool(&self) -> &XipLazyPool {
+    pub const fn pool(&self) -> &LazyPool {
         &self.pool
     }
 
-    /// Allocate a uniquely-owned `XipLazyPacket` with headroom preserved (`range = headroom..headroom`),
+    /// Allocate a uniquely-owned `LazyPacket` with headroom preserved (`range = headroom..headroom`),
     /// leaving RX reserve slots free.
     #[inline]
-    pub fn alloc_packet(&self) -> Result<XipLazyPacket, PoolError> {
+    pub fn alloc_packet(&self) -> Result<LazyPacket, PoolError> {
         self.pool.alloc_reserving(self.rx_reserve_slots)
     }
 
@@ -1333,7 +1333,7 @@ impl MuxReadHalf {
         self.stream_id
     }
 
-    /// Receive the next chunk with zero-copy `XipLazyPacket` ownership transfer (`Ok(None)` at EOF).
+    /// Receive the next chunk with zero-copy `LazyPacket` ownership transfer (`Ok(None)` at EOF).
     ///
     /// If an earlier `AsyncRead` call partially consumed the current chunk, returns the remaining
     /// unconsumed suffix of that chunk with its `PoolPacket` range trimmed in-place.
@@ -1736,12 +1736,12 @@ impl AsyncRead for MuxReadHalf {
 }
 
 /// Owned write half of a [`MuxStream`], supporting **both** [`tokio::io::AsyncWrite`] and zero-copy
-/// [`Self::send_packet`] `XipLazyPacket` ownership passing.
+/// [`Self::send_packet`] `LazyPacket` ownership passing.
 pub struct MuxWriteHalf {
     assoc: AssociationId,
     stream_id: StreamId,
     core: Arc<Mutex<MuxCore>>,
-    pool: XipLazyPool,
+    pool: LazyPool,
     rx_reserve_slots: usize,
     lifecycle: Arc<HandleLifecycle>,
 }
@@ -1812,24 +1812,24 @@ impl MuxWriteHalf {
 
     /// Access the underlying packet pool for zero-copy packet allocation.
     #[inline]
-    pub const fn pool(&self) -> &XipLazyPool {
+    pub const fn pool(&self) -> &LazyPool {
         &self.pool
     }
 
-    /// Allocate a uniquely-owned `XipLazyPacket` with headroom preserved (`range = headroom..headroom`)
+    /// Allocate a uniquely-owned `LazyPacket` with headroom preserved (`range = headroom..headroom`)
     /// so the caller can populate payload bytes directly in-place and pass ownership to [`Self::send_packet`].
     #[inline]
-    pub fn alloc_packet(&self) -> Result<XipLazyPacket, PoolError> {
+    pub fn alloc_packet(&self) -> Result<LazyPacket, PoolError> {
         self.pool.alloc_reserving(self.rx_reserve_slots)
     }
 
     /// Asynchronously wait until **both** stream/association flow-control + link space **and** a
-    /// packet pool slot are available, then return `(XipLazyPacket, max_payload_bytes)`.
+    /// packet pool slot are available, then return `(LazyPacket, max_payload_bytes)`.
     ///
     /// Unlike calling [`Self::alloc_packet`] in a loop before [`Self::send_packet`], this method
     /// uses event-driven waker notification (never busy-yielding) and never pins a pool slot while
     /// the stream is blocked on flow control.
-    pub async fn alloc_packet_async(&mut self) -> io::Result<(XipLazyPacket, usize)> {
+    pub async fn alloc_packet_async(&mut self) -> io::Result<(LazyPacket, usize)> {
         poll_fn(|cx| {
             let mut guard = self.core.lock().unwrap();
             if guard.closed {
@@ -1932,14 +1932,14 @@ impl MuxWriteHalf {
         }
     }
 
-    /// Send a caller-owned `XipLazyPacket` with zero payload copies!
+    /// Send a caller-owned `LazyPacket` with zero payload copies!
     ///
     /// - `QuicMux` prepends the `STREAM` frame header directly into `packet`'s headroom (`< 144`),
     ///   and the selected link prepends its link header in front of that.
     /// - If blocked by flow control (`MAX_STREAM_DATA` / `MAX_DATA` / device capacity) or link
     ///   `Busy`, `packet` is retained across `.await` with its original payload range intact and
     ///   transmitted zero-copy as soon as window/link space opens up.
-    pub async fn send_packet(&mut self, packet: XipLazyPacket, fin: bool) -> io::Result<usize> {
+    pub async fn send_packet(&mut self, packet: LazyPacket, fin: bool) -> io::Result<usize> {
         let mut pkt_opt = Some(packet);
         poll_fn(|cx| {
             let pkt = pkt_opt.take().expect("polled after completion");
@@ -2009,7 +2009,7 @@ impl MuxWriteHalf {
     /// Zero-copy in-place packet preparation and transmission in a **single** lock acquisition.
     ///
     /// Waits on `ep.write_waker` until stream/association flow-control + link space and a packet
-    /// pool slot are available, allocates an `XipLazyPacket`, invokes `populate(&mut [u8]) -> usize`
+    /// pool slot are available, allocates an `LazyPacket`, invokes `populate(&mut [u8]) -> usize`
     /// on the writable payload slice starting at `headroom`, sets the packet range, and calls
     /// `write_stream(TxStreamData::Packet(pkt))` inside the same `MuxCore` lock scope.
     pub async fn send_in_place<F>(&mut self, fin: bool, mut populate: F) -> io::Result<usize>
@@ -2325,7 +2325,7 @@ impl MuxStream {
         assoc: AssociationId,
         stream_id: StreamId,
         core: Arc<Mutex<MuxCore>>,
-        pool: XipLazyPool,
+        pool: LazyPool,
         rx_reserve_slots: usize,
         lifecycle: Arc<HandleLifecycle>,
     ) -> Self {
@@ -2378,26 +2378,26 @@ impl MuxStream {
 
     /// Access the underlying packet pool for zero-copy packet allocation.
     #[inline]
-    pub const fn pool(&self) -> &XipLazyPool {
+    pub const fn pool(&self) -> &LazyPool {
         self.write.pool()
     }
 
-    /// Allocate a uniquely-owned `XipLazyPacket` with headroom preserved (`range = headroom..headroom`).
+    /// Allocate a uniquely-owned `LazyPacket` with headroom preserved (`range = headroom..headroom`).
     #[inline]
-    pub fn alloc_packet(&self) -> Result<XipLazyPacket, PoolError> {
+    pub fn alloc_packet(&self) -> Result<LazyPacket, PoolError> {
         self.write.alloc_packet()
     }
 
     /// Asynchronously wait until both flow-control + link space and a packet pool slot are
-    /// available, then return `(XipLazyPacket, max_payload_bytes)`.
+    /// available, then return `(LazyPacket, max_payload_bytes)`.
     #[inline]
-    pub async fn alloc_packet_async(&mut self) -> io::Result<(XipLazyPacket, usize)> {
+    pub async fn alloc_packet_async(&mut self) -> io::Result<(LazyPacket, usize)> {
         self.write.alloc_packet_async().await
     }
 
-    /// Send a caller-owned `XipLazyPacket` with zero payload copies.
+    /// Send a caller-owned `LazyPacket` with zero payload copies.
     #[inline]
-    pub async fn send_packet(&mut self, packet: XipLazyPacket, fin: bool) -> io::Result<usize> {
+    pub async fn send_packet(&mut self, packet: LazyPacket, fin: bool) -> io::Result<usize> {
         self.write.send_packet(packet, fin).await
     }
 
@@ -2410,7 +2410,7 @@ impl MuxStream {
         self.write.send_in_place(fin, populate).await
     }
 
-    /// Receive the next chunk with zero-copy `XipLazyPacket` ownership transfer (`Ok(None)` at EOF).
+    /// Receive the next chunk with zero-copy `LazyPacket` ownership transfer (`Ok(None)` at EOF).
     #[inline]
     pub async fn recv_chunk(&mut self) -> io::Result<Option<OwnedRxChunk>> {
         self.read.recv_chunk().await

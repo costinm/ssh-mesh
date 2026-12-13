@@ -1,8 +1,8 @@
 //! Shared `#![no_std]` foundation crate (`quic-base`) for `quic-mux`, `quic-link`, and `quic-relay`.
 //!
 //! Provides:
-//! - [`pool`]: Zero-copy packet pool traits ([`PoolPacket`], [`PacketPool`]) and three pool
-//!   implementations ([`StaticPacketPool`], [`HeapPacketPool`], and [`XipLazyPool`] / [`SlabPool`]).
+//! - [`pool`]: Zero-copy packet pool traits ([`PoolPacket`], [`PacketPool`], [`PacketSink`]) and
+//!   aligned pool implementations ([`StaticPool`], [`LazyPool`]).
 //! - [`wire`]: QUIC RFC 9000 varint codec, [`StreamId`], [`Frame`] (`STREAM`, `MAX_DATA`,
 //!   `MAX_STREAM_DATA`, `MAX_STREAMS`, `RESET_STREAM`, `STOP_SENDING`, `CONNECTION_CLOSE`), and
 //!   byte-stream frame planning ([`stream_frame_header_step`], [`plan_stream_packet`]).
@@ -27,7 +27,6 @@ pub mod flow;
 pub mod header;
 pub mod initial;
 pub mod link;
-pub mod policy;
 pub mod pool;
 pub mod streams;
 pub mod wire;
@@ -74,17 +73,12 @@ pub use link::{
     RetransmitCandidate, RxMeta, SackRetransmitLedger, TxPacketMeta, default_coalesce_threshold,
     try_coalesce_tx_packet,
 };
-pub use policy::PacketPoolPolicy;
 pub use pool::{
-    DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, DEFAULT_SLOT_SIZE, DEFAULT_TAIL, PacketPool, PoolError,
-    PoolPacket,
+    DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, DEFAULT_SLOT_SIZE, DEFAULT_TAIL, PacketPool,
+    PacketSink, PoolError, PoolGeometry, PoolPacket, StaticPacketLease, StaticPool,
 };
 #[cfg(any(feature = "std", feature = "host-pools", test))]
-pub use pool::{
-    HEAP_PACKET_SLOT_OVERHEAD, HeapPacketAllocator, HeapPacketLease, HeapPacketPool,
-    HeapPacketPoolError, SlabPacket, SlabPool, StaticPacketLease, StaticPacketPool, XipLazyPacket,
-    XipLazyPool, XipPacketRef,
-};
+pub use pool::{LazyPacket, LazyPool};
 pub use streams::{
     OrderedStream, QueuedChunk, QueuedPayload, ReassemblyError, RxStreamChunk, StreamState,
     TxStreamData,

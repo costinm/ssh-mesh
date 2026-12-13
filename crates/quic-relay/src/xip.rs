@@ -381,8 +381,8 @@ pub unsafe fn short_rewrite(
     Ok(d)
 }
 
-/// Zero-copy in-place short-header DCID rewrite on any [`PoolPacket`] (`StaticPacketPool`,
-/// `HeapPacketPool`, or `XipLazyPool`).
+/// Zero-copy in-place short-header DCID rewrite on any [`PoolPacket`] (`StaticPool`,
+/// `LazyPool`, or `LazyPool`).
 ///
 /// Only the flags byte and DCID bytes are written; the packet number and encrypted body stay at
 /// their exact slot offsets.

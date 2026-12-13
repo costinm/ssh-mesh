@@ -26,12 +26,12 @@ tokio = { version = "1", features = ["net", "sync", "io-util", "rt", "macros", "
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 fval = { workspace = true, features = ["std"] }
-fval-convert = { workspace = true }
+fval-convert = { workspace = true, features = ["serde"] }
 fval-schema = { workspace = true }
 libc = "0.2"
 thiserror = "2.0.18"
 async-trait = "0.1.89"
-mesh-api = { path = "../mesh-api", features = ["serde"] }
+frpc = { workspace = true, features = ["serde"] }
 chrono = "0.4"
 toml = "0.8"
 nix = { version = "0.29", features = ["socket", "uio"] }

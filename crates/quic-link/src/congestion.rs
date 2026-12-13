@@ -2,7 +2,7 @@
 //! Q16 token-bucket pacing, and link scheduling metadata.
 
 use core::cmp::min;
-pub use mesh_api::link::LinkTxOutcome;
+pub use frpc::link::LinkTxOutcome;
 use quic_base::StreamPriority;
 
 /// Identifier of an attached physical or logical link within an association.

@@ -50,6 +50,10 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {
     let content = std::fs::read_to_string(path)?;
     let service_name = path.file_stem().and_then(|s| s.to_str());
     let mut config = parse_service(&content, service_name)?;
+    #[cfg(all(target_os = "linux", feature = "user-runtime-dir"))]
+    if config.env.remove("XDG_RUNTIME_DIR").is_some() {
+        warn!(path = %path.display(), "manifest_runtime_directory_ignored");
+    }
     crate::console_tty::validate_config(&config, Some(&content))?;
     // A privileged daemon can open devices unavailable to the manifest owner.
     if config.tty_path.is_some() && unsafe { libc::geteuid() } == 0 {
@@ -1055,6 +1059,20 @@ mod tests {
         startup.sort_by(|a, b| a.name.cmp(&b.name));
         reload.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(startup, reload);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "user-runtime-dir"))]
+    fn runtime_directory_is_not_read_from_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.toml");
+        std::fs::write(
+            &path,
+            "[Service]\nExecStart = '/bin/true'\n[Environment]\nXDG_RUNTIME_DIR = '/custom'\n",
+        )
+        .unwrap();
+        let config = load_app_config(&path).unwrap();
+        assert!(!config.env.contains_key("XDG_RUNTIME_DIR"));
     }
 
     #[test]

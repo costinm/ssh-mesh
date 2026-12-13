@@ -3,27 +3,27 @@
 use serde::{Deserialize, Serialize};
 
 /// Greet a caller
-pub const METHOD_DEMO_GREET: mesh_api::MethodSpec = mesh_api::MethodSpec {
+pub const METHOD_DEMO_GREET: frpc::MethodSpec = frpc::MethodSpec {
     name: "greet",
     id: Some(1),
-    execution: mesh_api::MethodExecution::Unary,
+    execution: frpc::MethodExecution::Unary,
 };
 
 /// Uppercase a byte stream with an optional prefix
-pub const METHOD_DEMO_UPPER_STREAM: mesh_api::MethodSpec = mesh_api::MethodSpec {
+pub const METHOD_DEMO_UPPER_STREAM: frpc::MethodSpec = frpc::MethodSpec {
     name: "upper_stream",
     id: Some(2),
-    execution: mesh_api::MethodExecution::Stream,
+    execution: frpc::MethodExecution::Stream,
 };
 
 /// Passive method list for component `demo`.
-pub const DEMO_METHODS: &[mesh_api::MethodSpec] = &[
+pub const DEMO_METHODS: &[frpc::MethodSpec] = &[
     METHOD_DEMO_GREET,
     METHOD_DEMO_UPPER_STREAM,
 ];
 
 /// Passive component descriptor for `demo`.
-pub const COMPONENT_DEMO: mesh_api::ComponentSpec = mesh_api::ComponentSpec {
+pub const COMPONENT_DEMO: frpc::ComponentSpec = frpc::ComponentSpec {
     name: "demo",
     id: Some(15),
     version: 1,
@@ -31,19 +31,19 @@ pub const COMPONENT_DEMO: mesh_api::ComponentSpec = mesh_api::ComponentSpec {
 };
 
 /// Return component health
-pub const METHOD_HOST_INFO_STATUS: mesh_api::MethodSpec = mesh_api::MethodSpec {
+pub const METHOD_HOST_INFO_STATUS: frpc::MethodSpec = frpc::MethodSpec {
     name: "status",
     id: None,
-    execution: mesh_api::MethodExecution::Unary,
+    execution: frpc::MethodExecution::Unary,
 };
 
 /// Passive method list for component `host.info`.
-pub const HOST_INFO_METHODS: &[mesh_api::MethodSpec] = &[
+pub const HOST_INFO_METHODS: &[frpc::MethodSpec] = &[
     METHOD_HOST_INFO_STATUS,
 ];
 
 /// Passive component descriptor for `host.info`.
-pub const COMPONENT_HOST_INFO: mesh_api::ComponentSpec = mesh_api::ComponentSpec {
+pub const COMPONENT_HOST_INFO: frpc::ComponentSpec = frpc::ComponentSpec {
     name: "host.info",
     id: None,
     version: 1,
@@ -51,7 +51,7 @@ pub const COMPONENT_HOST_INFO: mesh_api::ComponentSpec = mesh_api::ComponentSpec
 };
 
 /// All passive component descriptors declared in this `API.md`.
-pub const COMPONENTS: &[mesh_api::ComponentSpec] = &[
+pub const COMPONENTS: &[frpc::ComponentSpec] = &[
     COMPONENT_DEMO,
     COMPONENT_HOST_INFO,
 ];

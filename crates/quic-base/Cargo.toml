@@ -6,12 +6,12 @@ publish = false
 
 [features]
 default = []
-std = ["mesh-api/std", "host-pools"]
-host-pools = ["mesh-api/host-pools"]
+std = ["frpc/std", "host-pools"]
+host-pools = ["frpc/alloc"]
 rust-crypto = ["dep:aes-gcm", "dep:sha2", "dep:zeroize"]
 
 [dependencies]
-mesh-api = { path = "../mesh-api", default-features = false }
+frpc = { workspace = true, default-features = false }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"], optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 zeroize = { version = "1.8", default-features = false, optional = true }

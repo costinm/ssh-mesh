@@ -276,8 +276,39 @@ fn export_bytes(resolved: &ResolvedCatalog, format: ExportFormat) -> Result<Vec<
         }
         ExportFormat::Proto => {
             let cbor = resolved.api_cbor_bytes()?;
-            let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor)?;
-            Ok(doc.to_proto().into_bytes())
+            let tmp = std::env::temp_dir().join(format!("mesh-schema-proto-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp)?;
+            let in_path = tmp.join("schema.fval");
+            let out_path = tmp.join("schema.proto");
+            std::fs::write(&in_path, &cbor)?;
+            let status = match Command::new("fval-gen")
+                .args([
+                    std::ffi::OsStr::new("--schema"),
+                    in_path.as_os_str(),
+                    std::ffi::OsStr::new("--out-proto"),
+                    out_path.as_os_str(),
+                ])
+                .status()
+            {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Command::new("mesh-api-gen")
+                    .args([
+                        std::ffi::OsStr::new("--schema"),
+                        in_path.as_os_str(),
+                        std::ffi::OsStr::new("--out-proto"),
+                        out_path.as_os_str(),
+                    ])
+                    .status(),
+                other => other,
+            }
+            .context("failed to run fval-gen to export .proto")?;
+            let res = if status.success() {
+                std::fs::read(&out_path).context("read generated .proto output")
+            } else {
+                Err(anyhow::anyhow!("fval-gen --out-proto failed with {status}"))
+            };
+            let _ = std::fs::remove_dir_all(&tmp);
+            res
         }
     }
 }

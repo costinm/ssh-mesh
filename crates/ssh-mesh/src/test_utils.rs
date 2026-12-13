@@ -229,10 +229,10 @@ pub fn start_mock_mesh_init(
                         match key {
                             NameOrTag::Name(value) => value.clone(),
                             NameOrTag::Tag(tag) => match *tag {
-                                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND => {
+                                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND => {
                                     "command".to_string()
                                 }
-                                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV => {
+                                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV => {
                                     "env".to_string()
                                 }
                                 _ => key.text(),
@@ -240,16 +240,16 @@ pub fn start_mock_mesh_init(
                         }
                     };
                     const METHOD_START_TERMINAL: u32 =
-                        mesh_api::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL;
+                        mesh::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL;
                     let is_simple_control = matches!(
                         &record.method,
                         NameOrTag::Tag(method)
                             if matches!(
                                 *method,
-                                mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE
-                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND
-                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION
-                                    | mesh_api::mesh_init_ids::METHOD_MESH_INIT_START
+                                mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE
+                                    | mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND
+                                    | mesh::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION
+                                    | mesh::mesh_init_ids::METHOD_MESH_INIT_START
                             )
                     ) || matches!(
                         &record.method,

@@ -4,7 +4,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use aes_gcm::{Aes128Gcm, KeyInit as AeadKeyInit, Nonce, Tag, aead::AeadInPlace};
-use quic_base::pool::{DEFAULT_HEADROOM, PacketPool, PoolPacket, XipLazyPool};
+use quic_base::pool::{DEFAULT_HEADROOM, LazyPacket, LazyPool, PacketPool, PoolPacket};
 use quic_base::{
     AEAD_TAG_LEN, ConnectionId, CryptoProvider, CryptoRole, DirectionKeyMaterial, PacketCrypto,
     ProviderAeadKey, PUBLIC_KEY_COMPRESSED_LEN, ShortHeader, compute_initial_verifier_with,
@@ -263,7 +263,7 @@ fn bench_quic_base_aead_and_handshake_primitives() {
         "{:<8} {:<26} {:>10} {:>10} {:>10}",
         "Payload", "PacketCrypto", "Wall ns/op", "CPU ns/op", "Goodput%"
     );
-    let pool = XipLazyPool::with_default_geometry(8);
+    let pool = LazyPool::with_default_geometry(8);
     let cid = ConnectionId::new(1).unwrap();
     let pkey = ProviderAeadKey::new(provider, DirectionKeyMaterial { key, iv });
     let ckey = CachedAes128Gcm::new(&key, iv);
@@ -282,7 +282,7 @@ fn bench_quic_base_aead_and_handshake_primitives() {
         let body = vec![0x5au8; sz];
 
         let mut pkt = pool.alloc_with_headroom(DEFAULT_HEADROOM).unwrap();
-        let run_short = |pkt: &mut quic_base::pool::XipLazyPacket, crypto: &dyn PacketCrypto| -> (f64, f64) {
+        let run_short = |pkt: &mut LazyPacket, crypto: &dyn PacketCrypto| -> (f64, f64) {
             for _ in 0..500 {
                 pkt.set_range(DEFAULT_HEADROOM..DEFAULT_HEADROOM).unwrap();
                 pkt.append(&hdr[..hdr_len]).unwrap();

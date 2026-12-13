@@ -679,11 +679,11 @@ impl<P: PoolPacket> MultiLinkSackLedger<P> {
 mod tests {
     use super::*;
     use crate::congestion::{LinkId, LinkProfile, LinkState};
-    use quic_base::{AssociationId, ConnectionId, PacketPool, PoolPacket, StaticPacketPool, StreamId, StreamPriority, TxPacketMeta};
+    use quic_base::{AssociationId, ConnectionId, PacketPool, PoolPacket, StaticPool, StreamId, StreamPriority, TxPacketMeta};
 
     #[test]
     fn retired_sent_entries_are_pruned_under_repeated_pto_retransmits() {
-        let pool: StaticPacketPool<16> = StaticPacketPool::new();
+        let pool: StaticPool<16> = StaticPool::new();
         let mut ledger = MultiLinkSackLedger::new(6);
         let mut links = LinkMap::new();
         let lid = LinkId(1);

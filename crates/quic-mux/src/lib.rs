@@ -36,15 +36,11 @@ pub use link::{
 };
 pub use mux::{AssociationLimits, MuxError, MuxLimits, MuxSendError, QuicMux};
 pub use pool::{
-    DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, DEFAULT_SLOT_SIZE, DEFAULT_TAIL, PacketPool, PoolError,
-    PoolPacket,
+    DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, DEFAULT_SLOT_SIZE, DEFAULT_TAIL, PacketPool,
+    PacketSink, PoolError, PoolGeometry, PoolPacket, StaticPacketLease, StaticPool,
 };
 #[cfg(any(feature = "std", test))]
-pub use pool::{
-    HEAP_PACKET_SLOT_OVERHEAD, HeapPacketAllocator, HeapPacketLease, HeapPacketPool,
-    HeapPacketPoolError, SlabPacket, SlabPool, StaticPacketLease, StaticPacketPool, XipLazyPacket,
-    XipLazyPool, XipPacketRef,
-};
+pub use pool::{LazyPacket, LazyPool};
 pub use streams::{
     OrderedStream, QueuedPayload, ReassemblyError, RxStreamChunk, StreamState, TxStreamData,
 };

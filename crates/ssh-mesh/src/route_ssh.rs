@@ -143,7 +143,7 @@ impl SshClient {
 
 #[async_trait::async_trait]
 impl MeshClient for SshClient {
-    async fn open_stream(&self, target: &mesh_api::MeshTarget) -> Result<Box<dyn MeshStream>> {
+    async fn open_stream(&self, target: &mesh::MeshTarget) -> Result<Box<dyn MeshStream>> {
         let destination = target.path.clone().unwrap_or_else(|| target.node.clone());
         let endpoint = ssh_destination_checked(&Value::String(destination))?;
         let id = self.resolve_connection(&endpoint.node).await?;

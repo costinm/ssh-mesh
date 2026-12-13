@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use quic_base::{
     AEAD_TAG_LEN, ASSOCIATION_RANDOM_LEN, AssociationEgress, CryptoProvider, CryptoRole,
     DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, PUBLIC_KEY_COMPRESSED_LEN, PacketPool, PoolPacket,
-    StreamPriority, TxPacketMeta, XipLazyPacket, XipLazyPool, is_initial_packet,
+    StreamPriority, TxPacketMeta, LazyPacket, LazyPool, is_initial_packet,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -159,7 +159,7 @@ impl QuicUdpClient {
         }
         driver.add_udp_link(LinkId(1), udp_link, peer, profile);
         let (mux_to_link_tx, link_to_mux_rx, driver_task) = driver.spawn();
-        let overhead = QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD
+        let overhead = QuicLinkAssoc::<LazyPacket>::MAX_OUTER_HEADER_OVERHEAD
             + if encrypted { AEAD_TAG_LEN } else { 0 };
         let mux_mtu = DEFAULT_MAX_PAYLOAD.saturating_sub(overhead);
         mux.add_packet_link(mux_to_link_tx, link_to_mux_rx, mux_mtu, 10);
@@ -329,7 +329,7 @@ where
     });
     let encrypted = session_crypto.is_some();
 
-    let overhead = QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD
+    let overhead = QuicLinkAssoc::<LazyPacket>::MAX_OUTER_HEADER_OVERHEAD
         + if encrypted { AEAD_TAG_LEN } else { 0 };
     let mux_mtu = DEFAULT_MAX_PAYLOAD.saturating_sub(overhead);
     mux.add_packet_link(mux_to_link_tx, link_to_mux_rx, mux_mtu, 10);
@@ -340,7 +340,7 @@ where
     let session_started = Instant::now();
 
     let driver_task = tokio::spawn(async move {
-        let pool = XipLazyPool::with_default_geometry(256);
+        let pool = LazyPool::with_default_geometry(256);
         let cid = ConnectionId::new(1).expect("non-zero CID");
         let (handshake_mode, crypto_cfg) = match session_crypto {
             Some((mode, cfg)) => (mode, Some(cfg)),
@@ -356,7 +356,7 @@ where
             handshake_mode,
             ..AssocConfig::default()
         };
-        let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(assoc_config);
+        let mut assoc = QuicLinkAssoc::<LazyPacket>::new(assoc_config);
         let link_id = LinkId(1);
         let mut profile = LinkProfile::udp_datagram(1, DEFAULT_MAX_PAYLOAD, cid);
         profile.encrypt = encrypted;

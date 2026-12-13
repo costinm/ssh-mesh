@@ -38,13 +38,12 @@ Packets allocated from a [`PacketPool`](src/pool.rs) reserve prefix headroom (`D
 2. **Link Egress (`AssociationEgress::send_packet`):** `quic-mux` transfers ownership of `pkt` + [`TxPacketMeta`](src/link.rs) (`association`, `stream_id`, `priority`, `retransmittable`) to the link/association layer, which selects the link in cost order and prepends its link header in front of the `quic-mux` header. If all links refuse with `Busy`, `quic-mux` restores `pkt.range()` to `144..144 + len` and returns `pkt` to the caller with no queue.
 3. **Receive & Proxy Forwarding (`receive_packet`):**
    - **Packet-Atomic Validation & Exact Wire Order:** `receive_packet` validates every frame in the packet before mutating state (a malformed trailing frame discards the entire packet atomically) and then executes control frames and `STREAM` frames in **exact wire order** without per-packet `Vec` heap allocations on the hot path.
-   - **Zero-Copy Single-Stream & `> 1/2 MTU` Ownership Split:** On a single-stream packet, `quic-mux` strips the `STREAM` header by advancing `pkt.range().start` back to `144` and passes exclusive ownership of `pkt` (`RxStreamChunk { packet: Some(pkt), small_buf: &[] }`) to `MuxCallbacks::on_stream_data`. When a link has pending TX packets, small packets (`<= mtu / 3`) for the same association can be appended into the tail pending packet (`try_coalesce_tx_packet`), freeing the absorbed pool slot immediately. On RX of a multi-frame packet, if a `STREAM` frame is `> 1/2 MTU` (at most one frame in an MTU packet can exceed `1/2 MTU`), `quic-mux` executes earlier frames from borrowed slices, copies any trailing (`<= 1/2 MTU`) frames onto a stack buffer so `pkt.is_unique()` stays `true`, transfers exclusive `PoolPacket` ownership for the `> 1/2 MTU` frame, and then executes the trailing frames.
+   - **Zero-Copy Single-Stream & `> 1/2 MTU` Ownership Split:** On a single-stream packet, `quic-mux` strips the `STREAM` header by advancing `pkt.range().start` back to `144` and passes exclusive ownership of `pkt` (`RxStreamChunk::Packet(pkt)`) to `MuxCallbacks::on_stream_data`. When a link has pending TX packets, small packets (`<= mtu / 3`) for the same association can be appended into the tail pending packet (`try_coalesce_tx_packet`), freeing the absorbed pool slot immediately. On RX of a multi-frame packet, if a `STREAM` frame is `> 1/2 MTU` (at most one frame in an MTU packet can exceed `1/2 MTU`), `quic-mux` executes earlier frames from borrowed slices, copies any trailing (`<= 1/2 MTU`) frames onto a stack buffer so `pkt.is_unique()` stays `true`, transfers exclusive `PoolPacket` ownership for the `> 1/2 MTU` frame, and then executes the trailing frames.
 
-### 2. Built-In Packet Pools (`pool.rs`)
-`quic-mux` includes three thread-safe (`Send + Sync`) implementations of [`PacketPool`](src/pool.rs) whose packet leases (`StaticPacketLease`, `HeapPacketLease`, `XipLazyPacket`) are `Send + !Sync` with saturating atomic refcounts to guarantee alias-free in-place mutation when `is_unique()`:
-- **[`XipLazyPool`](src/pool.rs) (aliased as `SlabPool`):** Replicates the ESP-XIP C runtime pool (`xip_pool.c`). Uses two-pass acquisition (claiming warm cached buffers on pass 0 before allocating on pass 1), retains `keep` (default `2`) warm idle buffers on release while immediately freeing excess buffers above `keep`, and supports `prepare_rx()`, `trim()`, and 16-bit generation-checked handles.
-- **[`StaticPacketPool<SLOTS, MTU>`](src/pool.rs):** Fixed-capacity inline `[[u8; MTU]; SLOTS]` array (`SLOTS <= 32`) with lock-free `AtomicU32` availability bitmap and `AtomicU8` reference counts for zero-heap `#![no_std]` targets.
-- **[`HeapPacketPool<MAX_SLOTS, MTU>`](src/pool.rs):** Dynamically resizable slot table with custom allocator callbacks (`HeapPacketAllocator`), RAM reserve budgeting (`resize_with_budget`, `maintain_free`), and non-spinning callback retirement.
+### 2. Built-In Packet Pools (`frpc::pool`)
+`quic-mux` re-exports two thread-safe (`Send + Sync`) implementations of `PacketPool` from `frpc::pool` whose packet leases (`StaticPacketLease`, `LazyPacket`) are `Send + !Sync` with saturating atomic refcounts to guarantee alias-free in-place mutation when `is_unique()`:
+- **`LazyPool`:** Dynamically grows 16-byte-aligned slot allocations on demand using two-pass acquisition (claiming warm cached buffers on pass 0 before allocating on pass 1), retains `keep` (default `2`) warm idle buffers on release while immediately freeing excess buffers above `keep`, and supports `prewarm()`, `trim()`, and optional reservation budgets (`reserve`).
+- **`StaticPool<SLOTS, SLOT_SIZE>`:** Fixed-capacity 16-byte-aligned inline array (`SLOTS <= 32`) with lock-free `AtomicU32` availability bitmap and `AtomicU8` reference counts for zero-heap `#![no_std]` targets.
 
 ### 3. Three-Tier Flow Control & Priority Eviction
 - **Tier 1 — Global Device Capacity (`set_device_capacity`, `set_device_rx_packet_limit`):** Throttles outgoing writes and pauses automatic receive-window slides when the device is overloaded.
@@ -137,12 +136,12 @@ For embedded `#![no_std]` runtimes or custom event loops, implement [`Associatio
 
 ```rust,ignore
 use quic_mux::{
-    AssociationId, MuxCallbacks, MuxLimits, PacketPool, PoolPacket, QuicMux,
-    RxOutcome, RxStreamChunk, SlabPacket, SlabPool, StreamError, StreamId, StreamPriority,
-    TxStreamData, tokio_mux::TokioLinkSet,
+    AssociationId, LazyPacket, LazyPool, MuxCallbacks, MuxLimits, PacketPool, PoolPacket,
+    QuicMux, RxOutcome, RxStreamChunk, StreamError, StreamId, StreamPriority, TxStreamData,
+    tokio_mux::TokioLinkSet,
 };
 
-let pool = SlabPool::with_default_geometry(64);
+let pool = LazyPool::with_default_geometry(64);
 let mut links = TokioLinkSet::new(pool.clone(), 64);
 let assoc = AssociationId(1);
 links.add_stream_link(assoc, tcp_stream, 10, 32);
@@ -204,5 +203,5 @@ The 20-test suite in [`src/tests.rs`](src/tests.rs) covers:
 - Dual user-facing `TokioMux` / `MuxStream` tests: drop-in `AsyncRead + AsyncWrite` TCP substitute with stream churn (`MAX_STREAMS` replenishment), unidirectional streams (`open_uni`), `MuxReadHalf` drop `STOP_SENDING` propagation, zero-copy `send_packet` / `send_in_place` / `recv_chunk` / `recv_chunks_drained` + hybrid header-read gateway splicing, and dynamic server association registration + mixed-MTU multipath clamping.
 - Multi-link failover, out-of-order reassembly, and missing middle-frame gap timeout (`advance_time` emitting peer `RESET_STREAM` + `STOP_SENDING`, `GapTimeout`, and `AssociationBrokenReason::StreamGapTimeout`).
 - Dynamic RX out-of-order priority eviction (`QuicMux`) and standalone `SackRetransmitLedger` TX priority eviction.
-- `StaticPacketPool`, `HeapPacketPool`, and `XipLazyPool` (`keep`, `trim`, `prepare_rx`, `prewarm`, generation handles, `Send + !Sync` lease bounds, and `u8::MAX` refcount saturation without wraparound).
+- `StaticPool` and `LazyPool` (`keep`, `trim`, `prewarm`, reservation budgets, `Send + !Sync` lease bounds, and `u8::MAX` refcount saturation without wraparound).
 - Loopback stress, throughput, and global-allocator memory/allocation benchmarks (`CountingAllocator` tracking `allocs`, `frees`, `alloc_kib`, `peak_kib`, and `pool_slots`) comparing `QuicMux` and `TokioMux` against [`yamux`](https://crates.io/crates/yamux) (`0.14`, `yamux::Connection` both unbuffered and wrapped in `tokio::io::BufStream` 64 KiB) over single TCP, single UDS (`UnixStream` and `UnixDatagram`), and 3-link multipath (`2 × TcpStream + 1 × UnixStream` and `1 × TcpStream + 1 × UnixStream + 1 × UnixDatagram`).

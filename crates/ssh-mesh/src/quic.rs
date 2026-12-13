@@ -1647,17 +1647,17 @@ where
     let is_probe_handler = envelope.record().is_some_and(|record| {
         let comp_ok = matches!(
             record.component,
-            Some(mesh_api::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_COMPONENT
+            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_COMPONENT
         ) || matches!(
             record.component,
-            Some(mesh_api::envelope::Name::Text(b"probe"))
+            Some(frpc::envelope::Name::Text(b"probe"))
         );
         let method_ok = matches!(
             record.method,
-            Some(mesh_api::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_HANDLER
+            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_HANDLER
         ) || matches!(
             record.method,
-            Some(mesh_api::envelope::Name::Text(b"handler"))
+            Some(frpc::envelope::Name::Text(b"handler"))
         );
         comp_ok && method_ok && record.to.is_none()
     });
@@ -1683,17 +1683,17 @@ where
     let is_probe_handler = envelope.record().is_some_and(|record| {
         let comp_ok = matches!(
             record.component,
-            Some(mesh_api::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_COMPONENT
+            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_COMPONENT
         ) || matches!(
             record.component,
-            Some(mesh_api::envelope::Name::Text(b"probe"))
+            Some(frpc::envelope::Name::Text(b"probe"))
         );
         let method_ok = matches!(
             record.method,
-            Some(mesh_api::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_HANDLER
+            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_HANDLER
         ) || matches!(
             record.method,
-            Some(mesh_api::envelope::Name::Text(b"handler"))
+            Some(frpc::envelope::Name::Text(b"handler"))
         );
         comp_ok && method_ok && record.to.is_none()
     });
@@ -1704,9 +1704,9 @@ where
         return Ok(());
     }
     let is_numeric_discovery_nodes = envelope.record().is_some_and(|record| {
-        record.component == Some(mesh_api::envelope::Name::Tag(crate::discovery::DISCOVERY_COMPONENT))
+        record.component == Some(frpc::envelope::Name::Tag(crate::discovery::DISCOVERY_COMPONENT))
             && record.method
-                == Some(mesh_api::envelope::Name::Tag(
+                == Some(frpc::envelope::Name::Tag(
                     crate::discovery::DISCOVERY_NODES_METHOD,
                 ))
             && record.to.is_none()

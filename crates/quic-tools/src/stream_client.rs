@@ -11,7 +11,7 @@ use crate::service::{
     ProbeDirection, ProbeResponseReader, ProbeServiceRequest, decode_probe_fields,
     encode_probe_handler_request, encode_probe_handler_upload_response, extract_envelope_id,
 };
-use mesh_api::envelope::{
+use frpc::envelope::{
     Name, PrefixDecode, decode_envelope_prefix, encode_error_header, encode_numeric_error,
 };
 

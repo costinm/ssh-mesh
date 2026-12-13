@@ -172,9 +172,9 @@ pub mod tokio_driver;
 #[cfg(feature = "tokio")]
 pub mod udp;
 
-pub use mesh_api::link::{
-    LinkInfo, LinkIngress, LinkMeta, LinkName, LinkTxOutcome as PacketSendOutcome, PacketLink,
-    PeerL2Address,
+pub use frpc::link::{
+    LinkInfo, LinkIngress, LinkMeta, LinkName, LinkSecurity, LinkTxOutcome as PacketSendOutcome,
+    PacketLink, PeerAddr,
 };
 
 pub use assoc::{

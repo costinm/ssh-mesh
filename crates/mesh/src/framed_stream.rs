@@ -2,7 +2,7 @@
 //!
 //! Each direction of a mesh handler stream begins with one self-delimiting envelope map
 //! followed by optional raw body bytes and `FIN`. [`read_envelope_prefix`] decodes the
-//! opening envelope in a single pass via [`mesh_api::envelope::decode_envelope_prefix`]
+//! opening envelope in a single pass via [`frpc::envelope::decode_envelope_prefix`]
 //! and returns a [`FramedStream`] that yields any prefetched body bytes before polling
 //! the underlying stream.
 
@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use mesh_api::envelope::{MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record, decode_envelope_prefix};
+use frpc::envelope::{MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record, decode_envelope_prefix};
 
 /// Owned copy of a decoded opening [`Record`] envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

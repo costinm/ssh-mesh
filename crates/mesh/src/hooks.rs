@@ -1,4 +1,4 @@
-//! Shared, engine-agnostic hook and trigger runtime built on `mesh-api::hook`.
+//! Shared, engine-agnostic hook and trigger runtime built on `frpc::hook`.
 //!
 //! [`HookRegistry`] lets applications attach native Rust async functions
 //! ([`HookRegistry::attach_fn`]), custom [`HookHandler`] implementations
@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use fval::compat::{Item, Reader, Writer};
-pub use mesh_api::hook::{
+pub use frpc::hook::{
     AsyncHook, AsyncHookFn, HookError, HookFuture, HookLimits, HookPolicy, HookPriority,
     HookResponse, HookVerdict, TriggerSpec, async_hook_fn, find_trigger,
 };
@@ -514,12 +514,12 @@ impl HookHandler for CborHookAdapter {
     async fn handle(&self, event: HookEvent) -> std::result::Result<HookResult, HookError> {
         let payload = event.encode_cbor()?;
         let response = self.inner.invoke(&event.spec, &payload).await?;
-        let output = match response.output_cbor {
+        let output = match response.output {
             Some(bytes) => Some(cel_cbor_to_json(&bytes)?),
             None => None,
         };
         let mut mutations = BTreeMap::new();
-        for (key, value_cbor) in response.mutations_cbor {
+        for (key, value_cbor) in response.mutations {
             mutations.insert(key, cel_cbor_to_json(&value_cbor)?);
         }
         Ok(HookResult {
@@ -1329,8 +1329,8 @@ mod tests {
                 let out_cbor = json_to_cel_cbor(&json!({ "checked": true }))?;
                 let val_cbor = json_to_cel_cbor(&json!("from-cbor"))?;
                 Ok(HookResponse::accept()
-                    .with_output_cbor(out_cbor)
-                    .with_mutation_cbor("env.CBOR_TAG", val_cbor))
+                    .with_output(out_cbor)
+                    .with_mutation("env.CBOR_TAG", val_cbor))
             },
         ));
         reg.attach_async_hook("auth.check", 5, None, portable)

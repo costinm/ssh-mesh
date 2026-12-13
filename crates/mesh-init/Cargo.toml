@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["console-tty"]
+default = ["console-tty", "user-runtime-dir"]
 console-tty = []
+user-runtime-dir = []
 advanced-hooks = ["mesh/advanced-hooks", "mesh-cel/advanced"]
 
 [[bin]]

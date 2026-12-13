@@ -1260,7 +1260,7 @@ pub use host_crypto::{
 #[cfg(all(test, feature = "rust-crypto"))]
 mod tests {
     use super::*;
-    use crate::pool::{PacketPool, StaticPacketPool};
+    use crate::pool::{PacketPool, StaticPool};
 
     #[test]
     fn association_derivation_and_zero_copy_packet_seal_open_across_relay_rewrite() {
@@ -1274,7 +1274,7 @@ mod tests {
             derive_traffic_keys(&[0x5a; 32], &[1; 32], &[2; 32], client_cid, server_cid).unwrap();
         let server_keys = keys2.for_role(CryptoRole::Server);
 
-        let pool = StaticPacketPool::<4, 512>::new();
+        let pool = StaticPool::<4, 512>::new();
         let mut pkt = (&pool).alloc().unwrap();
         pkt.append(b"confidential stream frame").unwrap();
 
@@ -1377,7 +1377,7 @@ mod tests {
             .unwrap()
             .for_role(CryptoRole::Server);
 
-        let pool = StaticPacketPool::<4, 512>::new();
+        let pool = StaticPool::<4, 512>::new();
         let mut pkt = (&pool).alloc().unwrap();
         pkt.append(b"esp32 single-assoc payload").unwrap();
         let hdr = ShortHeader {
@@ -1524,7 +1524,7 @@ mod tests {
         let peer = derive_static_traffic_keys_with(&p, &[0x9au8; 32], cid, cid)
             .unwrap()
             .for_role(CryptoRole::Server);
-        let pool = StaticPacketPool::<4, 2048>::new();
+        let pool = StaticPool::<4, 2048>::new();
         for payload_len in [1usize, 15, 16, 31, 64, 1400] {
             let mut pkt = (&pool).alloc().unwrap();
             let mut body = alloc::vec![0u8; payload_len];

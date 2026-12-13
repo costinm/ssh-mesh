@@ -36,7 +36,7 @@ nix = { version = "0.29", default-features = false, features = ["process", "fs",
 russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
 mesh-acme = { path = "../mesh-acme" }
 fval = { workspace = true, features = ["alloc"] }
-mesh-api = { path = "../mesh-api" }
+frpc = { workspace = true, features = ["alloc"] }
 ssh-config = { path = "../ssh-config" }
 ssh-key = { version = "=0.7.0-rc.12", features = ["alloc", "ecdsa", "p256", "rsa", "rand_core", "std", "serde", "ed25519"] }
 hyper = { version = "1.8", default-features = false, features = ["http1", "http2", "server", "client"] }

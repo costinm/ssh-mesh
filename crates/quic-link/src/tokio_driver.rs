@@ -1,4 +1,4 @@
-//! Multi-link Tokio driver for [`QuicLinkAssoc`] over [`mesh_api::link::PacketLink`] drivers.
+//! Multi-link Tokio driver for [`QuicLinkAssoc`] over [`frpc::link::PacketLink`] drivers.
 
 use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use mesh_api::link::{
-    LinkInfo, LinkIngress, LinkMeta, LinkName, LinkTxOutcome, PacketLink, PeerL2Address,
+use frpc::link::{
+    LinkInfo, LinkIngress, LinkMeta, LinkName, LinkSecurity, LinkTxOutcome, PacketLink, PeerAddr,
 };
 use quic_base::{
     AssociationEgress, DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, LinkSendError, PacketPool,
-    PoolPacket, StreamPriority, TxPacketMeta, XipLazyPacket, XipLazyPool,
+    PoolPacket, StreamPriority, TxPacketMeta, LazyPacket, LazyPool,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -31,12 +31,12 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// [`LinkIngress`] implementation forwarding received packets into [`TokioAssocDriver`].
 pub struct TokioLinkIngress {
     link_id: LinkId,
-    tx: mpsc::UnboundedSender<(LinkId, LinkMeta, XipLazyPacket)>,
+    tx: mpsc::UnboundedSender<(LinkId, LinkMeta, LazyPacket)>,
     tx_notify: Arc<Notify>,
 }
 
-impl LinkIngress<XipLazyPacket> for TokioLinkIngress {
-    fn on_packet(&self, meta: LinkMeta, packet: XipLazyPacket) {
+impl LinkIngress<LazyPacket> for TokioLinkIngress {
+    fn on_packet(&self, meta: LinkMeta, packet: LazyPacket) {
         let _ = self.tx.send((self.link_id, meta, packet));
     }
 
@@ -47,10 +47,10 @@ impl LinkIngress<XipLazyPacket> for TokioLinkIngress {
 
 struct AttachedLink {
     id: LinkId,
-    peer: PeerL2Address,
+    peer: PeerAddr,
     profile: LinkProfile,
-    driver: Box<dyn PacketLink<XipLazyPacket> + Send>,
-    pending_tx: VecDeque<(u32, XipLazyPacket)>,
+    driver: Box<dyn PacketLink<LazyPacket> + Send>,
+    pending_tx: VecDeque<(u32, LazyPacket)>,
     blocked: bool,
     rx_task: Option<JoinHandle<()>>,
 }
@@ -68,22 +68,22 @@ pub struct TokioAssocDriver {
     assoc_config: AssocConfig,
     crypto_config: Option<AssocCryptoConfig>,
     channel_capacity: usize,
-    pool: XipLazyPool,
-    rx_tx: mpsc::UnboundedSender<(LinkId, LinkMeta, XipLazyPacket)>,
-    rx_rx: mpsc::UnboundedReceiver<(LinkId, LinkMeta, XipLazyPacket)>,
+    pool: LazyPool,
+    rx_tx: mpsc::UnboundedSender<(LinkId, LinkMeta, LazyPacket)>,
+    rx_rx: mpsc::UnboundedReceiver<(LinkId, LinkMeta, LazyPacket)>,
     tx_notify: Arc<Notify>,
     links: Vec<AttachedLink>,
 }
 
 impl TokioAssocDriver {
-    /// Create a new multi-link association driver with its own [`XipLazyPool`].
+    /// Create a new multi-link association driver with its own [`LazyPool`].
     pub fn new(assoc_config: AssocConfig, channel_capacity: usize) -> Self {
         let (rx_tx, rx_rx) = mpsc::unbounded_channel();
         Self {
             assoc_config,
             crypto_config: None,
             channel_capacity: channel_capacity.max(16),
-            pool: XipLazyPool::with_default_geometry(256),
+            pool: LazyPool::with_default_geometry(256),
             rx_tx,
             rx_rx,
             tx_notify: Arc::new(Notify::new()),
@@ -98,7 +98,7 @@ impl TokioAssocDriver {
     }
 
     /// Pool used by attached link drivers when allocating inbound packets.
-    pub fn pool(&self) -> XipLazyPool {
+    pub fn pool(&self) -> LazyPool {
         self.pool.clone()
     }
 
@@ -118,21 +118,21 @@ impl TokioAssocDriver {
     pub fn add_link(
         &mut self,
         id: LinkId,
-        peer: PeerL2Address,
+        peer: PeerAddr,
         profile: LinkProfile,
-        driver: impl PacketLink<XipLazyPacket> + Send + 'static,
-    ) -> Arc<dyn LinkIngress<XipLazyPacket>> {
+        driver: impl PacketLink<LazyPacket> + Send + 'static,
+    ) -> Arc<dyn LinkIngress<LazyPacket>> {
         self.add_link_internal(id, peer, profile, Box::new(driver), None)
     }
 
     fn add_link_internal(
         &mut self,
         id: LinkId,
-        peer: PeerL2Address,
+        peer: PeerAddr,
         profile: LinkProfile,
-        driver: Box<dyn PacketLink<XipLazyPacket> + Send>,
+        driver: Box<dyn PacketLink<LazyPacket> + Send>,
         rx_task: Option<JoinHandle<()>>,
-    ) -> Arc<dyn LinkIngress<XipLazyPacket>> {
+    ) -> Arc<dyn LinkIngress<LazyPacket>> {
         self.insert_link(AttachedLink {
             id,
             peer,
@@ -154,15 +154,15 @@ impl TokioAssocDriver {
     pub fn add_link_with<L, E, F>(
         &mut self,
         id: LinkId,
-        peer: PeerL2Address,
+        peer: PeerAddr,
         profile: LinkProfile,
         build: F,
     ) -> Result<(), E>
     where
-        L: PacketLink<XipLazyPacket> + Send + 'static,
-        F: FnOnce(XipLazyPool, Arc<dyn LinkIngress<XipLazyPacket>>) -> Result<L, E>,
+        L: PacketLink<LazyPacket> + Send + 'static,
+        F: FnOnce(LazyPool, Arc<dyn LinkIngress<LazyPacket>>) -> Result<L, E>,
     {
-        let ingress: Arc<dyn LinkIngress<XipLazyPacket>> = Arc::new(TokioLinkIngress {
+        let ingress: Arc<dyn LinkIngress<LazyPacket>> = Arc::new(TokioLinkIngress {
             link_id: id,
             tx: self.rx_tx.clone(),
             tx_notify: self.tx_notify.clone(),
@@ -193,15 +193,15 @@ impl TokioAssocDriver {
             peer: SocketAddr,
             info: LinkInfo,
         }
-        impl PacketLink<XipLazyPacket> for UdpPacketLink {
+        impl PacketLink<LazyPacket> for UdpPacketLink {
             fn info(&self) -> &LinkInfo {
                 &self.info
             }
             fn send_packet(
                 &mut self,
-                _peer: PeerL2Address,
-                packet: XipLazyPacket,
-            ) -> Result<LinkTxOutcome, XipLazyPacket> {
+                _peer: PeerAddr,
+                packet: LazyPacket,
+            ) -> Result<LinkTxOutcome, LazyPacket> {
                 match self.udp.try_send_packet(&packet, self.peer) {
                     Ok(outcome) => Ok(outcome),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => Err(packet),
@@ -219,8 +219,8 @@ impl TokioAssocDriver {
         let udp = Arc::new(udp_link);
         let rx_udp = udp.clone();
         let pool = self.pool.clone();
-        let l2_peer = PeerL2Address::new(1).expect("non-zero");
-        let ingress: Arc<dyn LinkIngress<XipLazyPacket>> = Arc::new(TokioLinkIngress {
+        let l2_peer = PeerAddr::new(1).expect("non-zero");
+        let ingress: Arc<dyn LinkIngress<LazyPacket>> = Arc::new(TokioLinkIngress {
             link_id: id,
             tx: self.rx_tx.clone(),
             tx_notify: self.tx_notify.clone(),
@@ -292,8 +292,7 @@ impl TokioAssocDriver {
                     max_packet_size: DEFAULT_MAX_PAYLOAD,
                     prefix_required: 0,
                     suffix_required: 0,
-                    requires_packet_encryption: false,
-                    secure_link: false,
+                    security: LinkSecurity::CleartextAllowed,
                     nominal_bitrate_bps: 0,
                     local_mac: None,
                 },
@@ -322,7 +321,7 @@ impl TokioAssocDriver {
             self.links.into_iter().map(|l| (l.id, l)).collect();
 
         let task = tokio::spawn(async move {
-            let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(assoc_config);
+            let mut assoc = QuicLinkAssoc::<LazyPacket>::new(assoc_config);
             for link in links.values() {
                 assoc.upsert_link(link.id, link.profile);
             }
@@ -619,8 +618,8 @@ enum SubmitMuxOutcome {
 }
 
 fn submit_mux_frame(
-    pool: &XipLazyPool,
-    assoc: &mut QuicLinkAssoc<XipLazyPacket>,
+    pool: &LazyPool,
+    assoc: &mut QuicLinkAssoc<LazyPacket>,
     raw: Vec<u8>,
 ) -> SubmitMuxOutcome {
     let Ok(mut pkt) = pool.alloc() else {
@@ -666,9 +665,9 @@ fn submit_mux_frame(
 }
 
 fn handle_rx_packet(
-    assoc: &mut QuicLinkAssoc<XipLazyPacket>,
+    assoc: &mut QuicLinkAssoc<LazyPacket>,
     link_id: LinkId,
-    pkt: XipLazyPacket,
+    pkt: LazyPacket,
     start: &Instant,
     link_to_mux_tx: &mpsc::Sender<Vec<u8>>,
     pending_to_mux: &mut VecDeque<Vec<u8>>,
@@ -722,16 +721,16 @@ mod tests {
         sent: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
-    impl PacketLink<XipLazyPacket> for MockPacketLink {
+    impl PacketLink<LazyPacket> for MockPacketLink {
         fn info(&self) -> &LinkInfo {
             &self.info
         }
 
         fn send_packet(
             &mut self,
-            _peer: PeerL2Address,
-            packet: XipLazyPacket,
-        ) -> Result<LinkTxOutcome, XipLazyPacket> {
+            _peer: PeerAddr,
+            packet: LazyPacket,
+        ) -> Result<LinkTxOutcome, LazyPacket> {
             if self.blocked.load(Ordering::SeqCst) {
                 return Err(packet);
             }
@@ -746,8 +745,7 @@ mod tests {
             max_packet_size: DEFAULT_MAX_PAYLOAD,
             prefix_required: 0,
             suffix_required: 0,
-            requires_packet_encryption: false,
-            secure_link: false,
+            security: LinkSecurity::CleartextAllowed,
             nominal_bitrate_bps: 0,
             local_mac: None,
         }
@@ -760,7 +758,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         driver.add_link(
             LinkId(1),
-            PeerL2Address::new(1).unwrap(),
+            PeerAddr::new(1).unwrap(),
             LinkProfile::udp_datagram(1, 256, crate::ConnectionId::new(1).unwrap()),
             MockPacketLink {
                 info: test_link_info(),
@@ -795,7 +793,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ingress = driver.add_link(
             LinkId(1),
-            PeerL2Address::new(1).unwrap(),
+            PeerAddr::new(1).unwrap(),
             LinkProfile::udp_datagram(1, DEFAULT_MAX_PAYLOAD, crate::ConnectionId::new(1).unwrap()),
             MockPacketLink {
                 info: test_link_info(),

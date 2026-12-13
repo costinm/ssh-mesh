@@ -11,7 +11,7 @@ extern crate alloc;
 #[cfg(any(test, feature = "std", feature = "tokio"))]
 extern crate std;
 
-/// Passive generated [`mesh_api::ComponentSpec`] and [`mesh_api::MethodSpec`] constants for `probe`.
+/// Passive generated [`frpc::ComponentSpec`] and [`frpc::MethodSpec`] constants for `probe`.
 pub mod generated_specs;
 pub mod probe;
 pub mod service;

@@ -150,21 +150,21 @@ mod tests {
         .expect("stop should encode to tagged record");
         assert_eq!(
             with_signal.component,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+            NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT)
         );
         assert_eq!(
             with_signal.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_STOP)
         );
         assert_eq!(
             with_signal
                 .env
-                .get(&NameOrTag::Tag(mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
+                .get(&NameOrTag::Tag(mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
             Some(&serde_json::json!("lmesh"))
         );
         assert_eq!(
             with_signal.env.get(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
+                mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
             )),
             Some(&serde_json::json!(15))
         );
@@ -177,17 +177,17 @@ mod tests {
         .expect("stop without signal should encode to tagged record");
         assert_eq!(
             without_signal.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_STOP)
         );
         assert_eq!(
             without_signal
                 .env
-                .get(&NameOrTag::Tag(mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
+                .get(&NameOrTag::Tag(mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME)),
             Some(&serde_json::json!("lmesh"))
         );
         assert!(
             !without_signal.env.contains_key(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
+                mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
             ))
         );
     }
@@ -254,15 +254,15 @@ mod tests {
         .expect("start encodes as tagged record");
         assert_eq!(
             start.component,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+            NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT)
         );
         assert_eq!(
             start.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_START)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_START)
         );
         assert_eq!(
             start.env.get(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_NAME
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_NAME
             )),
             Some(&serde_json::json!("svc"))
         );
@@ -270,7 +270,7 @@ mod tests {
             start
                 .env
                 .get(&NameOrTag::Tag(
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT
                 ))
                 .and_then(|v| v.get("user")),
             Some(&serde_json::json!("alice"))
@@ -285,11 +285,11 @@ mod tests {
             .expect("prepare_activation encodes as tagged record");
         assert_eq!(
             prepare.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION)
         );
         assert_eq!(
             prepare.env.get(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME
+                mesh::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME
             )),
             Some(&serde_json::json!("svc"))
         );
@@ -305,11 +305,11 @@ mod tests {
         .expect("terminal_resize encodes as tagged record");
         assert_eq!(
             resize.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE)
         );
         assert_eq!(
             resize.env.get(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH
+                mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH
             )),
             Some(&serde_json::json!(120))
         );
@@ -323,11 +323,11 @@ mod tests {
         .expect("terminal_command encodes as tagged record");
         assert_eq!(
             cmd.method,
-            NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND)
+            NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND)
         );
         assert_eq!(
             cmd.env.get(&NameOrTag::Tag(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA
+                mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA
             )),
             Some(&serde_json::json!({"signal": 15}))
         );
@@ -350,7 +350,7 @@ mod tests {
                 assert!(fds.is_empty());
                 assert_eq!(
                     record.component,
-                    NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+                    NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT)
                 );
                 methods.push(record.method.clone());
                 let reply = mesh::tagged::TaggedRecord {
@@ -392,9 +392,9 @@ mod tests {
         assert_eq!(
             methods,
             vec![
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION),
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE),
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND),
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION),
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE),
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND),
             ]
         );
     }
@@ -1435,51 +1435,51 @@ fn mesh_init_request_to_tagged_record(
             context,
         } => {
             let mut fields = vec![(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_NAME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_NAME,
                 serde_json::json!(name),
             )];
             if !args.is_empty() {
                 fields.push((
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_ARGS,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_START_ARGS,
                     serde_json::json!(args),
                 ));
             }
             if !env.is_empty() {
                 fields.push((
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_ENV,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_START_ENV,
                     serde_json::json!(env),
                 ));
             }
             if let Some(context) = context {
                 fields.push((
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_START_CONTEXT,
                     serde_json::to_value(context)?,
                 ));
             }
-            (mesh_api::mesh_init_ids::METHOD_MESH_INIT_START, fields)
+            (mesh::mesh_init_ids::METHOD_MESH_INIT_START, fields)
         }
         mesh::protocol::Request::Stop { name, signal } => {
             let mut fields = vec![(
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME,
                 serde_json::json!(name),
             )];
             if let Some(signal) = signal {
                 fields.push((
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL,
                     serde_json::json!(signal),
                 ));
             }
-            (mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP, fields)
+            (mesh::mesh_init_ids::METHOD_MESH_INIT_STOP, fields)
         }
         mesh::protocol::Request::PrepareActivation { name, context } => (
-            mesh_api::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION,
+            mesh::mesh_init_ids::METHOD_MESH_INIT_PREPARE_ACTIVATION,
             vec![
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME,
                     serde_json::json!(name),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_CONTEXT,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_PREPARE_ACTIVATION_CONTEXT,
                     serde_json::to_value(context)?,
                 ),
             ],
@@ -1491,26 +1491,26 @@ fn mesh_init_request_to_tagged_record(
             pix_width,
             pix_height,
         } => (
-            mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE,
+            mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_RESIZE,
             vec![
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_TERMINAL_ID,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_TERMINAL_ID,
                     serde_json::json!(terminal_id),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH,
                     serde_json::json!(col_width),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_ROW_HEIGHT,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_ROW_HEIGHT,
                     serde_json::json!(row_height),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_WIDTH,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_WIDTH,
                     serde_json::json!(pix_width),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_HEIGHT,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_HEIGHT,
                     serde_json::json!(pix_height),
                 ),
             ],
@@ -1522,22 +1522,22 @@ fn mesh_init_request_to_tagged_record(
         } => {
             let mut fields = vec![
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_TERMINAL_ID,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_TERMINAL_ID,
                     serde_json::json!(terminal_id),
                 ),
                 (
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_COMMAND,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_COMMAND,
                     serde_json::json!(command),
                 ),
             ];
             if !data.is_null() {
                 fields.push((
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA,
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_TERMINAL_COMMAND_DATA,
                     data.clone(),
                 ));
             }
             (
-                mesh_api::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND,
+                mesh::mesh_init_ids::METHOD_MESH_INIT_TERMINAL_COMMAND,
                 fields,
             )
         }
@@ -1545,7 +1545,7 @@ fn mesh_init_request_to_tagged_record(
     };
 
     Ok(Some(TaggedRecord {
-        component: NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT),
+        component: NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT),
         method: NameOrTag::Tag(method),
         id: Some(serde_json::json!(1)),
         env: fields
@@ -1806,34 +1806,34 @@ fn send_start_terminal_to_mesh_init_blocking(
     // gateway/CLI path for arbitrary methods, not the peer-to-peer terminal
     // delegation path.
     let record = mesh::tagged::TaggedRecord {
-        component: mesh::tagged::NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT),
+        component: mesh::tagged::NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT),
         method: mesh::tagged::NameOrTag::Tag(
-            mesh_api::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL,
+            mesh::mesh_init_ids::METHOD_MESH_INIT_START_TERMINAL,
         ),
         id: Some(serde_json::json!(1)),
         env: [
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_NAME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_NAME,
                 serde_json::json!(user.clone()),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_HOME,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_HOME,
                 serde_json::json!(home),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_UID,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_UID,
                 serde_json::json!(terminal.uid),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_GID,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_GID,
                 serde_json::json!(terminal.gid),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_PTY,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_PTY,
                 serde_json::json!(pty),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_ENV,
                 serde_json::Value::Object(
                     env.clone()
                         .into_iter()
@@ -1842,15 +1842,15 @@ fn send_start_terminal_to_mesh_init_blocking(
                 ),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_CONTEXT,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_CONTEXT,
                 serde_json::json!(context),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_COMMAND,
                 serde_json::json!(command),
             ),
             (
-                mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_FD_COUNT,
+                mesh::mesh_init_ids::FIELD_MESH_INIT_START_TERMINAL_FD_COUNT,
                 serde_json::json!(fds.len() as u32),
             ),
         ]

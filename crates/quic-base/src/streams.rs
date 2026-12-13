@@ -8,7 +8,7 @@ use crate::flow::{RecvFlowControl, SendFlowControl, StreamPriority};
 use crate::pool::{DEFAULT_MAX_PAYLOAD, PoolError, PoolPacket};
 use crate::wire::StreamId;
 
-pub use mesh_api::stream::{RxStreamChunk, TxStreamData};
+pub use frpc::stream::{RxStreamChunk, TxStreamData};
 
 /// Backing storage for an out-of-order or partially-consumed RX stream chunk.
 pub enum QueuedPayload<P: PoolPacket> {

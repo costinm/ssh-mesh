@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::{
     AckRange, AssociationBrokenReason, AssociationEgress, AssociationId, AssociationLimits,
     DEFAULT_HEADROOM, LinkSendError, MuxCallbacks, MuxLimits, MuxSendError, PacketPool, PoolPacket,
-    QuicMux, RxMeta, RxOutcome, RxStreamChunk, SackRetransmitLedger, SlabPacket, SlabPool,
+    QuicMux, RxMeta, RxOutcome, RxStreamChunk, SackRetransmitLedger, LazyPacket, LazyPool,
     StreamCloseReason, StreamError, StreamId, StreamPriority, TxPacketMeta, TxStreamData,
 };
 
@@ -13,8 +13,8 @@ struct CostOrderedLinks {
     link0_ready: bool,
     link1_ready: bool,
     mtu: usize,
-    link0_sent: VecDeque<(TxPacketMeta, SlabPacket)>,
-    link1_sent: VecDeque<(TxPacketMeta, SlabPacket)>,
+    link0_sent: VecDeque<(TxPacketMeta, LazyPacket)>,
+    link1_sent: VecDeque<(TxPacketMeta, LazyPacket)>,
     aborted_streams: Vec<(AssociationId, StreamId)>,
 }
 
@@ -31,12 +31,12 @@ impl CostOrderedLinks {
     }
 }
 
-impl AssociationEgress<SlabPacket> for CostOrderedLinks {
+impl AssociationEgress<LazyPacket> for CostOrderedLinks {
     fn send_packet(
         &mut self,
         meta: TxPacketMeta,
-        packet: SlabPacket,
-    ) -> Result<(), LinkSendError<SlabPacket>> {
+        packet: LazyPacket,
+    ) -> Result<(), LinkSendError<LazyPacket>> {
         if packet.bytes().len() > self.mtu {
             return Err(LinkSendError::TooLarge {
                 packet,
@@ -71,7 +71,7 @@ impl AssociationEgress<SlabPacket> for CostOrderedLinks {
 #[derive(Default)]
 struct RecordingCallbacks {
     received: Vec<(AssociationId, StreamId, u64, Vec<u8>, bool)>,
-    forwarded_packets: Vec<SlabPacket>,
+    forwarded_packets: Vec<LazyPacket>,
     retain_credit: bool,
     partial_consume_limit: Option<usize>,
     closed_streams: Vec<(AssociationId, StreamId, StreamCloseReason)>,
@@ -81,15 +81,15 @@ struct RecordingCallbacks {
     device_writable_count: usize,
 }
 
-impl MuxCallbacks<SlabPacket> for RecordingCallbacks {
+impl MuxCallbacks<LazyPacket> for RecordingCallbacks {
     fn on_stream_data(
         &mut self,
         assoc: AssociationId,
         stream_id: StreamId,
         offset: u64,
-        mut chunk: RxStreamChunk<'_, SlabPacket>,
+        mut chunk: RxStreamChunk<'_, LazyPacket>,
         fin: bool,
-    ) -> Result<RxOutcome<SlabPacket>, StreamError> {
+    ) -> Result<RxOutcome<LazyPacket>, StreamError> {
         if let Some(limit) = self.partial_consume_limit {
             if chunk.len() > limit {
                 self.received.push((
@@ -154,7 +154,7 @@ impl MuxCallbacks<SlabPacket> for RecordingCallbacks {
 
 #[test]
 fn zero_copy_prefix_headroom_and_busy_rollback() {
-    let pool = SlabPool::with_default_geometry(4);
+    let pool = LazyPool::with_default_geometry(4);
     let mut mux = QuicMux::new(pool.clone(), MuxLimits::default());
     let assoc = AssociationId(1);
     mux.add_association(assoc, true).unwrap();
@@ -172,12 +172,12 @@ fn zero_copy_prefix_headroom_and_busy_rollback() {
     assert_eq!(orig_range, 144..(144 + 15));
 
     struct RefusingLink;
-    impl AssociationEgress<SlabPacket> for RefusingLink {
+    impl AssociationEgress<LazyPacket> for RefusingLink {
         fn send_packet(
             &mut self,
             _meta: TxPacketMeta,
-            packet: SlabPacket,
-        ) -> Result<(), LinkSendError<SlabPacket>> {
+            packet: LazyPacket,
+        ) -> Result<(), LinkSendError<LazyPacket>> {
             Err(LinkSendError::Busy(packet))
         }
         fn max_writable_frame_len(&self, _assoc: AssociationId) -> usize {
@@ -228,7 +228,7 @@ fn zero_copy_prefix_headroom_and_busy_rollback() {
 
 #[test]
 fn zero_copy_proxy_gateway_forwarding_end_to_end() {
-    let pool = SlabPool::with_default_geometry(4);
+    let pool = LazyPool::with_default_geometry(4);
     assert_eq!(pool.available(), 4);
 
     let mut sender_mux = QuicMux::new(pool.clone(), MuxLimits::default());
@@ -260,7 +260,7 @@ fn zero_copy_proxy_gateway_forwarding_end_to_end() {
     let (_, hop1_wire_pkt) = hop1_links.link0_sent.pop_front().unwrap();
     assert_eq!(hop1_wire_pkt.slot_ptr(), original_slot_ptr);
 
-    // Proxy receives hop1_wire_pkt; callback takes ownership of `SlabPacket` (`is_unique() == true`)
+    // Proxy receives hop1_wire_pkt; callback takes ownership of `LazyPacket` (`is_unique() == true`)
     let mut proxy_cb = RecordingCallbacks::default();
     proxy_mux
         .receive_packet(
@@ -324,7 +324,7 @@ fn zero_copy_proxy_gateway_forwarding_end_to_end() {
 
 #[test]
 fn multi_link_failover_and_out_of_order_reassembly() {
-    let pool = SlabPool::with_default_geometry(8);
+    let pool = LazyPool::with_default_geometry(8);
     let mut tx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
     let mut rx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
 
@@ -388,7 +388,7 @@ fn multi_link_failover_and_out_of_order_reassembly() {
 
 #[test]
 fn missing_middle_frame_timeout_marks_stream_and_association_broken() {
-    let pool = SlabPool::with_default_geometry(8);
+    let pool = LazyPool::with_default_geometry(8);
     let limits = MuxLimits {
         gap_timeout_us: 500_000,
         ..MuxLimits::default()
@@ -497,7 +497,7 @@ fn missing_middle_frame_timeout_marks_stream_and_association_broken() {
 
 #[test]
 fn three_tier_flow_control_and_deferred_credit() {
-    let pool = SlabPool::with_default_geometry(8);
+    let pool = LazyPool::with_default_geometry(8);
     let limits = MuxLimits {
         initial_max_data: 32,
         initial_max_stream_data: 16,
@@ -585,7 +585,7 @@ fn three_tier_flow_control_and_deferred_credit() {
 
 #[test]
 fn partial_consumption_and_resume_stream() {
-    let pool = SlabPool::with_default_geometry(4);
+    let pool = LazyPool::with_default_geometry(4);
     let mut tx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
     let mut rx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
 
@@ -641,7 +641,7 @@ fn partial_consumption_and_resume_stream() {
 
 #[test]
 fn rx_out_of_order_pressure_evicts_lowest_priority_stream_and_dynamic_limits() {
-    let pool = SlabPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let limits = MuxLimits {
         max_association_rx_packets: 2,
         max_device_rx_packets: 4,
@@ -835,7 +835,7 @@ fn rx_out_of_order_pressure_evicts_lowest_priority_stream_and_dynamic_limits() {
 
 #[test]
 fn association_sack_retransmit_and_tx_pressure_eviction() {
-    let pool = SlabPool::with_default_geometry(12);
+    let pool = LazyPool::with_default_geometry(12);
     let mut tx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
     let mut rx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
 
@@ -851,7 +851,7 @@ fn association_sack_retransmit_and_tx_pressure_eviction() {
         .unwrap();
 
     // Association layer SACK & Retransmit ledger with dynamic limit = 3 packets
-    let mut sack_ledger = SackRetransmitLedger::<SlabPacket>::new(3);
+    let mut sack_ledger = SackRetransmitLedger::<LazyPacket>::new(3);
     let mut links = CostOrderedLinks::new(1200);
     let mut cb = RecordingCallbacks::default();
 
@@ -925,10 +925,10 @@ fn association_sack_retransmit_and_tx_pressure_eviction() {
 
 #[test]
 fn pool_implementations_static_heap_and_xip_lazy_semantics() {
-    use crate::{HeapPacketPool, StaticPacketPool, XipLazyPool};
+    use crate::{LazyPool, StaticPool};
 
-    // 1. StaticPacketPool (quic-lite inline pool)
-    static STATIC_POOL: StaticPacketPool<4> = StaticPacketPool::new();
+    // 1. StaticPool (inline #![no_std] pool)
+    static STATIC_POOL: StaticPool<4> = StaticPool::new();
     assert_eq!(STATIC_POOL.available(), 4);
     let mut s_pkt = (&STATIC_POOL).alloc_reserving(1).unwrap();
     s_pkt.append(b"static-pool").unwrap();
@@ -938,42 +938,20 @@ fn pool_implementations_static_heap_and_xip_lazy_semantics() {
     drop(s_pkt);
     assert_eq!(STATIC_POOL.available(), 4);
 
-    // 2. HeapPacketPool (quic-lite dynamically resizable heap pool)
-    static HEAP_POOL: HeapPacketPool<8> = HeapPacketPool::new();
-    HEAP_POOL.resize(4).unwrap();
-    assert_eq!(HEAP_POOL.available(), 4);
-    let mut h_pkt = (&HEAP_POOL).alloc().unwrap();
-    h_pkt.append(b"heap-pool").unwrap();
-    let h_clone = h_pkt.try_clone().unwrap();
-    assert!(!h_pkt.is_unique());
-    drop(h_clone);
-    assert!(h_pkt.is_unique());
-    h_pkt.prepend(b"ok:").unwrap();
-    assert_eq!(h_pkt.bytes(), b"ok:heap-pool");
-    HEAP_POOL.resize(0).unwrap();
-    // Slot is retired once `h_pkt` drops
-    assert_eq!(HEAP_POOL.allocated(), 1);
-    drop(h_pkt);
-    assert_eq!(HEAP_POOL.allocated(), 0);
-
-    // 3. XipLazyPool (replicates ESP-XIP C `xip_pool.c` & `xip-runtime-host::pool::Pool`)
-    let xip_pool = XipLazyPool::with_default_geometry(8);
+    // 2. LazyPool (16-byte aligned lazy-allocated & cached pool)
+    let xip_pool = LazyPool::with_default_geometry(8);
     assert_eq!(xip_pool.allocated(), 0);
-    xip_pool.prepare_rx();
+    xip_pool.prewarm(2);
     assert_eq!(xip_pool.cached_available(), 2); // `keep = 2` warm idle slots prepared
 
     let all: Vec<_> = (0..8).map(|_| xip_pool.alloc().unwrap()).collect();
     assert_eq!(xip_pool.allocated(), 8);
     assert_eq!(xip_pool.available(), 0);
-    let handle0 = xip_pool.packet_handle(&all[0]);
-    assert!(xip_pool.get_handle(handle0).is_some());
     drop(all);
     // Releasing all 8 slots automatically frees 6 buffers and keeps `keep = 2` warm idle buffers!
     assert_eq!(xip_pool.allocated(), 2);
     assert_eq!(xip_pool.available(), 8);
-    // Stale generation handle is rejected after release + re-acquire
     let next_pkt = xip_pool.acquire_cached(0).unwrap();
-    assert!(xip_pool.get_handle(handle0).is_none());
     drop(next_pkt);
     xip_pool.set_keep(0);
     xip_pool.trim();
@@ -1315,7 +1293,7 @@ async fn run_real_yamux_over_streams(
 async fn run_tokio_mux_async_io_stress(
     client_mux: crate::TokioMux,
     mut server_acceptor: crate::TokioMuxAcceptor,
-    server_pool: SlabPool,
+    server_pool: LazyPool,
     num_logical_streams: usize,
     chunks_per_stream: usize,
     payload_size: usize,
@@ -1388,11 +1366,11 @@ async fn run_tokio_mux_async_io_stress(
 
 /// Benchmark `TokioMux` + `MuxStream` using the zero-copy `send_in_place` + `recv_chunks_drained` API
 /// (single lock acquisition per send/receive burst, matching `AsyncWrite`/`AsyncRead` lock cadence
-/// while writing directly into `XipLazyPacket` slots and consuming slices in-place).
+/// while writing directly into `LazyPacket` slots and consuming slices in-place).
 async fn run_tokio_mux_zero_copy_stress(
     client_mux: crate::TokioMux,
     mut server_acceptor: crate::TokioMuxAcceptor,
-    server_pool: SlabPool,
+    server_pool: LazyPool,
     num_logical_streams: usize,
     chunks_per_stream: usize,
     payload_size: usize,
@@ -1466,7 +1444,7 @@ async fn run_tokio_mux_zero_copy_stress(
 }
 
 fn bench_tokio_mux_config() -> crate::TokioMuxConfig {
-    let pool = SlabPool::with_default_geometry(384);
+    let pool = LazyPool::with_default_geometry(384);
     // Keep all 384 slots warm once allocated so mid-transfer bursts do not churn the heap,
     // and pre-warm 384 slots up front so steady-state transfer measures zero-alloc recycling.
     pool.set_keep(384);
@@ -1494,8 +1472,8 @@ fn bench_tokio_mux_config() -> crate::TokioMuxConfig {
 async fn run_quic_mux_stress(
     mut client_links: crate::tokio_mux::TokioLinkSet,
     mut server_links: crate::tokio_mux::TokioLinkSet,
-    client_pool: SlabPool,
-    server_pool: SlabPool,
+    client_pool: LazyPool,
+    server_pool: LazyPool,
     num_logical_streams: usize,
     packets_per_stream: usize,
     payload_size: usize,
@@ -1541,15 +1519,15 @@ async fn run_quic_mux_stress(
         total_bytes: usize,
         fin_count: usize,
     }
-    impl MuxCallbacks<SlabPacket> for StressRxCallbacks {
+    impl MuxCallbacks<LazyPacket> for StressRxCallbacks {
         fn on_stream_data(
             &mut self,
             _assoc: AssociationId,
             stream_id: StreamId,
             _offset: u64,
-            chunk: RxStreamChunk<'_, SlabPacket>,
+            chunk: RxStreamChunk<'_, LazyPacket>,
             fin: bool,
-        ) -> Result<RxOutcome<SlabPacket>, StreamError> {
+        ) -> Result<RxOutcome<LazyPacket>, StreamError> {
             let n = chunk.len();
             *self.bytes_per_stream.entry(stream_id).or_insert(0) += n;
             self.total_bytes += n;
@@ -1709,8 +1687,8 @@ async fn tokio_perf_stress_single_tcp_and_uds_vs_yamux() {
     //    (c) `TokioMux` `AsyncRead + AsyncWrite` (`MuxStream`)
     //    (d) Real `yamux::Connection` v0.14 (`yamux::Stream` `AsyncRead + AsyncWrite`, 256 KiB stream window)
     let (tcp_c1, tcp_s1) = accept_tcp_pair().await;
-    let c_pool = SlabPool::with_default_geometry(384);
-    let s_pool = SlabPool::with_default_geometry(384);
+    let c_pool = LazyPool::with_default_geometry(384);
+    let s_pool = LazyPool::with_default_geometry(384);
     c_pool.set_keep(384);
     s_pool.set_keep(384);
     c_pool.prewarm(384);
@@ -1920,8 +1898,8 @@ async fn tokio_perf_stress_multipath_mixed_tcp_and_uds_streams() {
     let (tcp_c2, tcp_s2) = accept_tcp_pair().await;
     let (uds_c1, uds_s1) = UnixStream::pair().unwrap();
 
-    let c_pool = SlabPool::with_default_geometry(384);
-    let s_pool = SlabPool::with_default_geometry(384);
+    let c_pool = LazyPool::with_default_geometry(384);
+    let s_pool = LazyPool::with_default_geometry(384);
     c_pool.set_keep(384);
     s_pool.set_keep(384);
     c_pool.prewarm(384);
@@ -2058,7 +2036,7 @@ async fn tokio_perf_stress_multipath_mixed_tcp_and_uds_streams() {
 fn tx_small_packet_coalescing_and_rx_half_mtu_split_ownership() {
     use crate::{default_coalesce_threshold, try_coalesce_tx_packet};
 
-    let pool = SlabPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let mut tx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
     let mut rx_mux = QuicMux::new(pool.clone(), MuxLimits::default());
 
@@ -2174,19 +2152,20 @@ fn tx_small_packet_coalescing_and_rx_half_mtu_split_ownership() {
 
     // Custom callback inspecting ownership (`packet: Some` vs `small_buf`)
     struct OwnershipCheckCb {
-        owned_chunks: Vec<(StreamId, Vec<u8>, SlabPacket)>,
+        owned_chunks: Vec<(StreamId, Vec<u8>, LazyPacket)>,
         slice_chunks: Vec<(StreamId, Vec<u8>, bool)>,
     }
-    impl MuxCallbacks<SlabPacket> for OwnershipCheckCb {
+    impl MuxCallbacks<LazyPacket> for OwnershipCheckCb {
         fn on_stream_data(
             &mut self,
             _assoc: AssociationId,
             stream_id: StreamId,
             _offset: u64,
-            mut chunk: RxStreamChunk<'_, SlabPacket>,
+            mut chunk: RxStreamChunk<'_, LazyPacket>,
             fin: bool,
-        ) -> Result<RxOutcome<SlabPacket>, StreamError> {
+        ) -> Result<RxOutcome<LazyPacket>, StreamError> {
             let bytes = chunk.bytes().to_vec();
+            let len = bytes.len();
             if let Some(pkt) = chunk.take_packet() {
                 assert!(
                     pkt.is_unique(),
@@ -2196,9 +2175,7 @@ fn tx_small_packet_coalescing_and_rx_half_mtu_split_ownership() {
             } else {
                 self.slice_chunks.push((stream_id, bytes, fin));
             }
-            Ok(RxOutcome::Consumed(chunk.small_buf.len().max(
-                self.owned_chunks.last().map_or(0, |c| c.1.len()),
-            )))
+            Ok(RxOutcome::Consumed(len))
         }
     }
 
@@ -2498,7 +2475,7 @@ fn frame_wire_order_packet_atomic_and_connection_close_variants() {
         Err(WireError::UnsupportedFrame(0x1234))
     );
 
-    let pool = SlabPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let mut client = QuicMux::new(pool.clone(), MuxLimits::default());
     let mut server = QuicMux::new(pool.clone(), MuxLimits::default());
     let assoc = AssociationId(11);
@@ -2685,7 +2662,7 @@ fn untrusted_peer_stream_limits_directions_and_anti_resurrection() {
     use crate::MuxError;
     use crate::wire::{Frame, encode_control_frame, encode_stream_header};
 
-    let pool = SlabPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let limits = MuxLimits {
         initial_max_data: 64,
         initial_max_stream_data: 16,
@@ -2842,7 +2819,7 @@ fn stop_sending_and_reset_stream_final_size_and_credit_reclamation() {
     use crate::MuxError;
     use crate::wire::{Frame, decode_frame, encode_control_frame, encode_stream_header};
 
-    let pool = SlabPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let limits = MuxLimits {
         initial_max_data: 32,
         initial_max_stream_data: 16,
@@ -3014,10 +2991,9 @@ fn stop_sending_and_reset_stream_final_size_and_credit_reclamation() {
 fn pool_refcount_saturation_and_send_bounds() {
     fn assert_send<T: Send>() {}
     assert_send::<crate::StaticPacketLease<'static, 2>>();
-    assert_send::<crate::HeapPacketLease<'static, 2>>();
-    assert_send::<crate::XipLazyPacket>();
+    assert_send::<crate::LazyPacket>();
 
-    static POOL: crate::StaticPacketPool<2> = crate::StaticPacketPool::new();
+    static POOL: crate::StaticPool<2> = crate::StaticPool::new();
     assert_eq!(POOL.available(), 2);
 
     let mut base = (&POOL).alloc().unwrap();

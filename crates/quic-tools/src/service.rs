@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 use fval::wire::{Decoder, Encoder, Token};
-use mesh_api::envelope::{Name, PrefixDecode, Record, decode_envelope_prefix};
+use frpc::envelope::{Name, PrefixDecode, Record, decode_envelope_prefix};
 
 use crate::probe::{
     MAX_BYTES as PROBE_MAX_BYTES, ProbePayload, ProbeRequest as ProbeWorkloadRequest,
@@ -901,7 +901,7 @@ mod tests {
 
         let mut start_wire = [0u8; PROBE_REQUEST_MAX];
         let start_len = encode_probe_start_request(request, 77, &mut start_wire).unwrap();
-        let start_record = mesh_api::envelope::decode(&start_wire[..start_len]).unwrap();
+        let start_record = frpc::envelope::decode(&start_wire[..start_len]).unwrap();
         let (id, decoded_start) = decode_probe_start_record(start_record).unwrap();
         assert_eq!(id, 77);
         assert_eq!(decoded_start, request);
@@ -909,7 +909,7 @@ mod tests {
 
         let mut handler_wire = [0u8; PROBE_REQUEST_MAX];
         let handler_len = encode_probe_handler_request(request, 78, &mut handler_wire).unwrap();
-        let handler_record = mesh_api::envelope::decode(&handler_wire[..handler_len]).unwrap();
+        let handler_record = frpc::envelope::decode(&handler_wire[..handler_len]).unwrap();
         let (hid, decoded_handler) = decode_probe_handler_record(handler_record).unwrap();
         assert_eq!(hid, 78);
         assert_eq!(decoded_handler.peer, None);

@@ -26,7 +26,7 @@ use serde_json::json;
 #[cfg(feature = "advanced-hooks")]
 use crate::daemon::Daemon;
 
-/// Wire component ID for `mesh-init` (`mesh_api::mesh_init_ids::COMPONENT_MESH_INIT`).
+/// Wire component ID for `mesh-init` (`mesh::mesh_init_ids::COMPONENT_MESH_INIT`).
 #[cfg(feature = "advanced-hooks")]
 pub const COMPONENT_MESH_INIT_ID: i32 = 3;
 /// Host-local virtual component ID for `mesh.call(...)` local service RPC dispatch.

@@ -16,7 +16,7 @@ use crate::congestion::{LinkId, LinkProfile, LinkTxOutcome};
 use crate::wire::ConnectionId;
 use quic_base::{
     AssociationEgress, DEFAULT_HEADROOM, DEFAULT_MAX_PAYLOAD, PacketPool, PoolPacket,
-    StreamPriority, TxPacketMeta, XipLazyPacket, XipLazyPool,
+    StreamPriority, TxPacketMeta, LazyPacket, LazyPool,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -490,8 +490,8 @@ pub fn spawn_udp_assoc_packet_link(
     }
 
     let task = tokio::spawn(async move {
-        let pool = XipLazyPool::with_default_geometry(256);
-        let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(assoc_config);
+        let pool = LazyPool::with_default_geometry(256);
+        let mut assoc = QuicLinkAssoc::<LazyPacket>::new(assoc_config);
         let link_id = LinkId(1);
         assoc.upsert_link(link_id, profile);
         let start = Instant::now();

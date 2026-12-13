@@ -15,7 +15,7 @@ use mesh::{
     ComponentDirectory, FramedStream, MeshStream, OwnedEnvelope, StaticComponent,
     read_envelope_prefix,
 };
-use mesh_api::envelope::{Name, PrefixDecode, decode_envelope_prefix};
+use frpc::envelope::{Name, PrefixDecode, decode_envelope_prefix};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -65,7 +65,7 @@ impl DemoComponent for DemoService {
 
         // Write correlated response envelope `{1: 15, 2: 2, 3: id, 6: {}}` followed by raw body.
         let mut resp_hdr = [0u8; 64];
-        let hdr_len = mesh_api::envelope::encode_numeric_response(
+        let hdr_len = frpc::envelope::encode_numeric_response(
             15,
             2,
             envelope.id.unwrap_or(0),

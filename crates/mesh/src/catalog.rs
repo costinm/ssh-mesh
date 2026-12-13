@@ -1094,28 +1094,15 @@ fn normalize_schema_payload(
     }
     let lower_hint = format_hint.to_ascii_lowercase();
     let is_proto_text = lower_hint == "proto" || lower_hint.ends_with(".proto");
-    if is_proto_text {
-        let src = std::str::from_utf8(bytes)
-            .with_context(|| format!("decode UTF-8 .proto source for {component}"))?;
-        let doc = crate::proto_import::schema_doc_from_proto(
-            &format!("{component}.proto"),
-            src,
-            Some(component),
-        )
-        .with_context(|| format!("parse .proto schema for {component}"))?;
-        let _ = TaggedSchema::from_schema_doc(&doc);
-        return Ok((doc.encode_cbor()?, None));
-    }
-
     let is_proto = matches!(lower_hint.as_str(), "pb" | "desc")
         || lower_hint.ends_with(".pb")
         || lower_hint.ends_with(".pb.bin")
         || lower_hint.ends_with(".desc");
-    if is_proto {
-        let doc = crate::proto_import::schema_doc_from_descriptor_set(bytes, Some(component))
-            .with_context(|| format!("decode protobuf descriptor set for {component}"))?;
-        let _ = TaggedSchema::from_schema_doc(&doc);
-        return Ok((doc.encode_cbor()?, None));
+    if is_proto_text || is_proto {
+        let _ = bytes;
+        bail!(
+            "importing raw .proto or .pb descriptors for {component} is a build-time operation; convert to schema.fval with fval-gen"
+        );
     }
 
     let is_fval_or_cbor = format_hint.eq_ignore_ascii_case("fval")

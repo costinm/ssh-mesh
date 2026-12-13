@@ -482,21 +482,21 @@ mod tests {
             assert!(fds.is_empty());
             assert_eq!(
                 req.component,
-                NameOrTag::Tag(mesh_api::mesh_init_ids::COMPONENT_MESH_INIT)
+                NameOrTag::Tag(mesh::mesh_init_ids::COMPONENT_MESH_INIT)
             );
             assert_eq!(
                 req.method,
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_STOP)
             );
             assert_eq!(
                 req.env.get(&NameOrTag::Tag(
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME
                 )),
                 Some(&json!("lmesh"))
             );
             assert_eq!(
                 req.env.get(&NameOrTag::Tag(
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_SIGNAL
                 )),
                 Some(&json!(15))
             );
@@ -555,11 +555,11 @@ mod tests {
             let (stop_req, _) = stop_sock.recv_cbor_record().await.unwrap().unwrap();
             assert_eq!(
                 stop_req.method,
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_STOP)
             );
             assert_eq!(
                 stop_req.env.get(&NameOrTag::Tag(
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_STOP_NAME
                 )),
                 Some(&json!("lmesh"))
             );
@@ -575,11 +575,11 @@ mod tests {
             let (start_req, _) = start_sock.recv_cbor_record().await.unwrap().unwrap();
             assert_eq!(
                 start_req.method,
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_START)
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_START)
             );
             assert_eq!(
                 start_req.env.get(&NameOrTag::Tag(
-                    mesh_api::mesh_init_ids::FIELD_MESH_INIT_START_NAME
+                    mesh::mesh_init_ids::FIELD_MESH_INIT_START_NAME
                 )),
                 Some(&json!("lmesh"))
             );
@@ -619,7 +619,7 @@ mod tests {
             let (stop_req, _) = stop_sock.recv_cbor_record().await.unwrap().unwrap();
             assert_eq!(
                 stop_req.method,
-                NameOrTag::Tag(mesh_api::mesh_init_ids::METHOD_MESH_INIT_STOP)
+                NameOrTag::Tag(mesh::mesh_init_ids::METHOD_MESH_INIT_STOP)
             );
             stop_sock
                 .send_cbor_record(

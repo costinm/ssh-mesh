@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fval::wire::{Decoder as WireDecoder, Encoder as WireEncoder, op as wire_op};
-use mesh::mesh_api::envelope::{self as api_envelope, Name as ApiName};
+use frpc::envelope::{self as api_envelope, Name as ApiName};
 use mesh::tagged::{NameOrTag, TaggedRecord};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};

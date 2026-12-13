@@ -13,7 +13,32 @@ use crate::{
     wire::{read_cbor_record, write_cbor_record},
 };
 
-pub use mesh_api::MeshTarget;
+/// Logical peer identity and an optional one-call egress-path request.
+///
+/// `node` keys one reusable peer association. `path` selects a particular
+/// verified bearer path for one call without creating another association.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct MeshTarget {
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl MeshTarget {
+    /// Targets `node` without constraining the bearer path.
+    pub fn node(node: impl Into<String>) -> Self {
+        Self {
+            node: node.into(),
+            path: None,
+        }
+    }
+
+    /// Constrains this target to use a specific verified bearer path `path`.
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+}
 pub use quic_mux::tokio_mux::{MuxStream, TokioMux, TokioMuxAcceptor, TokioMuxConfig};
 
 /// A reliable bidirectional byte stream selected by a [`MeshClient`].

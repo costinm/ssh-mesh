@@ -2,7 +2,7 @@ pub mod activity;
 /// Generated API data types from the normative mesh API.md catalog.
 #[doc(hidden)]
 pub mod api;
-pub use fval_schema::{api_schema, proto_export, proto_import};
+pub use fval_schema::api_schema;
 pub mod auth;
 pub mod catalog;
 pub mod cbor;
@@ -15,6 +15,8 @@ pub mod config;
 pub mod framed_stream;
 /// Generated numeric IDs from the normative mesh API.md catalog.
 pub mod generated_api_ids;
+/// Well-known numeric IDs for `mesh-init` IPC components and methods.
+pub mod mesh_init_ids;
 pub mod hooks;
 pub mod http_ids;
 pub mod jobs;
@@ -47,8 +49,8 @@ pub use component::{
 pub use framed_stream::{
     FramedStream, OwnedEnvelope, read_envelope_prefix, rewind_envelope, write_envelope,
 };
-pub use mesh_api;
-pub use mesh_api::{ComponentSpec, MethodExecution, MethodSpec};
+pub use frpc;
+pub use frpc::{ComponentSpec, MethodExecution, MethodSpec};
 pub use quic_mux;
 
 use std::sync::Arc;

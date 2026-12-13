@@ -57,6 +57,7 @@ the guest; the VM path never hands off PID 1.
 
 | Variable | Set for | Effect |
 | --- | --- | --- |
+| `XDG_RUNTIME_DIR` | Non-root services and their lifecycle hooks under root mesh-init on Linux | With the default `user-runtime-dir` feature, mesh-init prepares `/run/user/<uid>` (mode `0700`) before `ExecStartPre` or the main process, unless the launcher inherited or passed a value. Values in service TOML are ignored. Services with the same UID share the directory. Services with `RootDirectory` or restrictive `ProtectHome` manage their own runtime. Unsafe or unavailable directories are logged and left unchanged. |
 | `NOTIFY_SOCKET` | every spawned service | Path of the service's sd_notify-compatible datagram channel. The service may send `READY=1`, `WATCHDOG=1`, `STOPPING=1`, `STATUS=…`, `FDSTORE=1`+`FDNAME=…`, and the mesh extensions `X_MESH_IDLE=1`/`X_MESH_BUSY=1` (with `X_MESH_ACTIVE=`, `X_MESH_CONNS=`, `X_MESH_WAKE_AT=`). mesh-init verifies the sender PID belongs to the service cgroup before applying anything. Set `NOTIFY_SOCKET = "none"` in `[Environment]` to disable the channel. |
 | `MESH_IDLE_GRACE` | every spawned service | Idle grace period in seconds for the mesh activity tracker (see `../mesh/`): all counters (connections, requests, holds) must be zero for this long before the service reports idle. Default 2 s. |
 

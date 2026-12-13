@@ -5,7 +5,7 @@ use std::net::UdpSocket;
 use std::time::Instant;
 
 use quic_base::flow::RxOutcome;
-use quic_base::pool::{DEFAULT_HEADROOM, PacketPool, PoolPacket, XipLazyPacket, XipLazyPool};
+use quic_base::pool::{DEFAULT_HEADROOM, PacketPool, PoolPacket, LazyPacket, LazyPool};
 use quic_base::streams::{RxStreamChunk, TxStreamData};
 use quic_link::congestion::{CongestionMode, LinkId, LinkProfile, LinkTxOutcome, PacingConfig};
 use quic_link::{
@@ -62,12 +62,12 @@ impl BenchReceiver {
     }
 }
 
-impl SingleStreamCallbacks<XipLazyPacket> for BenchReceiver {
+impl SingleStreamCallbacks<LazyPacket> for BenchReceiver {
     fn on_stream_data(
         &mut self,
-        mut chunk: RxStreamChunk<'_, XipLazyPacket>,
+        mut chunk: RxStreamChunk<'_, LazyPacket>,
         fin: bool,
-    ) -> RxOutcome<XipLazyPacket> {
+    ) -> RxOutcome<LazyPacket> {
         let len = chunk.len();
         if let Some(pkt) = chunk.take_packet() {
             self.zero_copy_chunks += 1;
@@ -124,12 +124,12 @@ fn build_endpoints(
     mtu: usize,
     pool_slots: usize,
 ) -> (
-    SingleStreamEndpoint<XipLazyPool>,
-    SingleStreamEndpoint<XipLazyPool>,
+    SingleStreamEndpoint<LazyPool>,
+    SingleStreamEndpoint<LazyPool>,
     LinkId,
 ) {
-    let pool_a = XipLazyPool::with_default_geometry(pool_slots);
-    let pool_b = XipLazyPool::with_default_geometry(pool_slots);
+    let pool_a = LazyPool::with_default_geometry(pool_slots);
+    let pool_b = LazyPool::with_default_geometry(pool_slots);
     let cid = ConnectionId::new(1).unwrap();
     let link_id = LinkId(1);
 

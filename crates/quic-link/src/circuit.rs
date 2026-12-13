@@ -258,11 +258,11 @@ mod tokio_circuit {
         use crate::congestion::{CongestionMode, LinkId, LinkProfile, LinkTxOutcome, PacingConfig};
         use crate::tokio_driver::TokioAssocDriver;
         use crate::udp::TokioUdpLink;
-        use mesh_api::link::{
-            LinkInfo, LinkIngress, LinkMeta, LinkName, PacketLink, PeerL2Address,
+        use frpc::link::{
+            LinkInfo, LinkIngress, LinkMeta, LinkName, LinkSecurity, PacketLink, PeerAddr,
         };
         use quic_base::{
-            AEAD_TAG_LEN, DEFAULT_HEADROOM, PacketPool, PoolPacket, XipLazyPacket, XipLazyPool,
+            AEAD_TAG_LEN, DEFAULT_HEADROOM, LazyPacket, LazyPool, PacketPool, PoolPacket,
         };
         use quic_mux::{MuxStream, TokioMux, TokioMuxAcceptor, TokioMuxConfig};
         use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -292,16 +292,16 @@ mod tokio_circuit {
             }
         }
 
-        impl PacketLink<XipLazyPacket> for UdpCircuitLink {
+        impl PacketLink<LazyPacket> for UdpCircuitLink {
             fn info(&self) -> &LinkInfo {
                 &self.info
             }
 
             fn send_packet(
                 &mut self,
-                _peer: PeerL2Address,
-                packet: XipLazyPacket,
-            ) -> Result<LinkTxOutcome, XipLazyPacket> {
+                _peer: PeerAddr,
+                packet: LazyPacket,
+            ) -> Result<LinkTxOutcome, LazyPacket> {
                 let payload = packet.bytes();
                 let total = self.prefix.len() + payload.len();
                 if total > 1500 {
@@ -323,14 +323,14 @@ mod tokio_circuit {
             udp: TokioUdpLink,
             peer: SocketAddr,
             via: &ViaSpec,
-            pool: XipLazyPool,
-            ingress: Arc<dyn LinkIngress<XipLazyPacket>>,
+            pool: LazyPool,
+            ingress: Arc<dyn LinkIngress<LazyPacket>>,
         ) -> UdpCircuitLink {
             let udp = Arc::new(udp);
             let rx_udp = udp.clone();
             let prefix = via.prefix();
             let prefix_len = prefix.len();
-            let l2_peer = PeerL2Address::new(1).expect("non-zero");
+            let l2_peer = PeerAddr::new(1).expect("non-zero");
             let rx_task = tokio::spawn(async move {
                 let mut buf = [0_u8; DEFAULT_MAX_PAYLOAD + 64];
                 loop {
@@ -380,8 +380,7 @@ mod tokio_circuit {
                     max_packet_size: CIRCUIT_MAX_PACKET_SIZE,
                     prefix_required: prefix_len,
                     suffix_required: 0,
-                    requires_packet_encryption: true,
-                    secure_link: false,
+                    security: LinkSecurity::EncryptionRequired,
                     nominal_bitrate_bps: 0,
                     local_mac: None,
                 },
@@ -491,7 +490,7 @@ mod tokio_circuit {
 
                 let mut driver =
                     TokioAssocDriver::new(assoc_config, 128).with_crypto_config(crypto);
-                let l2_peer = PeerL2Address::new(1).expect("non-zero");
+                let l2_peer = PeerAddr::new(1).expect("non-zero");
                 driver.add_link_with(LinkId(1), l2_peer, profile, |pool, ingress| {
                     Ok::<_, io::Error>(build_udp_circuit_link(
                         udp_link, peer, via, pool, ingress,
@@ -499,7 +498,7 @@ mod tokio_circuit {
                 })?;
                 let (tx, rx, task) = driver.spawn();
                 let (mux, acceptor) = TokioMux::spawn(true, mux_config);
-                let overhead = QuicLinkAssoc::<XipLazyPacket>::MAX_OUTER_HEADER_OVERHEAD
+                let overhead = QuicLinkAssoc::<LazyPacket>::MAX_OUTER_HEADER_OVERHEAD
                     + if encrypted { AEAD_TAG_LEN } else { 0 };
                 let mux_mtu = CIRCUIT_MAX_PACKET_SIZE.saturating_sub(overhead);
                 mux.add_packet_link(tx, rx, mux_mtu, 0);

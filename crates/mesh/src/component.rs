@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use fval::wire::{Decoder, Encoder};
-use mesh_api::component::{ComponentSpec, MethodExecution, MethodSpec};
-use mesh_api::envelope::{Name, encode_error_header};
+use frpc::envelope::{Name, encode_error_header};
+use frpc::spec::{ComponentSpec, MethodExecution, MethodSpec};
 use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -1115,7 +1115,7 @@ async fn write_stream_error<S: tokio::io::AsyncWrite + Unpin>(
     let mut out = vec![0u8; message.len() + 96];
     let bytes = if let (Name::Tag(c), Name::Tag(m), Some(req_id)) = (comp, meth, id)
         && let Some(used) =
-            mesh_api::envelope::encode_numeric_error(c, m, req_id, message, &mut out)
+            frpc::envelope::encode_numeric_error(c, m, req_id, message, &mut out)
     {
         out.truncate(used);
         out
@@ -1260,7 +1260,7 @@ mod tests {
         };
 
         let mut req_header = [0u8; 64];
-        let hdr_len = mesh_api::envelope::encode_numeric_empty_request(42, 2, 9, &mut req_header)
+        let hdr_len = frpc::envelope::encode_numeric_empty_request(42, 2, 9, &mut req_header)
             .expect("encode request");
         let mut wire = req_header[..hdr_len].to_vec();
         wire.extend_from_slice(b"ABCD");

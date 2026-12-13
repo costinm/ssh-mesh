@@ -327,8 +327,8 @@ pub fn rewrite_bootstrap_destination(input: &[u8], out: &mut [u8]) -> Result<usi
     rewrite_destination(input, None, out)
 }
 
-/// Zero-copy in-place short-header DCID rewrite on any [`PoolPacket`] (`StaticPacketPool`,
-/// `HeapPacketPool`, or `XipLazyPool`).
+/// Zero-copy in-place short-header DCID rewrite on any [`PoolPacket`] (`StaticPool`,
+/// `LazyPool`, or `LazyPool`).
 ///
 /// Only the flags byte and DCID bytes are written in the packet's headroom; the packet number,
 /// encrypted payload, and AEAD tag remain at their exact backing addresses even when the CID

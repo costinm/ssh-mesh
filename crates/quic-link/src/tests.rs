@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use quic_mux::flow::{RxOutcome, StreamError};
-use quic_mux::pool::{PacketPool, PoolPacket, XipLazyPacket, XipLazyPool};
+use quic_mux::pool::{PacketPool, PoolPacket, LazyPacket, LazyPool};
 use quic_mux::streams::{RxStreamChunk, TxStreamData};
 use quic_mux::wire::StreamId;
 use quic_mux::{
@@ -110,8 +110,8 @@ fn ack_range_set_merging_binary_search_and_eviction() {
 
 #[test]
 fn asymmetric_rtt_links_do_not_trigger_false_sack_losses() {
-    let pool = XipLazyPool::with_default_geometry(128);
-    let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
+    let pool = LazyPool::with_default_geometry(128);
+    let mut assoc = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
 
     let fast_udp = LinkId(1);
     let slow_ppp = LinkId(2);
@@ -220,15 +220,15 @@ impl TestMuxReceiver {
     }
 }
 
-impl MuxCallbacks<XipLazyPacket> for TestMuxReceiver {
+impl MuxCallbacks<LazyPacket> for TestMuxReceiver {
     fn on_stream_data(
         &mut self,
         _assoc: AssociationId,
         stream_id: StreamId,
         _offset: u64,
-        mut chunk: RxStreamChunk<'_, XipLazyPacket>,
+        mut chunk: RxStreamChunk<'_, LazyPacket>,
         fin: bool,
-    ) -> Result<RxOutcome<XipLazyPacket>, StreamError> {
+    ) -> Result<RxOutcome<LazyPacket>, StreamError> {
         let len = chunk.len();
         let entry = self.streams.entry(stream_id).or_default();
         if let Some(pkt) = chunk.take_packet() {
@@ -247,12 +247,12 @@ impl MuxCallbacks<XipLazyPacket> for TestMuxReceiver {
 /// Drive a two-endpoint (`A` and `B`) `QuicMux` + `QuicLinkAssoc` simulation over `SimNetwork`.
 #[allow(clippy::too_many_arguments)]
 fn pump_mux_sim(
-    net: &mut SimNetwork<XipLazyPacket>,
-    mux_a: &mut QuicMux<XipLazyPool>,
-    assoc_a: &mut QuicLinkAssoc<XipLazyPacket>,
+    net: &mut SimNetwork<LazyPacket>,
+    mux_a: &mut QuicMux<LazyPool>,
+    assoc_a: &mut QuicLinkAssoc<LazyPacket>,
     cb_a: &mut TestMuxReceiver,
-    mux_b: &mut QuicMux<XipLazyPool>,
-    assoc_b: &mut QuicLinkAssoc<XipLazyPacket>,
+    mux_b: &mut QuicMux<LazyPool>,
+    assoc_b: &mut QuicLinkAssoc<LazyPacket>,
     cb_b: &mut TestMuxReceiver,
     step_us: u64,
     steps: usize,
@@ -351,16 +351,16 @@ fn pump_mux_sim(
 
 #[test]
 fn lora_and_multicast_espnow_without_mac_ack_completes_short_streams_and_blocks_bulk() {
-    let pool_a = XipLazyPool::with_default_geometry(128);
-    let pool_b = XipLazyPool::with_default_geometry(128);
+    let pool_a = LazyPool::with_default_geometry(128);
+    let pool_b = LazyPool::with_default_geometry(128);
 
     let mut mux_a = QuicMux::new(pool_a.clone(), MuxLimits::default());
     let mut mux_b = QuicMux::new(pool_b.clone(), MuxLimits::default());
     mux_a.add_association(OWNER_ASSOC, true).unwrap();
     mux_b.add_association(OWNER_ASSOC, false).unwrap();
 
-    let mut assoc_a = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
-    let mut assoc_b = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
+    let mut assoc_a = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
+    let mut assoc_b = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
 
     let lora_link = LinkId(10);
     let cid = ConnectionId::new(1).unwrap();
@@ -398,7 +398,7 @@ fn lora_and_multicast_espnow_without_mac_ack_completes_short_streams_and_blocks_
 
     // Now simulate a 20% packet-loss LoRa / multicast ESP-NOW link WITHOUT L2 MAC ACKs (`has_mac_ack: false`).
     // Send 8 short messaging streams (1 packet each, `HIGH` and `NORMAL` priority) + high-priority datagrams.
-    let mut net = SimNetwork::<XipLazyPacket>::new(0xBEEF_1234);
+    let mut net = SimNetwork::<LazyPacket>::new(0xBEEF_1234);
     net.add_link(SimLinkSpec::lora_no_mac_ack(lora_link, 2000)); // 20% loss in the air, no MAC ACK!
 
     let mut cb_a = TestMuxReceiver::new();
@@ -494,16 +494,16 @@ fn lora_and_multicast_espnow_without_mac_ack_completes_short_streams_and_blocks_
 
 #[test]
 fn mid_flight_tcp_link_failure_evacuates_and_retransmits_over_backup_udp_link() {
-    let pool_a = XipLazyPool::with_default_geometry(128);
-    let pool_b = XipLazyPool::with_default_geometry(128);
+    let pool_a = LazyPool::with_default_geometry(128);
+    let pool_b = LazyPool::with_default_geometry(128);
 
     let mut mux_a = QuicMux::new(pool_a.clone(), MuxLimits::default());
     let mut mux_b = QuicMux::new(pool_b.clone(), MuxLimits::default());
     mux_a.add_association(OWNER_ASSOC, true).unwrap();
     mux_b.add_association(OWNER_ASSOC, false).unwrap();
 
-    let mut assoc_a = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
-    let mut assoc_b = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
+    let mut assoc_a = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
+    let mut assoc_b = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
 
     let tcp_link = LinkId(1);
     let udp_backup = LinkId(2);
@@ -541,7 +541,7 @@ fn mid_flight_tcp_link_failure_evacuates_and_retransmits_over_backup_udp_link() 
     assert_eq!(assoc_a.link(udp_backup).unwrap().stats.packets_sent, 0);
 
     // Simulate the TCP link breaking while the last 3 packets are in flight (only deliver the first 2)!
-    let mut net = SimNetwork::<XipLazyPacket>::new(0x1234_5678);
+    let mut net = SimNetwork::<LazyPacket>::new(0x1234_5678);
     net.add_link(SimLinkSpec::fast_udp(tcp_link));
     net.add_link(SimLinkSpec::fast_udp(udp_backup));
 
@@ -603,9 +603,9 @@ fn mid_flight_tcp_link_failure_evacuates_and_retransmits_over_backup_udp_link() 
 
 #[test]
 fn unreliable_datagram_zero_copy_and_low_priority_shedding() {
-    let pool = XipLazyPool::with_default_geometry(64);
-    let mut assoc_a = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
-    let mut assoc_b = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
+    let pool = LazyPool::with_default_geometry(64);
+    let mut assoc_a = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
+    let mut assoc_b = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
 
     let udp_link = LinkId(1);
     let tcp_link = LinkId(2);
@@ -680,10 +680,10 @@ fn unreliable_datagram_zero_copy_and_low_priority_shedding() {
 
 #[test]
 fn sack_ledger_evicts_lowest_priority_streams_first_under_memory_pressure() {
-    let pool = XipLazyPool::with_default_geometry(64);
+    let pool = LazyPool::with_default_geometry(64);
     let mut cfg = AssocConfig::default();
     cfg.max_retained_tx_packets = 6;
-    let mut assoc = QuicLinkAssoc::<XipLazyPacket>::new(cfg);
+    let mut assoc = QuicLinkAssoc::<LazyPacket>::new(cfg);
 
     let cid = ConnectionId::new(1).unwrap();
     assoc.upsert_link(
@@ -769,12 +769,12 @@ impl TestSingleReceiver {
     }
 }
 
-impl SingleStreamCallbacks<XipLazyPacket> for TestSingleReceiver {
+impl SingleStreamCallbacks<LazyPacket> for TestSingleReceiver {
     fn on_stream_data(
         &mut self,
-        mut chunk: RxStreamChunk<'_, XipLazyPacket>,
+        mut chunk: RxStreamChunk<'_, LazyPacket>,
         fin: bool,
-    ) -> RxOutcome<XipLazyPacket> {
+    ) -> RxOutcome<LazyPacket> {
         let len = chunk.len();
         if let Some(pkt) = chunk.take_packet() {
             self.zero_copy_chunks += 1;
@@ -788,15 +788,15 @@ impl SingleStreamCallbacks<XipLazyPacket> for TestSingleReceiver {
         RxOutcome::Consumed(len)
     }
 
-    fn on_datagram(&mut self, packet: XipLazyPacket) {
+    fn on_datagram(&mut self, packet: LazyPacket) {
         self.datagrams.push(packet.bytes().to_vec());
     }
 }
 
 #[test]
 fn standalone_single_stream_endpoint_transfers_256kib_plus_datagrams_under_loss_and_jitter() {
-    let pool_a = XipLazyPool::with_default_geometry(128);
-    let pool_b = XipLazyPool::with_default_geometry(128);
+    let pool_a = LazyPool::with_default_geometry(128);
+    let pool_b = LazyPool::with_default_geometry(128);
 
     let mut cfg = SingleStreamConfig::default();
     cfg.initial_recv_window = 64 * 1024;
@@ -818,7 +818,7 @@ fn standalone_single_stream_endpoint_transfers_256kib_plus_datagrams_under_loss_
     ep_b.assoc_mut().upsert_link(udp_link, prof);
 
     // Simulate a UDP link with 8% packet loss and 4ms jitter (causing both loss and out-of-order arrival!).
-    let mut net = SimNetwork::<XipLazyPacket>::new(0xCAFE_F00D);
+    let mut net = SimNetwork::<LazyPacket>::new(0xCAFE_F00D);
     let mut spec = SimLinkSpec::fast_udp(udp_link);
     spec.loss_ppm_10k = 800; // 8% packet loss
     spec.jitter_us = 4_000; // 4ms jitter -> packet reordering
@@ -945,8 +945,8 @@ fn standalone_single_stream_endpoint_transfers_256kib_plus_datagrams_under_loss_
 
 #[test]
 fn heterogeneous_three_link_stress_test_and_spurious_loss_adaptation() {
-    let pool_a = XipLazyPool::with_default_geometry(256);
-    let pool_b = XipLazyPool::with_default_geometry(256);
+    let pool_a = LazyPool::with_default_geometry(256);
+    let pool_b = LazyPool::with_default_geometry(256);
 
     let mut limits = MuxLimits::default();
     limits.initial_max_data = 256 * 1024;
@@ -962,8 +962,8 @@ fn heterogeneous_three_link_stress_test_and_spurious_loss_adaptation() {
 
     let mut assoc_cfg = AssocConfig::default();
     assoc_cfg.max_retained_tx_packets = 128;
-    let mut assoc_a = QuicLinkAssoc::<XipLazyPacket>::new(assoc_cfg);
-    let mut assoc_b = QuicLinkAssoc::<XipLazyPacket>::new(assoc_cfg);
+    let mut assoc_a = QuicLinkAssoc::<LazyPacket>::new(assoc_cfg);
+    let mut assoc_b = QuicLinkAssoc::<LazyPacket>::new(assoc_cfg);
 
     let udp_link = LinkId(1);
     let ppp_link = LinkId(2);
@@ -988,7 +988,7 @@ fn heterogeneous_three_link_stress_test_and_spurious_loss_adaptation() {
     assoc_a.upsert_link(lora_link, radio_prof);
     assoc_b.upsert_link(lora_link, radio_prof);
 
-    let mut net = SimNetwork::<XipLazyPacket>::new(0x7777_8888);
+    let mut net = SimNetwork::<LazyPacket>::new(0x7777_8888);
     let mut udp_spec = SimLinkSpec::fast_udp(udp_link);
     udp_spec.loss_ppm_10k = 1000; // 10% loss on UDP
     udp_spec.loss_burst_len = 2; // burst loss of 2 packets
@@ -1098,7 +1098,7 @@ fn heterogeneous_three_link_stress_test_and_spurious_loss_adaptation() {
     }
 
     // Also verify driver-level `LinkTxOutcome::Failed` handling and spurious-loss threshold adaptation.
-    let mut assoc_spurious = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig::default());
+    let mut assoc_spurious = QuicLinkAssoc::<LazyPacket>::new(AssocConfig::default());
     assoc_spurious.upsert_link(udp_link, LinkProfile::udp_datagram(0, 1200, cid));
     for i in 0..5u8 {
         let mut p = pool_a.alloc().unwrap();
@@ -1186,7 +1186,7 @@ async fn tokio_udp_link_sends_and_receives_stream_and_datagrams_into_pool() {
     let addr_a = link_a.local_addr().unwrap();
     let addr_b = link_b.local_addr().unwrap();
 
-    let pool = XipLazyPool::with_default_geometry(32);
+    let pool = LazyPool::with_default_geometry(32);
     let cid_ab = ConnectionId::new(10).unwrap();
     let cid_ba = ConnectionId::new(20).unwrap();
 
@@ -1234,12 +1234,12 @@ async fn tokio_udp_link_sends_and_receives_stream_and_datagrams_into_pool() {
         fin: bool,
         datagrams: Vec<Vec<u8>>,
     }
-    impl SingleStreamCallbacks<XipLazyPacket> for RecvCollector {
+    impl SingleStreamCallbacks<LazyPacket> for RecvCollector {
         fn on_stream_data(
             &mut self,
-            chunk: RxStreamChunk<'_, XipLazyPacket>,
+            chunk: RxStreamChunk<'_, LazyPacket>,
             fin: bool,
-        ) -> RxOutcome<XipLazyPacket> {
+        ) -> RxOutcome<LazyPacket> {
             let n = chunk.len();
             self.stream.extend_from_slice(chunk.as_slice());
             if fin {
@@ -1247,7 +1247,7 @@ async fn tokio_udp_link_sends_and_receives_stream_and_datagrams_into_pool() {
             }
             RxOutcome::Consumed(n)
         }
-        fn on_datagram(&mut self, payload: XipLazyPacket) {
+        fn on_datagram(&mut self, payload: LazyPacket) {
             self.datagrams.push(payload.bytes().to_vec());
         }
     }
@@ -1351,9 +1351,9 @@ async fn tokio_mux_streams_over_udp_assoc_packet_link() {
 }
 
 fn deliver_assoc_outbound<F>(
-    from: &mut QuicLinkAssoc<XipLazyPacket>,
-    to: &mut QuicLinkAssoc<XipLazyPacket>,
-    pool: &XipLazyPool,
+    from: &mut QuicLinkAssoc<LazyPacket>,
+    to: &mut QuicLinkAssoc<LazyPacket>,
+    pool: &LazyPool,
     now_us: u64,
     drop_pred: F,
 ) -> Vec<(Vec<u8>, Option<Vec<u8>>)>
@@ -1383,7 +1383,7 @@ where
 fn initial_handshake_standalone_and_public_key_exchange() {
     use crate::{HandshakeMode, PUBLIC_KEY_COMPRESSED_LEN, TransportParameters, is_initial_packet};
 
-    let mut pool = XipLazyPool::with_default_geometry(32);
+    let mut pool = LazyPool::with_default_geometry(32);
     let client_cid = ConnectionId::new(7).unwrap();
     let server_cid = ConnectionId::new(42).unwrap();
     let client_pub = [0x02u8; PUBLIC_KEY_COMPRESSED_LEN];
@@ -1391,7 +1391,7 @@ fn initial_handshake_standalone_and_public_key_exchange() {
     let client_rst = [0x11; 16];
     let server_rst = [0x22; 16];
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(client_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Client,
@@ -1404,7 +1404,7 @@ fn initial_handshake_standalone_and_public_key_exchange() {
         },
         ..AssocConfig::default()
     });
-    let mut server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(server_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Server,
@@ -1465,11 +1465,11 @@ fn initial_handshake_coalesces_1rtt_stream_and_recovers_from_loss() {
     use crate::{HandshakeMode, PUBLIC_KEY_COMPRESSED_LEN, TransportParameters, is_initial_packet};
     use quic_base::{AssociationEgress, StreamId, TxPacketMeta, encode_stream_header};
 
-    let mut pool = XipLazyPool::with_default_geometry(32);
+    let mut pool = LazyPool::with_default_geometry(32);
     let client_cid = ConnectionId::new(15).unwrap();
     let server_cid = ConnectionId::new(99).unwrap();
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(client_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Client,
@@ -1481,7 +1481,7 @@ fn initial_handshake_coalesces_1rtt_stream_and_recovers_from_loss() {
         },
         ..AssocConfig::default()
     });
-    let mut server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(server_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Server,
@@ -1593,7 +1593,7 @@ fn phase_a_initial_auth_derives_vip6_and_encrypts_short_packets_through_loss() {
     };
     use quic_base::{AssociationEgress, StreamId, TxPacketMeta, encode_stream_header};
 
-    let mut pool = XipLazyPool::with_default_geometry(32);
+    let mut pool = LazyPool::with_default_geometry(32);
     let client_cid = ConnectionId::new(11).unwrap();
     let server_cid = ConnectionId::new(77).unwrap();
     let client_pub = [0x02u8; PUBLIC_KEY_COMPRESSED_LEN];
@@ -1603,7 +1603,7 @@ fn phase_a_initial_auth_derives_vip6_and_encrypts_short_packets_through_loss() {
         derive_device_secret(b"control-plane-root-secret-material", &server_pub).unwrap();
     let client_send_api_key = derive_peer_api_key(&node_secret, &client_pub).unwrap();
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(client_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Client,
@@ -1624,7 +1624,7 @@ fn phase_a_initial_auth_derives_vip6_and_encrypts_short_packets_through_loss() {
         })
         .unwrap();
 
-    let mut server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(server_cid),
         default_peer_cid: ConnectionId::new(1).unwrap(),
         handshake_mode: HandshakeMode::Server,
@@ -1719,14 +1719,14 @@ fn phase_a_rejects_wrong_api_key_verifier() {
         PUBLIC_KEY_COMPRESSED_LEN, TransportParameters, derive_device_secret,
     };
 
-    let mut pool = XipLazyPool::with_default_geometry(16);
+    let mut pool = LazyPool::with_default_geometry(16);
     let client_cid = ConnectionId::new(12).unwrap();
     let server_cid = ConnectionId::new(88).unwrap();
     let client_pub = [0x02u8; PUBLIC_KEY_COMPRESSED_LEN];
     let server_pub = [0x03u8; PUBLIC_KEY_COMPRESSED_LEN];
     let node_secret = derive_device_secret(b"real-control-root-secret-material", &server_pub).unwrap();
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(client_cid),
         handshake_mode: HandshakeMode::Client,
         local_params: TransportParameters::default(),
@@ -1743,7 +1743,7 @@ fn phase_a_rejects_wrong_api_key_verifier() {
         })
         .unwrap();
 
-    let mut server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(server_cid),
         handshake_mode: HandshakeMode::Server,
         local_params: TransportParameters::default(),
@@ -1783,12 +1783,12 @@ fn phase_a_prekeyed_short_header_only_session_without_initial() {
     };
     use quic_base::{AssociationEgress, StreamId, TxPacketMeta, encode_stream_header};
 
-    let pool = XipLazyPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let cid1 = ConnectionId::new(1).unwrap();
     let node_secret = derive_device_secret(b"control-plane-root-secret-material", &[0x03; 33]).unwrap();
     let owner_api_key = derive_peer_api_key(&node_secret, &[]).unwrap();
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(cid1),
         default_peer_cid: cid1,
         ..AssocConfig::default()
@@ -1804,7 +1804,7 @@ fn phase_a_prekeyed_short_header_only_session_without_initial() {
         })
         .unwrap();
 
-    let mut esp32_server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut esp32_server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(cid1),
         default_peer_cid: cid1,
         ..AssocConfig::default()
@@ -1876,12 +1876,12 @@ fn per_link_encryption_granularity_and_failover_between_encrypted_udp_and_unencr
     };
     use quic_base::{AssociationEgress, StreamId, TxPacketMeta, encode_stream_header};
 
-    let pool = XipLazyPool::with_default_geometry(16);
+    let pool = LazyPool::with_default_geometry(16);
     let cid1 = ConnectionId::new(1).unwrap();
     let node_secret = derive_device_secret(b"control-plane-root-secret-material", &[0x03; 33]).unwrap();
     let owner_api_key = derive_peer_api_key(&node_secret, &[]).unwrap();
 
-    let mut client = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut client = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(cid1),
         default_peer_cid: cid1,
         ..AssocConfig::default()
@@ -1897,7 +1897,7 @@ fn per_link_encryption_granularity_and_failover_between_encrypted_udp_and_unencr
         })
         .unwrap();
 
-    let mut server = QuicLinkAssoc::<XipLazyPacket>::new(AssocConfig {
+    let mut server = QuicLinkAssoc::<LazyPacket>::new(AssocConfig {
         local_cid: Some(cid1),
         default_peer_cid: cid1,
         ..AssocConfig::default()
@@ -2014,8 +2014,8 @@ fn encrypted_transfer_exceeding_256_packets_and_retransmits_succeed() {
         derive_peer_api_key,
     };
 
-    let pool_a = XipLazyPool::with_default_geometry(256);
-    let pool_b = XipLazyPool::with_default_geometry(256);
+    let pool_a = LazyPool::with_default_geometry(256);
+    let pool_b = LazyPool::with_default_geometry(256);
     let cid = ConnectionId::new(1).unwrap();
     let udp = LinkId(1);
 
@@ -2134,7 +2134,7 @@ fn flow_control_10mib_lossy_both_directions() {
         AssocConfig, CongestionMode, ConnectionId, LinkFraming, LinkId, LinkProfile,
         LinkTxOutcome, QuicLinkAssoc,
         link::OWNER_ASSOC,
-        pool::{StaticPacketLease, StaticPacketPool},
+        pool::{StaticPacketLease, StaticPool},
     };
     use quic_mux::{
         AssociationBrokenReason, AssociationId, MuxCallbacks, MuxLimits, QuicMux, RxMeta,
@@ -2190,10 +2190,10 @@ fn flow_control_10mib_lossy_both_directions() {
     let mut cfg_b = cfg_a.clone();
     cfg_b.max_retained_tx_packets = 8;
 
-    let pool_a: &'static StaticPacketPool<32, 2048> =
-        Box::leak(Box::new(StaticPacketPool::<32, 2048>::new()));
-    let pool_b: &'static StaticPacketPool<32, 2048> =
-        Box::leak(Box::new(StaticPacketPool::<32, 2048>::new()));
+    let pool_a: &'static StaticPool<32, 2048> =
+        Box::leak(Box::new(StaticPool::<32, 2048>::new()));
+    let pool_b: &'static StaticPool<32, 2048> =
+        Box::leak(Box::new(StaticPool::<32, 2048>::new()));
     let mut mux_a = QuicMux::new(pool_a, limits.clone());
     let mut mux_b = QuicMux::new(pool_b, limits);
     mux_a.add_association(OWNER_ASSOC, true).unwrap();

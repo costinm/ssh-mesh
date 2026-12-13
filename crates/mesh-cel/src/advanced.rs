@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{format, vec};
 
-use fval::envelope::Name;
+use frpc::envelope::Name;
 use micro_cel::program::async_runtime::{SendAsyncHost, run_async_send};
 use micro_cel::program::{Event, Program, ProgramLimits, Rule, RuleList, Runner};
 use micro_cel::{
@@ -1186,7 +1186,7 @@ mod tests {
     use super::*;
     use mesh::component::{ComponentDirectory, ComponentHandler, MethodCall};
     use mesh::hooks::{HookRegistry, TriggerListConfig, TriggerRuleConfig, json_to_cel_cbor};
-    use mesh_api::component::{ComponentSpec, MethodExecution, MethodSpec};
+    use frpc::spec::{ComponentSpec, MethodExecution, MethodSpec};
     use serde_json::Number;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
