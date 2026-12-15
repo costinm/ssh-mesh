@@ -16,77 +16,45 @@ on:
       - crates/dmesh/**
       - .github/workflows/kernel-cloud.yml
       - .github/workflows/dmesh.yml
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   packages: write
 
 jobs:
-  # ── Nix build: native x86_64 ───────────────────────────────────
   build:
-    name: Build
+    name: Build & Push Docker Image
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@v30
-        with:
-          nix_path: nixpkgs=channel:nixos-unstable
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sshm" >> "$GITHUB_ENV"
 
-      - name: Build main Nix target
-        run: nix build .#default -o result-default --print-build-logs
-
-      - name: Build Nix Docker image
-        run: nix build .#sshm -o result-sshm --print-build-logs
-
-      - name: Create NAR archive
-        run: |
-          mkdir -p artifacts
-          nix-store --dump ./result-default > artifacts/ssh-mesh-main-x86_64-linux.nar
-          ls -lh artifacts/
-
-      - name: Upload NAR artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: nar-x86_64-linux
-          path: artifacts/*.nar
-          retention-days: 90
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to the Container registry
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: docker/login-action@v3
         with:
-          registry: https://ghcr.io
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push Docker image
-        if: github.event_name != 'pull_request'
-        run: |
-          docker load < result-sshm
-          docker tag docker.io/costinm/sshm:latest ghcr.io/costinm/sshm:latest
-          docker push ghcr.io/costinm/sshm:latest
-
-  # ── Release: attach NARs to GitHub releases ────────────────────
-  release:
-    name: Attach NARs to release
-    needs: [build]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download all NAR artifacts
-        uses: actions/download-artifact@v4
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
         with:
-          pattern: nar-*
-          merge-multiple: true
-          path: artifacts
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*.nar
+          context: .
+          target: scratch
+          push: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
