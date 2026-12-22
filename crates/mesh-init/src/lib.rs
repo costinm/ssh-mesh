@@ -6,6 +6,7 @@ pub mod cgroup;
 pub mod config;
 pub(crate) mod console_tty;
 pub mod daemon;
+pub mod event_handlers;
 pub mod exec;
 pub mod hooks;
 pub mod logging;
@@ -21,3 +22,9 @@ pub mod seed;
 pub mod server;
 pub mod states;
 pub mod uevent;
+
+#[cfg(test)]
+pub(crate) fn env_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}

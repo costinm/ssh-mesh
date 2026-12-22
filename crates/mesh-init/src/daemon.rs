@@ -250,7 +250,7 @@ pub struct Daemon {
     terminal_sessions: Arc<Mutex<HashMap<String, TerminalSession>>>,
     next_terminal_id: AtomicU64,
     observer: Arc<ProcessObserver>,
-    resource_manager: Option<ResourceManager>,
+    pub(crate) resource_manager: Option<ResourceManager>,
     /// Set of tracked child PIDs for the reaper (only used when not PID 1).
     pub tracked_child_pids: Mutex<Option<Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>>>,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -273,6 +273,8 @@ pub struct Daemon {
     vm_mode: std::sync::atomic::AtomicBool,
     /// Shared CEL trigger chains and active call registry.
     pub hooks: Arc<mesh::hooks::HookRegistry>,
+    /// Declarative and dynamic event handlers fed by netlink, uevent, and service-exit streams.
+    pub event_handlers: Arc<crate::event_handlers::EventHandlerRegistry>,
 }
 
 /// Handle for one service's notify channel. `stop` ends the reader thread
@@ -581,6 +583,7 @@ impl Daemon {
                 self_argv: Mutex::new(std::env::args().collect()),
                 vm_mode: std::sync::atomic::AtomicBool::new(false),
                 hooks,
+                event_handlers: Arc::new(crate::event_handlers::EventHandlerRegistry::new()),
             }
         })
     }
@@ -759,7 +762,6 @@ impl Daemon {
         names
     }
 
-    #[cfg(feature = "advanced-hooks")]
     pub(crate) fn ok_hook_object(
         data: Option<serde_json::Value>,
         fallback: serde_json::Value,
@@ -782,7 +784,6 @@ impl Daemon {
         }
     }
 
-    #[cfg(feature = "advanced-hooks")]
     pub(crate) async fn hook_start_service(
         self: &Arc<Self>,
         name: &str,
@@ -804,7 +805,6 @@ impl Daemon {
         }
     }
 
-    #[cfg(feature = "advanced-hooks")]
     pub(crate) async fn hook_stop_service(&self, name: &str) -> Result<serde_json::Value> {
         let resp = self.handle_stop(name, None, 0, 0).await;
         if resp.success {
@@ -821,7 +821,6 @@ impl Daemon {
         }
     }
 
-    #[cfg(feature = "advanced-hooks")]
     pub(crate) async fn hook_restart_service(
         self: &Arc<Self>,
         name: &str,
@@ -865,7 +864,6 @@ impl Daemon {
         }
     }
 
-    #[cfg(feature = "advanced-hooks")]
     pub(crate) async fn hook_unfreeze_service(&self, name: &str) -> Result<serde_json::Value> {
         let resp = self.handle_unfreeze(name, 0, 0).await;
         if resp.success {
@@ -956,6 +954,17 @@ impl Daemon {
                     serde_json::json!({ "name": preview, "source": source }),
                 )
             }
+            Request::Handler {
+                action,
+                name,
+                event,
+                service,
+                ..
+            } => (
+                "handler",
+                service.as_deref(),
+                serde_json::json!({ "action": action, "name": name, "event": event }),
+            ),
             _ => ("other", None, serde_json::json!({})),
         };
         let mut fields = std::collections::BTreeMap::new();
@@ -1108,6 +1117,8 @@ impl Daemon {
             error!(error = %error, "load_startup_triggers_failed");
             return Err(error);
         }
+        let startup_handlers = crate::event_handlers::collect_event_handlers(&startup_map, &entries);
+        self.event_handlers.load_declarative(startup_handlers);
 
         {
             let mut configs = self.configs.lock();
@@ -1141,6 +1152,7 @@ impl Daemon {
         self.start_process_observer();
         crate::uevent::spawn_uevent_watcher(self.clone());
         crate::netlink_route::spawn_rtnetlink_watcher(self.clone());
+        crate::event_handlers::spawn_event_handler_dispatcher(self.clone());
 
         // 3. Spawn child process manager before autostart so non-PID1 runs
         // can register service PIDs for SIGCHLD reaping.
@@ -1382,6 +1394,34 @@ impl Daemon {
                 data,
                 event,
             } => self.handle_event(name, source, data, event, peer_uid).await,
+            Request::Handler {
+                action,
+                name,
+                event,
+                filter,
+                handler_action,
+                service,
+                call_method,
+                params,
+                pass_event,
+                cooldown_ms,
+                once,
+            } => self.handle_handler(
+                action,
+                name,
+                event,
+                filter,
+                handler_action,
+                service,
+                call_method,
+                params,
+                pass_event,
+                cooldown_ms,
+                once,
+                peer_uid,
+                peer_gid,
+            )
+            .await,
             // Job scheduling requests are handled by the JobScheduler, not the main Daemon service manager
             Request::ScheduleJob { .. }
             | Request::CancelJob { .. }
@@ -1625,6 +1665,9 @@ impl Daemon {
         {
             let configs = self.configs.lock();
             if let Some(cfg) = configs.get(name) {
+                if cfg.activation_mode == crate::config::ServiceActivationMode::Managed {
+                    return Response::err("managed services require socket activation");
+                }
                 if let Err(resp) =
                     check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, name)
                 {
@@ -1675,6 +1718,7 @@ impl Daemon {
                                 new_cfg.user = None;
                                 new_cfg.group = None;
                                 new_cfg.triggers.clear();
+                                new_cfg.event_handlers.clear();
                             } else if let Some(entry) = &matching_entry {
                                 config::apply_config_dir_policy(&mut new_cfg, entry);
                             }
@@ -1747,6 +1791,7 @@ impl Daemon {
                                 new_cfg.user = None;
                                 new_cfg.group = None;
                                 new_cfg.triggers.clear();
+                                new_cfg.event_handlers.clear();
                             } else if let Some(entry) = &matching_entry {
                                 config::apply_config_dir_policy(&mut new_cfg, entry);
                             }
@@ -2931,7 +2976,7 @@ impl Daemon {
             fields.insert("name".into(), serde_json::json!(resolved_name));
             fields.insert("source".into(), serde_json::json!(resolved_source));
             fields.insert("caller_uid".into(), serde_json::json!(peer_uid));
-            fields.insert("data".into(), resolved_data);
+            fields.insert("data".into(), resolved_data.clone());
             let outcome = self.hooks.fire("event", &fields).await;
             chains_evaluated += outcome.reports.len();
             outputs.extend(outcome.outputs.clone());
@@ -2941,8 +2986,6 @@ impl Daemon {
                 return Response::err(outcome.deny_reason().unwrap_or("denied by event hook"));
             }
         }
-        #[cfg(not(feature = "advanced-hooks"))]
-        let _ = &resolved_data;
 
         if let Some(dev_event) = dev_event {
             self.broadcast_device_event(dev_event);
@@ -2951,6 +2994,20 @@ impl Daemon {
         if let Some(net_event) = net_event {
             self.broadcast_net_event(net_event);
             net_dispatched = true;
+        }
+        if !device_dispatched && !net_dispatched {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("name".into(), serde_json::json!(resolved_name));
+            fields.insert("source".into(), serde_json::json!(resolved_source));
+            fields.insert("caller_uid".into(), serde_json::json!(peer_uid));
+            if let Some(obj) = resolved_data.as_object() {
+                for (k, v) in obj {
+                    fields.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            } else {
+                fields.insert("data".into(), resolved_data);
+            }
+            crate::event_handlers::dispatch_event(self, &resolved_name, &fields);
         }
 
         let verdict_str = match verdict {
@@ -2968,6 +3025,162 @@ impl Daemon {
             "device_dispatched": device_dispatched,
             "net_dispatched": net_dispatched,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_handler(
+        self: &Arc<Self>,
+        action: Option<String>,
+        name: Option<String>,
+        event: Option<String>,
+        filter: Option<std::collections::BTreeMap<String, String>>,
+        handler_action: Option<String>,
+        service: Option<String>,
+        call_method: Option<String>,
+        params: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pass_event: Option<bool>,
+        cooldown_ms: Option<u64>,
+        once: Option<bool>,
+        peer_uid: u32,
+        peer_gid: u32,
+    ) -> Response {
+        let op = action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("list")
+            .to_ascii_lowercase();
+        let is_privileged = privileged_uids().contains(&peer_uid);
+        let authorize_service = |target: &str| -> Result<(), Response> {
+            let configs = self.configs.lock();
+            if let Some(cfg) = configs.get(target) {
+                check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, target)
+            } else if is_privileged {
+                Ok(())
+            } else {
+                Err(Response::err(format!(
+                    "permission denied: peer UID {peer_uid} cannot manage handlers for unknown service {target:?}"
+                )))
+            }
+        };
+
+        match op.as_str() {
+            "list" => {
+                let configs = self.configs.lock();
+                let handlers: Vec<_> = self
+                    .event_handlers
+                    .list()
+                    .into_iter()
+                    .filter(|desc| {
+                        if is_privileged {
+                            return true;
+                        }
+                        desc.service.as_deref().is_some_and(|svc| {
+                            configs.get(svc).is_some_and(|cfg| {
+                                check_impersonation(
+                                    peer_uid,
+                                    peer_gid,
+                                    service_uid(cfg),
+                                    cfg.gid,
+                                    svc,
+                                )
+                                .is_ok()
+                            })
+                        })
+                    })
+                    .collect();
+                Response::ok_with_data(serde_json::json!({ "handlers": handlers }))
+            }
+            "register" => {
+                let raw_event = event
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(crate::event_handlers::normalize_event_name);
+                let Some(ev_name) = raw_event else {
+                    return Response::err("handler register requires `event`");
+                };
+                let target_service = service
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let Some(ref svc) = target_service else {
+                    return Response::err("handler register requires `service`");
+                };
+                if let Err(resp) = authorize_service(svc) {
+                    return resp;
+                }
+                let eff_action = crate::event_handlers::resolve_effective_action(
+                    handler_action.as_deref(),
+                    call_method.as_deref(),
+                );
+                if let Err(reason) = crate::event_handlers::validate_handler_spec(
+                    &eff_action,
+                    Some(svc.as_str()),
+                    call_method.as_deref(),
+                ) {
+                    return Response::err(reason);
+                }
+                let h_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("rpc:{svc}:{ev_name}"));
+                let reg = crate::event_handlers::RegisteredHandler {
+                    name: h_name,
+                    event: ev_name,
+                    filter: filter.unwrap_or_default(),
+                    action: eff_action,
+                    service: Some(svc.clone()),
+                    method: call_method
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    params: params.unwrap_or_default(),
+                    pass_event: pass_event.unwrap_or(false),
+                    cooldown_ms: cooldown_ms.unwrap_or(1_000),
+                    once: once.unwrap_or(false),
+                    source: format!("rpc:uid-{peer_uid}"),
+                    armed: true,
+                    last_fired: None,
+                };
+                let desc = self.event_handlers.register_dynamic(reg);
+                Response::ok_with_data(serde_json::json!({
+                    "registered": true,
+                    "name": desc.name,
+                    "event": desc.event,
+                    "do": desc.action,
+                    "service": desc.service,
+                }))
+            }
+            "unregister" => {
+                let Some(h_name) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Response::err("handler unregister requires `name`");
+                };
+                if let Some(svc) = self.event_handlers.get_dynamic_service(h_name) {
+                    if let Err(resp) = authorize_service(&svc) {
+                        return resp;
+                    }
+                } else if !is_privileged {
+                    return Response::err(format!(
+                        "permission denied or dynamic handler {:?} not found",
+                        h_name
+                    ));
+                }
+                let removed = self.event_handlers.unregister_dynamic(h_name);
+                Response::ok_with_data(serde_json::json!({
+                    "unregistered": removed,
+                    "name": h_name,
+                }))
+            }
+            other => Response::err(format!(
+                "unsupported handler action {:?}; expected register, unregister, or list",
+                other
+            )),
+        }
     }
 
     async fn handle_config_dir(
@@ -3331,6 +3544,9 @@ impl Daemon {
         self.hooks
             .load_configs(&replacement_triggers)
             .map_err(|e| format!("reload triggers: {e}"))?;
+        let replacement_handlers =
+            crate::event_handlers::collect_event_handlers(&replacement, new_dirs);
+        self.event_handlers.load_declarative(replacement_handlers);
         {
             let mut services = self.services.lock();
             for name in &changed {
@@ -4688,15 +4904,23 @@ impl Daemon {
             config.timeout_start_sec,
         )?;
 
+        // Root-managed activations must not silently run outside their limits.
+        let require_scope = config.activation_mode == crate::config::ServiceActivationMode::Managed
+            && unsafe { libc::geteuid() } == 0;
         // Create cgroup
         let cgroup_path = match crate::cgroup::create_cgroup(&name) {
             Ok(path) => {
                 // Set limits
                 if let Err(e) = crate::cgroup::set_limits(&path, &config.resources) {
+                    if require_scope {
+                        let _ = crate::cgroup::remove_cgroup(&path);
+                        return Err(e.into());
+                    }
                     warn!(service = %name, error = %e, "set_cgroup_limits_failed");
                 }
                 Some(path)
             }
+            Err(e) if require_scope => return Err(e.into()),
             Err(e) => {
                 warn!(
                     service = %name,
@@ -4759,6 +4983,9 @@ impl Daemon {
             Ok(pair) => pair,
             Err(e) => {
                 // Spawn failed: mark the service Stopped so it can be restarted.
+                if require_scope {
+                    let _ = crate::cgroup::remove_cgroup(cg);
+                }
                 let mut services = self.services.lock();
                 if let Some(proc) = services.get_mut(&name) {
                     states::transition(proc, states::LifecycleEvent::SpawnFailed);
@@ -5292,8 +5519,7 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     fn env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        crate::env_lock()
     }
 
     /// Create a fake cgroup tree that flips to `frozen 1` one millisecond

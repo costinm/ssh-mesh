@@ -17,10 +17,15 @@ pub(super) fn configure(cmd: &mut Command, config: &AppConfig) {
     let Some(uid) = config.uid.filter(|uid| *uid != 0) else {
         return;
     };
-    if unsafe { libc::geteuid() } != 0
-        || config.env.contains_key("XDG_RUNTIME_DIR")
-        || std::env::var_os("XDG_RUNTIME_DIR").is_some()
-        || config.root_directory.is_some()
+    if unsafe { libc::geteuid() } != 0 || config.env.contains_key("XDG_RUNTIME_DIR") {
+        return;
+    }
+    let gid = config.gid.unwrap_or_else(|| unsafe { libc::getegid() });
+    if let Some(root) = config.root_directory.as_deref() {
+        configure_for_root(cmd, config, Path::new(root), uid, gid, Path::new("/run"));
+        return;
+    }
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some()
         || !matches!(
             super::parse_protect_home(config.protect_home.as_deref()),
             Ok(None)
@@ -29,7 +34,6 @@ pub(super) fn configure(cmd: &mut Command, config: &AppConfig) {
         return;
     }
 
-    let gid = config.gid.unwrap_or_else(|| unsafe { libc::getegid() });
     match prepare(Path::new("/run"), uid, gid) {
         Ok(()) => {
             cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
@@ -41,6 +45,38 @@ pub(super) fn configure(cmd: &mut Command, config: &AppConfig) {
             "user_runtime_directory_unavailable"
         ),
     }
+}
+
+fn configure_for_root(
+    cmd: &mut Command,
+    config: &AppConfig,
+    root: &Path,
+    uid: u32,
+    gid: u32,
+    run_base: &Path,
+) {
+    let has_run = config.root_overlay
+        || std::fs::symlink_metadata(root.join("run")).is_ok_and(|m| m.is_dir());
+    if !has_run {
+        cmd.env_remove("XDG_RUNTIME_DIR");
+        return;
+    }
+    let runtime_path = format!("/run/user/{uid}");
+    let binds_host_user_runtime = config.bind_paths.iter().any(|raw| {
+        matches!(
+            mesh::config::parse_bind_spec(raw, "BindPaths"),
+            Ok((src, _, false)) if src == runtime_path
+        )
+    });
+    if binds_host_user_runtime && let Err(error) = prepare(run_base, uid, gid) {
+        tracing::warn!(
+            service = %config.name,
+            uid,
+            %error,
+            "user_runtime_directory_unavailable"
+        );
+    }
+    cmd.env("XDG_RUNTIME_DIR", &runtime_path);
 }
 
 fn prepare(run: &Path, uid: u32, gid: u32) -> io::Result<()> {
@@ -143,5 +179,56 @@ mod tests {
 
         std::fs::set_permissions(&users, Permissions::from_mode(0o777)).unwrap();
         assert!(prepare(run.path(), uid, gid).is_err());
+    }
+
+    #[test]
+    fn configure_for_root_provisions_and_removes_xdg_runtime_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_no_run = tmp.path().join("root-no-run");
+        let root_with_run = tmp.path().join("root-with-run");
+        std::fs::create_dir_all(&root_no_run).unwrap();
+        std::fs::create_dir_all(root_with_run.join("run")).unwrap();
+        let host_run = tmp.path().join("host-run");
+        std::fs::create_dir_all(&host_run).unwrap();
+
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let runtime_path = format!("/run/user/{uid}");
+
+        let cfg_no_run = AppConfig {
+            name: "demo".into(),
+            root_directory: Some(root_no_run.display().to_string()),
+            ..Default::default()
+        };
+        let mut cmd_no_run = Command::new("/bin/true");
+        configure_for_root(&mut cmd_no_run, &cfg_no_run, &root_no_run, uid, gid, &host_run);
+        let removed = cmd_no_run
+            .get_envs()
+            .find(|(k, _)| *k == "XDG_RUNTIME_DIR")
+            .expect("XDG_RUNTIME_DIR must be explicitly removed when /run is absent");
+        assert!(removed.1.is_none());
+
+        let cfg_with_run = AppConfig {
+            name: "demo".into(),
+            root_directory: Some(root_with_run.display().to_string()),
+            bind_paths: vec![runtime_path.clone()],
+            ..Default::default()
+        };
+        let mut cmd_with_run = Command::new("/bin/true");
+        configure_for_root(
+            &mut cmd_with_run,
+            &cfg_with_run,
+            &root_with_run,
+            uid,
+            gid,
+            &host_run,
+        );
+        let set = cmd_with_run
+            .get_envs()
+            .find(|(k, _)| *k == "XDG_RUNTIME_DIR")
+            .expect("XDG_RUNTIME_DIR must be set when /run is present");
+        assert_eq!(set.1.and_then(|v| v.to_str()), Some(runtime_path.as_str()));
+        let created = host_run.join("user").join(uid.to_string());
+        let meta = created.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o700);
     }
 }

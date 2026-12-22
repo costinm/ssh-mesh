@@ -689,6 +689,74 @@
       "type": "object",
       "x-component-index": 3,
       "x-method-index": 28
+    },
+    {
+      "properties": {
+        "action": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "call_method": {
+          "type": "string",
+          "x-protobuf-index": 7,
+          "x-protobuf-type": "string"
+        },
+        "cooldown_ms": {
+          "type": "integer",
+          "x-protobuf-index": 10,
+          "x-protobuf-type": "u64"
+        },
+        "do": {
+          "type": "string",
+          "x-protobuf-index": 5,
+          "x-protobuf-type": "string"
+        },
+        "event": {
+          "type": "string",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "string"
+        },
+        "match": {
+          "type": "object",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.handler"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
+        },
+        "once": {
+          "type": "boolean",
+          "x-protobuf-index": 11,
+          "x-protobuf-type": "bool"
+        },
+        "params": {
+          "type": "object",
+          "x-protobuf-index": 8,
+          "x-protobuf-type": "object"
+        },
+        "pass_event": {
+          "type": "boolean",
+          "x-protobuf-index": 9,
+          "x-protobuf-type": "bool"
+        },
+        "service": {
+          "type": "string",
+          "x-protobuf-index": 6,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 29
     }
   ]
 }

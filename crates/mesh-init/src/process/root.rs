@@ -7,7 +7,18 @@
 //! A regular-file lock serializes the first mount; concurrent sessions detect
 //! the existing mount via /proc/self/mountinfo and bind-mount into it.
 use super::*;
-use std::path::{Component, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub(super) struct BindMount {
+    pub(super) source: CString,
+    pub(super) source_path: PathBuf,
+    pub(super) target_rel: String,
+    pub(super) target_path: PathBuf,
+    pub(super) readonly: bool,
+    pub(super) ignore_missing: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct RootPlan {
@@ -21,6 +32,7 @@ pub(super) struct RootPlan {
     /// Resolved numeric app identity for overlay ownership.
     overlay_uid: Option<u32>,
     overlay_gid: Option<u32>,
+    binds: Vec<BindMount>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -30,8 +42,41 @@ struct RootDirs {
     sys: bool,
     dev: bool,
     nix: bool,
+    nix_has_store: bool,
+    tmp: bool,
+    var_tmp: bool,
+    run: bool,
     z: bool,
     z_composefs: bool,
+}
+
+pub(super) fn parse_bind_mounts(
+    rw: &[String],
+    ro: &[String],
+) -> Result<Vec<BindMount>, ProcessError> {
+    let mut out = Vec::with_capacity(rw.len() + ro.len());
+    for (specs, readonly, field) in [
+        (rw, false, "BindPaths"),
+        (ro, true, "BindReadOnlyPaths"),
+    ] {
+        for raw in specs {
+            let (src, dst, ignore_missing) = mesh::config::parse_bind_spec(raw, field)
+                .map_err(|e| invalid(e.to_string()))?;
+            let target_rel = dst.trim_start_matches('/').to_string();
+            if target_rel.is_empty() {
+                return Err(invalid(format!("{field} destination cannot be '/': {raw:?}")));
+            }
+            out.push(BindMount {
+                source: path_to_cstring(&src, field)?,
+                source_path: PathBuf::from(&src),
+                target_rel,
+                target_path: PathBuf::from(&dst),
+                readonly,
+                ignore_missing,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn invalid(message: impl Into<String>) -> ProcessError {
@@ -166,6 +211,10 @@ impl RootPlan {
             sys: real_dir("sys"),
             dev: real_dir("dev"),
             nix: real_dir("nix"),
+            nix_has_store: real_dir("nix/store"),
+            tmp: real_dir("tmp"),
+            var_tmp: real_dir("var/tmp"),
+            run: real_dir("run"),
             z: real_dir("z"),
             z_composefs: real_dir("z/composefs"),
         };
@@ -173,6 +222,7 @@ impl RootPlan {
         if !home.is_dir() {
             return Err(invalid("application home must be a directory"));
         }
+        let binds = parse_bind_mounts(&config.bind_paths, &config.bind_read_only_paths)?;
         let cwd = config
             .working_directory
             .as_deref()
@@ -190,6 +240,7 @@ impl RootPlan {
             overlay: config.root_overlay,
             overlay_uid: config.uid,
             overlay_gid: config.gid,
+            binds,
         }))
     }
 
@@ -226,24 +277,50 @@ impl RootPlan {
                     }
                 }
             };
-            if need_or_overlay("home") {
-                ensure_dir(target("home")?.as_ptr())?;
-                mount_tmpfs(target("home")?.as_ptr(), b"mode=0755,size=1m\0")?;
-            }
             if need_or_overlay("z") {
                 ensure_dir(target("z")?.as_ptr())?;
                 mount_tmpfs(target("z")?.as_ptr(), b"mode=0755,size=1m\0")?;
             }
             if need_or_overlay("home") {
-                let home = target(&format!("home/{}", self.app.to_string_lossy()))?;
-                ensure_dir(home.as_ptr())?;
-                bind_tree(&self.home, &home, false)?;
+                ensure_dir(target("home")?.as_ptr())?;
+                mount_tmpfs(target("home")?.as_ptr(), b"mode=0755,size=1m\0")?;
+                let app_name = self.app.to_string_lossy();
+                let named_home = target(&format!("home/{app_name}"))?;
+                ensure_dir(named_home.as_ptr())?;
+                bind_tree(&self.home, &named_home, false)?;
             }
-            if need_or_overlay("nix") {
+            if need_or_overlay("nix") && !self.present.nix_has_store {
                 let source = CString::new("/nix").map_err(std::io::Error::other)?;
                 let dest = target("nix")?;
                 ensure_dir(dest.as_ptr())?;
                 bind_tree(&source, &dest, true)?;
+            }
+            if self.present.tmp || self.overlay {
+                ensure_dir(target("tmp")?.as_ptr())?;
+                mount_tmpfs(target("tmp")?.as_ptr(), b"mode=1777\0")?;
+            }
+            if self.present.var_tmp || self.overlay {
+                if self.overlay {
+                    std::fs::create_dir_all(base.join("var/tmp"))?;
+                }
+                mount_tmpfs(target("var/tmp")?.as_ptr(), b"mode=1777\0")?;
+            }
+            if self.present.run || self.overlay {
+                ensure_dir(target("run")?.as_ptr())?;
+                mount_tmpfs(target("run")?.as_ptr(), b"mode=0755\0")?;
+                if let Some(uid) = self.overlay_uid.filter(|uid| *uid != 0) {
+                    let run_user = target("run/user")?;
+                    ensure_dir(run_user.as_ptr())?;
+                    let user_dir = target(&format!("run/user/{uid}"))?;
+                    ensure_dir(user_dir.as_ptr())?;
+                    if libc::chmod(user_dir.as_ptr(), 0o700) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let gid = self.overlay_gid.unwrap_or(uid);
+                    if libc::chown(user_dir.as_ptr(), uid, gid) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
             }
             if need_or_overlay("z/composefs") {
                 let source = CString::new("/z/composefs").map_err(std::io::Error::other)?;
@@ -307,6 +384,12 @@ impl RootPlan {
                 if libc::symlink(cstr(b"pts/ptmx\0"), target("dev/ptmx")?.as_ptr()) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                let shm = target("dev/shm")?;
+                ensure_dir(shm.as_ptr())?;
+                mount_tmpfs(shm.as_ptr(), b"mode=1777\0")?;
+            }
+            for bind in &self.binds {
+                apply_bind_mount(Some(&base), bind)?;
             }
             if libc::chroot(self.root.as_ptr()) < 0 || libc::chdir(cstr(b"/\0")) < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -380,10 +463,21 @@ fn check_mountinfo_for_overlay(mount_point: &str, lower_dir: &str) -> Result<boo
     Ok(false)
 }
 
-/// Create a directory only if it does not already exist; non-directory
-/// existing entries are rejected. Under overlay, mkdir writes to upper.
+/// Ensure `path` is a directory without failing with EROFS when an existing
+/// directory lives on a read-only image (like composefs/EROFS).
 unsafe fn ensure_dir(path: *const libc::c_char) -> std::io::Result<()> {
     unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::lstat(path, &mut st) == 0 {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                return Ok(());
+            }
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(err);
+        }
         if libc::mkdir(path, 0o755) < 0 {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EEXIST) {
@@ -409,6 +503,41 @@ unsafe fn chown_recursive(path: &Path, uid: u32, gid: u32) -> std::io::Result<()
     Ok(())
 }
 
+pub(super) unsafe fn apply_bind_mount(
+    base: Option<&Path>,
+    bind: &BindMount,
+) -> std::io::Result<()> {
+    let source_meta = match std::fs::metadata(&bind.source_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound && bind.ignore_missing => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let dest_path = match base {
+        Some(b) => b.join(&bind.target_rel),
+        None => bind.target_path.clone(),
+    };
+    if let Err(e) = std::fs::symlink_metadata(&dest_path) {
+        if e.kind() == ErrorKind::NotFound {
+            if let Some(parent) = dest_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if source_meta.is_dir() {
+                std::fs::create_dir_all(&dest_path)?;
+            } else {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&dest_path)?;
+            }
+        } else {
+            return Err(e);
+        }
+    }
+    let dest_cstr = CString::new(dest_path.as_os_str().as_encoded_bytes())
+        .map_err(std::io::Error::other)?;
+    unsafe { bind_tree(&bind.source, &dest_cstr, bind.readonly) }
+}
+
 unsafe fn bind_tree(source: &CString, target: &CString, readonly: bool) -> std::io::Result<()> {
     unsafe {
         mount_checked(
@@ -420,7 +549,7 @@ unsafe fn bind_tree(source: &CString, target: &CString, readonly: bool) -> std::
         )?;
         if readonly {
             // mount_setattr recursively covers nested mounts (e.g. /nix/store).
-            // Older kernels fail closed rather than silently leaving children RW.
+            // Older kernels or special nodes fall back to MS_BIND|MS_REMOUNT only on EINVAL/EOPNOTSUPP.
             #[repr(C)]
             struct Attr {
                 set: u64,
@@ -443,7 +572,18 @@ unsafe fn bind_tree(source: &CString, target: &CString, readonly: bool) -> std::
                 std::mem::size_of::<Attr>(),
             ) < 0
             {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)) {
+                    mount_checked(
+                        std::ptr::null(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID,
+                        std::ptr::null(),
+                    )?;
+                } else {
+                    return Err(err);
+                }
             }
         }
     }
@@ -453,6 +593,48 @@ unsafe fn bind_tree(source: &CString, target: &CString, readonly: bool) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_home: Option<OsString>,
+        prev_run: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set_bases(base: &Path) -> Self {
+            let lock = crate::env_lock()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let prev_home = std::env::var_os("MESH_HOME_BASE");
+            let prev_run = std::env::var_os("MESH_RUN_BASE");
+            unsafe {
+                std::env::set_var("MESH_HOME_BASE", base.join("homes"));
+                std::env::set_var("MESH_RUN_BASE", base.join("run"));
+            }
+            Self {
+                _lock: lock,
+                prev_home,
+                prev_run,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("MESH_HOME_BASE", v),
+                    None => std::env::remove_var("MESH_HOME_BASE"),
+                }
+                match &self.prev_run {
+                    Some(v) => std::env::set_var("MESH_RUN_BASE", v),
+                    None => std::env::remove_var("MESH_RUN_BASE"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn root_directory_config_validation_and_compatibility() {
@@ -486,10 +668,7 @@ mod tests {
         let base = tmp.path();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let root = base.join("root");
         std::fs::create_dir_all(&root).unwrap();
         let mut config = AppConfig {
@@ -517,10 +696,7 @@ mod tests {
         let base = tmp.path();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let root = base.join("root");
         std::fs::create_dir_all(&root).unwrap();
         // No /home in lower; overlay should still build.
@@ -549,10 +725,7 @@ mod tests {
         std::fs::copy("/bin/busybox", root.join("bin/busybox")).unwrap();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let outside = base.join("host-secret");
         std::fs::write(&outside, "host-only").unwrap();
         let parent_namespace = std::fs::read_link("/proc/self/ns/mnt").unwrap();
@@ -593,6 +766,38 @@ mod tests {
         assert!(spawn_process(&config, "/nonexistent-cgroup", None).is_err());
     }
 
+    #[test]
+    fn root_directory_preserves_image_nix_store_and_detects_tmp_and_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let home = base.join("homes/demo");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = EnvGuard::set_bases(base);
+        let root = base.join("root");
+        for dir in ["nix/store", "tmp", "var/tmp", "run", "home/demo"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let config = AppConfig {
+            name: "demo".into(),
+            root_directory: Some(root.display().to_string()),
+            bind_paths: vec!["/run/mesh:/run/mesh".into()],
+            bind_read_only_paths: vec!["-/etc/passwd:/etc/passwd".into()],
+            ..Default::default()
+        };
+        let plan = RootPlan::build(&config).unwrap().unwrap();
+        assert!(plan.present.nix);
+        assert!(plan.present.nix_has_store);
+        assert!(plan.present.tmp);
+        assert!(plan.present.var_tmp);
+        assert!(plan.present.run);
+        assert!(plan.present.home);
+        assert_eq!(plan.binds.len(), 2);
+        assert!(!plan.binds[0].readonly);
+        assert_eq!(plan.binds[0].target_rel, "run/mesh");
+        assert!(plan.binds[1].readonly);
+        assert!(plan.binds[1].ignore_missing);
+    }
+
     /// Overlay integration: shared upper, concurrent sessions see each other's writes.
     #[test]
     #[ignore = "requires namespace mount capabilities; see CONFIG.md"]
@@ -608,10 +813,7 @@ mod tests {
         std::fs::write(root.join("etc/readonly"), "lower-value").unwrap();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let mut config = AppConfig {
             name: "demo".into(),
             command: "/bin/sh".into(),
@@ -692,10 +894,7 @@ mod tests {
         std::fs::copy("/bin/busybox", root.join("bin/busybox")).unwrap();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let mut config = AppConfig {
             name: "demo".into(),
             command: "/bin/sh".into(),
@@ -760,10 +959,7 @@ mod tests {
         std::fs::copy("/bin/busybox", root.join("bin/busybox")).unwrap();
         let home = base.join("homes/demo");
         std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("MESH_HOME_BASE", base.join("homes"));
-            std::env::set_var("MESH_RUN_BASE", base.join("run"));
-        }
+        let _env = EnvGuard::set_bases(base);
         let mut config = AppConfig {
             name: "demo".into(),
             command: "/bin/sh".into(),

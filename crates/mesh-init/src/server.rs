@@ -2121,4 +2121,113 @@ rules = [
         assert!(!daemon.has_exec_target());
         assert!(!*daemon.shutdown_tx.borrow());
     }
+
+    #[tokio::test]
+    async fn seqpacket_control_dispatches_tagged_cbor_handler_register_and_list() {
+        use mesh::config::AppConfig;
+
+        // Wire IDs generated in `generated_api_ids.rs` for `mesh-init.handler` (method 29).
+        const METHOD_HANDLER: u32 = 29;
+        const FIELD_ACTION: u32 = 1;
+        const FIELD_NAME: u32 = 2;
+        const FIELD_EVENT: u32 = 3;
+        const FIELD_MATCH: u32 = 4;
+        const FIELD_DO: u32 = 5;
+        const FIELD_SERVICE: u32 = 6;
+        const FIELD_CALL_METHOD: u32 = 7;
+        const FIELD_COOLDOWN_MS: u32 = 10;
+        const FIELD_ONCE: u32 = 11;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.fval");
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        daemon.configs.lock().insert(
+            "lmesh".to_owned(),
+            AppConfig {
+                name: "lmesh".to_owned(),
+                command: "lmesh".to_owned(),
+                uid: Some(uid),
+                gid: Some(gid),
+                ..AppConfig::default()
+            },
+        );
+
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, daemon, uid, gid).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(METHOD_HANDLER),
+                    id: Some(json!(201)),
+                    env: [
+                        (NameOrTag::Tag(FIELD_ACTION), json!("register")),
+                        (NameOrTag::Tag(FIELD_NAME), json!("wlan-up")),
+                        (NameOrTag::Tag(FIELD_EVENT), json!("net.event")),
+                        (
+                            NameOrTag::Tag(FIELD_MATCH),
+                            json!({ "action": "new_link", "ifname": "wlan*" }),
+                        ),
+                        (NameOrTag::Tag(FIELD_DO), json!("call")),
+                        (NameOrTag::Tag(FIELD_SERVICE), json!("lmesh")),
+                        (NameOrTag::Tag(FIELD_CALL_METHOD), json!("net.reconcile")),
+                        (NameOrTag::Tag(FIELD_COOLDOWN_MS), json!(500)),
+                        (NameOrTag::Tag(FIELD_ONCE), json!(false)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (reg_reply, fds) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(reg_reply.id, Some(json!(201)));
+        let reg_res = reg_reply.result.unwrap();
+        assert_eq!(reg_res["success"], true, "{reg_res:?}");
+
+        client
+            .send_cbor_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(3),
+                    method: NameOrTag::Tag(METHOD_HANDLER),
+                    id: Some(json!(202)),
+                    env: [(NameOrTag::Tag(FIELD_ACTION), json!("list"))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (list_reply, _) = client.recv_cbor_record().await.unwrap().unwrap();
+        assert_eq!(list_reply.id, Some(json!(202)));
+        let list_res = list_reply.result.unwrap();
+        assert_eq!(list_res["success"], true, "{list_res:?}");
+        let handlers = list_res["data"]["handlers"].as_array().unwrap();
+        assert_eq!(handlers.len(), 1, "{handlers:?}");
+        assert_eq!(handlers[0]["name"], "wlan-up");
+        assert_eq!(handlers[0]["event"], "net.event");
+        assert_eq!(handlers[0]["call_method"], "net.reconcile");
+        assert_eq!(handlers[0]["cooldown_ms"], 500);
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
 }

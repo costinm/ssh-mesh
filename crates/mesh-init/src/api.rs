@@ -452,3 +452,45 @@ pub struct MeshInitEventRequest {
 /// Inject a system or custom event into `mesh-init`'s event and trigger processor
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitEventResponse;
+
+/// Register, unregister, or list kernel and service event handlers
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitHandlerRequest {
+    /// API field `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// API field `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// API field `event`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// API field `match`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<serde_json::Value>,
+    /// API field `do`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#do: Option<String>,
+    /// API field `service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// API field `call_method`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_method: Option<String>,
+    /// API field `params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+    /// API field `pass_event`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_event: Option<bool>,
+    /// API field `cooldown_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_ms: Option<u64>,
+    /// API field `once`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<bool>,
+}
+
+/// Register, unregister, or list kernel and service event handlers
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitHandlerResponse;

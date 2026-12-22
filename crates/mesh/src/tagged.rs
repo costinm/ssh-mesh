@@ -109,6 +109,7 @@ pub struct MethodSchema {
     pub method: NameOrTag,
     pub fields: BTreeMap<String, FieldSchema>,
     pub response_fields: BTreeMap<String, FieldSchema>,
+    pub positional: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -180,11 +181,16 @@ impl TaggedSchema {
                     .or_else(|| wire.and_then(|wire| wire.get("method_id"))),
                 default_method,
             );
+            let positional = extract_positional_names(
+                tool.get("x-positional")
+                    .or_else(|| tool.get("x-cli").and_then(|cli| cli.get("positional"))),
+            );
             let mut schema = MethodSchema {
                 component,
                 method,
                 fields: BTreeMap::new(),
                 response_fields: BTreeMap::new(),
+                positional,
             };
             for (pointer, dest) in [
                 ("/inputSchema/properties", &mut schema.fields),
@@ -259,6 +265,13 @@ impl TaggedSchema {
                 method.method.clone()
             };
 
+            let positional = extract_positional_names(
+                method
+                    .options
+                    .get("cli")
+                    .and_then(|cli| cli.get("positional"))
+                    .or_else(|| method.options.get("positional")),
+            );
             catalog.methods.insert(
                 key,
                 MethodSchema {
@@ -266,6 +279,7 @@ impl TaggedSchema {
                     method: method_id,
                     fields,
                     response_fields,
+                    positional,
                 },
             );
         }
@@ -286,6 +300,18 @@ impl TaggedSchema {
 
     pub fn method(&self, name: &str) -> Option<&MethodSchema> {
         self.methods.get(name)
+    }
+
+    fn resolve_method_schema(&self, method_name: &str) -> Option<&MethodSchema> {
+        if let Some(schema) = self.methods.get(method_name) {
+            return Some(schema);
+        }
+        let (component, method) = method_name.split_once('.')?;
+        if !method.contains('-') {
+            return None;
+        }
+        let normalized = format!("{component}.{}", method.replace('-', "_"));
+        self.methods.get(&normalized)
     }
 
     /// Resolve a numeric or textual record identity to its documented method
@@ -321,7 +347,7 @@ impl TaggedSchema {
     /// Parse `component.method name=value ...` into a tagged record.
     pub fn parse_text(&self, line: &str) -> Result<TaggedRecord> {
         let tokens = text_tokens(line)?;
-        self.parse_tokens(&tokens)
+        self.parse_tokens(&tokens, false)
     }
 
     /// Parse a method name and already shell-split arguments into a tagged record.
@@ -334,7 +360,7 @@ impl TaggedSchema {
         let mut tokens = Vec::with_capacity(arguments.len() + 1);
         tokens.push(method_name);
         tokens.extend(arguments.iter().map(String::as_str));
-        self.parse_tokens(&tokens)
+        self.parse_tokens(&tokens, true)
     }
 
     /// Build a record from a structured Rust/JSON request value.
@@ -415,11 +441,11 @@ impl TaggedSchema {
         Ok(record)
     }
 
-    fn parse_tokens(&self, tokens: &[&str]) -> Result<TaggedRecord> {
+    fn parse_tokens(&self, tokens: &[&str], allow_positional: bool) -> Result<TaggedRecord> {
         let (method_name, rest) = tokens
             .split_first()
             .ok_or_else(|| anyhow!("missing method"))?;
-        let schema = self.methods.get(*method_name);
+        let schema = self.resolve_method_schema(method_name);
         let (component, method) = schema
             .map(|schema| (schema.component.clone(), schema.method.clone()))
             .unwrap_or_else(|| {
@@ -434,66 +460,102 @@ impl TaggedSchema {
             method,
             ..Default::default()
         };
+        let slots = if allow_positional {
+            positional_slots(schema)
+        } else {
+            Vec::new()
+        };
+        let mut pos_idx = 0usize;
+        let mut after_double_dash = false;
         let mut i = 0;
         while i < rest.len() {
             let token = rest[i];
-            if token.starts_with('-') {
+            if !after_double_dash && token == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if !after_double_dash && token.starts_with('-') && token != "-" {
                 let option = token.trim_start_matches('-');
-                let (name, value) = if let Some(pair) = option.split_once('=') {
-                    pair
+                if let Some((name, value)) = option.split_once('=') {
+                    apply_named_field(&mut record, schema, name, value)?;
                 } else {
-                    i += 1;
-                    let next = rest
-                        .get(i)
-                        .copied()
-                        .ok_or_else(|| anyhow!("option {token} requires a value"))?;
-                    (option, next)
-                };
-                if name == "to" && !schema.is_some_and(|schema| schema.fields.contains_key("to")) {
-                    record.to = Some(text_value(value));
-                    i += 1;
-                    continue;
+                    let field = field_schema(schema, option);
+                    if is_bool_field(field) {
+                        let value = match rest.get(i + 1).copied() {
+                            Some(next @ ("true" | "false")) => {
+                                i += 1;
+                                next
+                            }
+                            _ => "true",
+                        };
+                        apply_named_field(&mut record, schema, option, value)?;
+                    } else if token.starts_with("--")
+                        && field.is_none()
+                        && let Some(negated) = option.strip_prefix("no-")
+                        && is_bool_field(field_schema(schema, negated))
+                    {
+                        apply_named_field(&mut record, schema, negated, "false")?;
+                    } else {
+                        i += 1;
+                        let next = rest
+                            .get(i)
+                            .copied()
+                            .ok_or_else(|| anyhow!("option {token} requires a value"))?;
+                        apply_named_field(&mut record, schema, option, next)?;
+                    }
                 }
-                if name == "timeout"
-                    && !schema.is_some_and(|schema| schema.fields.contains_key("timeout"))
-                {
-                    record.timeout = Some(
-                        value
-                            .parse()
-                            .map_err(|_| anyhow!("timeout is a number of milliseconds"))?,
-                    );
-                    i += 1;
-                    continue;
-                }
-                let key = field_key(schema, name);
-                record
-                    .env
-                    .insert(key, field_text_value(schema, name, value)?);
-            } else if let Some((name, value)) = token.split_once('=')
+                i += 1;
+                continue;
+            }
+            if !after_double_dash
+                && let Some((name, value)) = token.split_once('=')
                 && !name.is_empty()
             {
-                if name == "to" && !schema.is_some_and(|schema| schema.fields.contains_key("to")) {
-                    record.to = Some(text_value(value));
-                    i += 1;
-                    continue;
+                apply_named_field(&mut record, schema, name, value)?;
+                i += 1;
+                continue;
+            }
+            if !allow_positional || schema.is_none() {
+                bail!("argument {token:?} must be name=value");
+            }
+            let Some(slot_name) = slots.get(pos_idx) else {
+                bail!(
+                    "unexpected positional argument {token:?} for {method_name}; use name=value"
+                );
+            };
+            let slot_field = field_schema(schema, slot_name);
+            let key = field_key(schema, slot_name);
+            if let Some(field) = slot_field
+                && field.repeated
+                && field.nested.is_none()
+            {
+                let item =
+                    if slot_name == "args" && matches!(field.kind.as_deref(), None | Some("array"))
+                    {
+                        Value::String(token.to_owned())
+                    } else {
+                        scalar_text_value(field, token)?
+                    };
+                match record.env.get_mut(&key) {
+                    Some(Value::Array(items)) => items.push(item),
+                    Some(_) => bail!(
+                        "positional argument {token:?} conflicts with already-set field {slot_name:?}"
+                    ),
+                    None => {
+                        record.env.insert(key, Value::Array(vec![item]));
+                    }
                 }
-                if name == "timeout"
-                    && !schema.is_some_and(|schema| schema.fields.contains_key("timeout"))
-                {
-                    record.timeout = Some(
-                        value
-                            .parse()
-                            .map_err(|_| anyhow!("timeout is a number of milliseconds"))?,
+            } else {
+                if record.env.contains_key(&key) {
+                    bail!(
+                        "positional argument {token:?} conflicts with already-set field {slot_name:?}"
                     );
-                    i += 1;
-                    continue;
                 }
-                let key = field_key(schema, name);
                 record
                     .env
-                    .insert(key, field_text_value(schema, name, value)?);
-            } else {
-                bail!("argument {token:?} must be name=value");
+                    .insert(key, field_text_value(schema, slot_name, token)?);
+                pos_idx += 1;
             }
             i += 1;
         }
@@ -839,8 +901,14 @@ fn field_schema_from_property(
 
     if repeated {
         if let Some(items) = property.get("items").filter(|v| v.is_object()) {
-            if kind.is_none() {
-                kind = property_kind(items);
+            if kind.is_none() || kind.as_deref() == Some("array") {
+                if let Some(item_kind) = property_kind(items) {
+                    kind = Some(item_kind);
+                } else if items.get("type").and_then(Value::as_str) == Some("string") {
+                    kind = Some("string".to_owned());
+                } else if items.get("type").and_then(Value::as_str) == Some("boolean") {
+                    kind = Some("bool".to_owned());
+                }
             }
             if values.is_empty() {
                 values = property_enum_values(items);
@@ -893,6 +961,9 @@ fn field_schema_from_property(
 
     if kind.is_none() && !values.is_empty() {
         kind = Some("enum".to_owned());
+    }
+    if kind.is_none() && property.get("type").and_then(Value::as_str) == Some("boolean") {
+        kind = Some("bool".to_owned());
     }
 
     FieldSchema {
@@ -1041,14 +1112,103 @@ fn identity_matches(actual: &NameOrTag, wire: &NameOrTag, name: &str) -> bool {
     actual == wire || matches!(actual, NameOrTag::Name(actual_name) if actual_name == name)
 }
 
+fn extract_positional_names(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_bool_field(field: Option<&FieldSchema>) -> bool {
+    field.is_some_and(|f| {
+        !f.repeated
+            && f.map_key.is_none()
+            && matches!(f.kind.as_deref(), Some("bool" | "boolean"))
+    })
+}
+
+fn positional_slots(schema: Option<&MethodSchema>) -> Vec<String> {
+    let Some(method_schema) = schema else {
+        return Vec::new();
+    };
+    if !method_schema.positional.is_empty() {
+        return method_schema.positional.clone();
+    }
+    let mut tag1 = method_schema.fields.iter().filter(|(_, field)| {
+        field.tag == 1
+            && field.map_key.is_none()
+            && field.nested.is_none()
+            && !is_bool_field(Some(field))
+    });
+    let Some((first_name, _)) = tag1.next() else {
+        return Vec::new();
+    };
+    if tag1.next().is_some() {
+        return Vec::new();
+    }
+    let mut slots = vec![first_name.clone()];
+    if first_name != "args"
+        && method_schema
+            .fields
+            .get("args")
+            .is_some_and(|field| field.repeated && field.map_key.is_none() && field.nested.is_none())
+    {
+        slots.push("args".to_owned());
+    }
+    slots
+}
+
+fn apply_named_field(
+    record: &mut TaggedRecord,
+    schema: Option<&MethodSchema>,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    if name == "to" && !schema.is_some_and(|schema| schema.fields.contains_key("to")) {
+        record.to = Some(text_value(value));
+        return Ok(());
+    }
+    if name == "timeout" && !schema.is_some_and(|schema| schema.fields.contains_key("timeout")) {
+        record.timeout = Some(
+            value
+                .parse()
+                .map_err(|_| anyhow!("timeout is a number of milliseconds"))?,
+        );
+        return Ok(());
+    }
+    let key = field_key(schema, name);
+    record
+        .env
+        .insert(key, field_text_value(schema, name, value)?);
+    Ok(())
+}
+
 fn field_schema<'a>(schema: Option<&'a MethodSchema>, name: &str) -> Option<&'a FieldSchema> {
     schema.and_then(|schema| {
-        schema.fields.get(name).or_else(|| {
-            name.trim_start_matches('@')
-                .parse::<u32>()
-                .ok()
-                .and_then(|tag| schema.fields.values().find(|field| field.tag == tag))
-        })
+        schema
+            .fields
+            .get(name)
+            .or_else(|| {
+                name.contains('-')
+                    .then(|| name.replace('-', "_"))
+                    .and_then(|normalized| schema.fields.get(&normalized))
+            })
+            .or_else(|| {
+                name.trim_start_matches('@')
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|tag| schema.fields.values().find(|field| field.tag == tag))
+            })
     })
 }
 
@@ -1208,7 +1368,7 @@ fn scalar_text_value(field: &FieldSchema, value: &str) -> Result<Value> {
                 .unwrap_or_else(|| value.parse::<i64>())?,
         )),
         // A declared string stays text, whatever it looks like (`ssid=123`).
-        Some("string" | "text") => Ok(Value::String(value.to_owned())),
+        Some("string" | "text" | "string[]") => Ok(Value::String(value.to_owned())),
         Some("mac") => Ok(Value::String(value.to_ascii_lowercase())),
         Some("hex") => Ok(Value::String(format!(
             "hex:{}",
@@ -2544,5 +2704,191 @@ mod tests {
         let projected = schema.to_jsonl_response(&rec, &resp);
         assert_eq!(projected["result"]["dcid"], serde_json::json!("hex:21"));
         assert_eq!(projected["result"]["reused"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn positional_args_and_bare_booleans_bind_from_schema() {
+        let catalog = TaggedCatalog::from_tools_json(&json!([
+            {
+                "name": "mesh-init.stop",
+                "x-component-index": 3,
+                "x-method-index": 3,
+                "inputSchema": {"properties": {
+                    "name": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"},
+                    "signal": {"type": "integer", "x-protobuf-index": 2, "x-protobuf-type": "i32"}
+                }}
+            },
+            {
+                "name": "mesh-init.start",
+                "x-component-index": 3,
+                "x-method-index": 2,
+                "inputSchema": {"properties": {
+                    "name": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"},
+                    "args": {"type": "array", "x-protobuf-index": 2, "x-protobuf-type": "string[]"}
+                }}
+            },
+            {
+                "name": "mesh-init.pivot",
+                "x-component-index": 3,
+                "x-method-index": 14,
+                "inputSchema": {"properties": {
+                    "name": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"},
+                    "args": {"type": "array", "x-protobuf-index": 2, "x-protobuf-type": "array"}
+                }}
+            },
+            {
+                "name": "mesh-init.register_namespace",
+                "x-component-index": 3,
+                "x-method-index": 17,
+                "inputSchema": {"properties": {
+                    "name": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"},
+                    "kind": {"type": "string", "x-protobuf-index": 2, "x-protobuf-type": "string"},
+                    "target_pid": {"type": "integer", "x-protobuf-index": 3, "x-protobuf-type": "u32"}
+                }}
+            },
+            {
+                "name": "disc.publish",
+                "x-component-index": 6,
+                "x-method-index": 5,
+                "x-positional": ["target", "mode"],
+                "inputSchema": {"properties": {
+                    "refresh": {"type": "boolean", "x-protobuf-index": 1},
+                    "target": {"type": "string", "x-protobuf-index": 2, "x-protobuf-type": "string"},
+                    "mode": {"type": "string", "x-protobuf-index": 3, "x-protobuf-type": "string"}
+                }}
+            }
+        ]))
+        .unwrap();
+
+        let stop = catalog
+            .parse_argv("mesh-init.stop", &["example".into()])
+            .unwrap();
+        assert_eq!(stop.env.get(&NameOrTag::Tag(1)), Some(&json!("example")));
+
+        let stop_sig = catalog
+            .parse_argv("mesh-init.stop", &["example".into(), "--signal".into(), "15".into()])
+            .unwrap();
+        assert_eq!(stop_sig.env.get(&NameOrTag::Tag(1)), Some(&json!("example")));
+        assert_eq!(stop_sig.env.get(&NameOrTag::Tag(2)), Some(&json!(15)));
+
+        // Extra positional arg and conflicting positional+named arg are rejected.
+        assert!(
+            catalog
+                .parse_argv("mesh-init.stop", &["example".into(), "extra".into()])
+                .is_err()
+        );
+        assert!(
+            catalog
+                .parse_argv("mesh-init.stop", &["name=example".into(), "other".into()])
+                .is_err()
+        );
+
+        // `mesh-init.start` binds `name` + trailing variadic `args` after `--`.
+        let start = catalog
+            .parse_argv(
+                "mesh-init.start",
+                &["demo".into(), "--".into(), "--port".into(), "8080".into()],
+            )
+            .unwrap();
+        assert_eq!(start.env.get(&NameOrTag::Tag(1)), Some(&json!("demo")));
+        assert_eq!(
+            start.env.get(&NameOrTag::Tag(2)),
+            Some(&json!(["--port", "8080"]))
+        );
+
+        // Untyped `args` array (matching `mesh-init` tools.json) keeps numeric tokens as strings.
+        let pivot = catalog
+            .parse_argv(
+                "mesh-init.pivot",
+                &["demo".into(), "--".into(), "--port".into(), "8080".into()],
+            )
+            .unwrap();
+        assert_eq!(pivot.env.get(&NameOrTag::Tag(1)), Some(&json!("demo")));
+        assert_eq!(
+            pivot.env.get(&NameOrTag::Tag(2)),
+            Some(&json!(["--port", "8080"]))
+        );
+
+        // Bare `--flag`, `--no-flag`, `--flag true`, `--flag false`, `--flag=false`, and explicit `x-positional`.
+        let pub_bare = catalog
+            .parse_argv("disc.publish", &["--refresh".into(), "lora1".into(), "fast".into()])
+            .unwrap();
+        assert_eq!(pub_bare.env.get(&NameOrTag::Tag(1)), Some(&json!(true)));
+        assert_eq!(pub_bare.env.get(&NameOrTag::Tag(2)), Some(&json!("lora1")));
+        assert_eq!(pub_bare.env.get(&NameOrTag::Tag(3)), Some(&json!("fast")));
+
+        let pub_neg = catalog
+            .parse_argv("disc.publish", &["--no-refresh".into(), "lora1".into()])
+            .unwrap();
+        assert_eq!(pub_neg.env.get(&NameOrTag::Tag(1)), Some(&json!(false)));
+
+        let pub_explicit = catalog
+            .parse_argv("disc.publish", &["--refresh".into(), "false".into(), "lora1".into()])
+            .unwrap();
+        assert_eq!(
+            pub_explicit.env.get(&NameOrTag::Tag(1)),
+            Some(&json!(false))
+        );
+        assert_eq!(pub_explicit.env.get(&NameOrTag::Tag(2)), Some(&json!("lora1")));
+
+        let pub_eq = catalog
+            .parse_argv("disc.publish", &["--refresh=false".into()])
+            .unwrap();
+        assert_eq!(pub_eq.env.get(&NameOrTag::Tag(1)), Some(&json!(false)));
+
+        // Hyphen-normalized method and field names.
+        let ns = catalog
+            .parse_argv(
+                "mesh-init.register-namespace",
+                &["app1".into(), "--kind=net".into(), "--target-pid".into(), "4242".into()],
+            )
+            .unwrap();
+        assert_eq!(ns.component, NameOrTag::Tag(3));
+        assert_eq!(ns.method, NameOrTag::Tag(17));
+        assert_eq!(ns.env.get(&NameOrTag::Tag(1)), Some(&json!("app1")));
+        assert_eq!(ns.env.get(&NameOrTag::Tag(2)), Some(&json!("net")));
+        assert_eq!(ns.env.get(&NameOrTag::Tag(3)), Some(&json!(4242)));
+
+        // SchemaDoc `options.cli.positional` also populates positional slots.
+        use crate::api_schema::{ComponentDef, FieldDef, MethodDef, SCHEMA_FORMAT, SchemaDoc, ShapeDef};
+        let doc = SchemaDoc {
+            format: SCHEMA_FORMAT.to_owned(),
+            components: vec![ComponentDef {
+                name: "demo".to_owned(),
+                index: Some(9),
+                ..Default::default()
+            }],
+            methods: vec![MethodDef {
+                name: "demo.ping".to_owned(),
+                component: "demo".to_owned(),
+                method: "ping".to_owned(),
+                index: Some(4),
+                visibility: "public".to_owned(),
+                request: ShapeDef {
+                    fields: vec![FieldDef {
+                        tag: 3,
+                        name: "peer".to_owned(),
+                        field_type: "string".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                options: [(
+                    "cli".to_owned(),
+                    json!({"positional": ["peer"]}),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let doc_catalog = TaggedCatalog::from_schema_doc(&doc);
+        let ping = doc_catalog
+            .parse_argv("demo.ping", &["host6".into()])
+            .unwrap();
+        assert_eq!(ping.component, NameOrTag::Tag(9));
+        assert_eq!(ping.method, NameOrTag::Tag(4));
+        assert_eq!(ping.env.get(&NameOrTag::Tag(3)), Some(&json!("host6")));
     }
 }

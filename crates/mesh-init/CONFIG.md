@@ -90,8 +90,14 @@ Systemd-compatible fields:
 - `Group` (string): group name or numeric GID string. Names are resolved with the group database. When omitted, a named `User` uses its primary passwd GID.
 - `RootDirectory` (string, optional): absolute operator-prepared application
   root; missing optional mount subdirs (`home`, `proc`, `sys`, `dev`, `nix`,
-  `z`, `z/composefs`) are skipped without overlay, created in the merged
-  upper with `RootOverlay`.
+  `tmp`, `var/tmp`, `run`, `z`, `z/composefs`) are skipped without overlay,
+  created in the merged upper with `RootOverlay`. When `home` is mounted as
+  `tmpfs`, `$APP_HOME` is bind-mounted at `/home/<service>`.
+  When `/nix/store` already exists inside `RootDirectory`, host `/nix` is not
+  over-mounted so the image's own verified Nix store is preserved. `/tmp`,
+  `/var/tmp`, `/run`, and private `/dev/shm` inside `RootDirectory` receive
+  volatile `tmpfs` mounts, and non-root services receive `/run/user/<uid>` with
+  `XDG_RUNTIME_DIR=/run/user/<uid>` automatically when `/run` is present.
 - `RootOverlay` (bool, optional, default `false`): overlay `RootDirectory`
   with a per-app writable upper at `$APP_HOME/rootfs/rw`; concurrent sessions
   share the same upper (writes visible across sessions).
@@ -194,6 +200,11 @@ Systemd-compatible fields:
   overlays them with mode-0755 tmpfs mounts. Missing paths are skipped.
 - `ReadWritePaths`, `ReadOnlyPaths`, `InaccessiblePaths` (string or string
   list): path-based mount protections. Paths must be absolute.
+- `BindPaths`, `BindReadOnlyPaths` (string or string list): bind mounts applied
+  inside the private mount namespace (`[-]/abs/src[:/abs/dst]`, prefix `-` skips
+  missing sources; omitting `:/abs/dst` mounts at the same path). Inside
+  `RootDirectory`, destinations are resolved inside the chroot and applied before
+  `chroot` (and also work without `RootDirectory`, e.g. binding `/mnt/app/nix:/nix`).
 - `CapabilityBoundingSet`, `AmbientCapabilities` (string or string list):
   common Linux capability names. Supported names are `CAP_CHOWN`,
   `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_KILL`, `CAP_SETGID`, `CAP_SETUID`,
@@ -258,7 +269,15 @@ watchdog ping, and `FDSTORE=1` as sockets to hand back on restart.
 
 mesh-init extension fields:
 
-- `MeshActivationMode` (string): `stdio` or `hybrid`. `stdio` passes accepted
+- `MeshActivationMode = "managed"`: one `Accept=true` Unix stream and
+  `Restart="no"`. After peer checks, the client reads one admission byte
+  before sending its request: 0 proceed, 1 memory pressure or reservation
+  refused, 2 instance limit. EOF is a failure. After 0 the configured
+  executable handles the connection on stdio and confirms startup itself.
+  Each invocation uses a tracked `NAME@N` service and its own cgroup.
+  Stopped slots are reusable. `MESH_INIT_MAX_ACTIVATION_CHILDREN` bounds
+  slots per template (default 64). No per-instance notify socket is created.
+- Other `MeshActivationMode` values: `stdio` or `hybrid`. `stdio` passes accepted
   sockets as stdin/stdout/stderr. `hybrid` forwards accepted sockets to the
   service JSONL Unix socket.
 - `MeshActivationSocket` (string): Unix socket path used by `hybrid` activation.

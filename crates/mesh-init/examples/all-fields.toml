@@ -252,6 +252,11 @@ ReadWritePaths = ["/tmp"]
 ReadOnlyPaths = ["/etc"]
 
 # Applies to: filesystem sandboxing configuration.
+# Bind-mounts host paths read-write or read-only (`[-]/abs/src[:/abs/dst]`).
+BindPaths = ["/run/mesh"]
+BindReadOnlyPaths = ["-/etc/passwd:/etc/passwd"]
+
+# Applies to: filesystem sandboxing configuration.
 # Hides absolute paths with an inaccessible mount. Directory paths use an empty
 # mode-000 tmpfs; file paths are masked with /dev/null.
 InaccessiblePaths = ["/root"]
@@ -272,7 +277,8 @@ AmbientCapabilities = ["CAP_NET_BIND_SERVICE"]
 
 # Applies to: Accept=true socket activation.
 # stdio passes accepted sockets as stdin/stdout/stderr; hybrid forwards accepted
-# fds to the service JSONL socket with SCM_RIGHTS.
+# fds to the service JSONL socket with SCM_RIGHTS. managed admits and tracks
+# each instance separately (one Unix stream, Restart=no, admission byte).
 MeshActivationMode = "hybrid"
 
 # Applies to: Accept=true hybrid socket activation.
@@ -565,3 +571,14 @@ rules = [
 # Bounded AST depth and node caps.
 max_depth = 16
 max_nodes = 256
+
+[[EventHandler]]
+# Applies to: mesh-init event dispatcher (net.event, device.event, service.exit, event).
+name = "reconcile-wlan"
+event = "net.event"
+match = { action = "new_link", ifname = "wlan*" }
+do = "call"
+service = "all-fields"
+method = "net.reconcile"
+cooldown_ms = 2000
+once = false

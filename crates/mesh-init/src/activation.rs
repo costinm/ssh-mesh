@@ -76,6 +76,65 @@ fn activation_semaphore() -> Arc<Semaphore> {
         .clone()
 }
 
+// Each managed template has one sequential accept loop. Reuse stopped slots
+// so repeated short-lived invocations do not grow the service table forever.
+async fn start_managed(daemon: &Daemon, mut config: AppConfig, fd: OwnedFd) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut client = StdUnixStream::from(fd);
+    client.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
+    if daemon
+        .resource_manager
+        .as_ref()
+        .is_some_and(|rm| !rm.can_start(&config))
+    {
+        client.write_all(&[1])?;
+        return Ok(());
+    }
+    let slot = {
+        let services = daemon.services.lock();
+        let configs = daemon.configs.lock();
+        (1..=max_activation_children())
+            .map(|i| format!("{}@{i}", config.name))
+            .find(|name| {
+                if configs.contains_key(name) {
+                    return false;
+                }
+                let Ok(path) = crate::cgroup::cgroup_path_for(name) else {
+                    return false;
+                };
+                // Never adopt an unknown scope after a supervisor restart.
+                let Some(p) = services.get(name) else {
+                    return matches!(std::path::Path::new(&path).try_exists(), Ok(false));
+                };
+                p.config.activation_mode == ServiceActivationMode::Managed
+                    && p.state == crate::states::ServiceState::Stopped
+                    && p.pid.is_none() && p.network_pid.is_none()
+                    // A descendant may have outlived its parent. rmdir only
+                    // succeeds after the entire scope is empty.
+                    && crate::cgroup::remove_cgroup(&path).is_ok()
+            })
+    };
+    let Some(name) = slot else {
+        client.write_all(&[2])?;
+        return Ok(());
+    };
+    config.name = name;
+    config.activation.clear();
+    config.env.insert("NOTIFY_SOCKET".into(), "none".into());
+    // Admission only. The application protocol acknowledges actual startup.
+    client.write_all(&[0])?;
+    client.set_write_timeout(None)?;
+    daemon
+        .start_service_with_config_triggered(
+            config,
+            Some(ActivationFd::Stdio(client.into())),
+            unsafe { libc::geteuid() },
+            "activation",
+        )
+        .await?;
+    Ok(())
+}
+
 /// Register one listener for a service in the daemon-held registry.
 ///
 /// Listeners arrive from activations and from FDSTORE notifications; both
@@ -1343,8 +1402,14 @@ async fn handle_listener(
         } else {
             // Accept=true: accept and pass the client fd in inetd style.
             let raw_fd = async_fd.get_ref().as_raw_fd();
-            let client_fd =
-                unsafe { libc::accept(raw_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            let client_fd = unsafe {
+                libc::accept4(
+                    raw_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
 
             if client_fd < 0 {
                 let err = std::io::Error::last_os_error();
@@ -1400,6 +1465,12 @@ async fn handle_listener(
                     }
                 }
 
+                if config.activation_mode == ServiceActivationMode::Managed {
+                    if let Err(error) = start_managed(&daemon, config, client_owned).await {
+                        error!(service = %service_name, %error, "managed_activation_failed");
+                    }
+                    continue;
+                }
                 if config.activation_mode == ServiceActivationMode::Hybrid {
                     let activation_socket = activation_socket_for_service(&config, &service_name);
                     if let Err(e) = forward_accepted_fd(
@@ -1458,7 +1529,9 @@ async fn handle_listener(
                             tracked.lock().insert(pid);
                         }
                         register_inetd_permit(pid, permit);
-                        daemon.fire_post_start_hook(&service_name, pid, "activation").await;
+                        daemon
+                            .fire_post_start_hook(&service_name, pid, "activation")
+                            .await;
                     }
                     Err(e) => {
                         error!(

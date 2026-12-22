@@ -389,3 +389,35 @@ accepted events are also dispatched through `event` CEL triggers with `name`,
 Returns `name`, `source`, `verdict` (`"continue"`, `"accept"`, or `"deny"`),
 `chains_evaluated`, `outputs`, `mutations`, `device_dispatched` (`bool`), and
 `net_dispatched` (`bool`).
+
+## 29. `handler` — Register, unregister, or list kernel and service event handlers
+
+Registers or removes event-driven reactions to `mesh-init`'s `net.event`
+(`NETLINK_ROUTE`), `device.event` (`NETLINK_KOBJECT_UEVENT`), `service.exit`,
+and custom `event` notifications. Root (`0`) and `system` (`1000`) may manage
+handlers for any service; non-privileged peers may register, unregister, and
+list only handlers targeting services owned by their UID.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `action` | `string` | Operation: `register`, `unregister`, or `list` (default `list`). |
+| 2 | `name` | `string` | Handler identifier (`unregister` target or unique registration name). |
+| 3 | `event` | `string` | Event name (`net.event`, `device.event`, `service.exit`, or custom `event`). |
+| 4 | `match` | `object` | Key/glob filters matched against event fields (for example `{"ifname":"wlan*","action":"new_link"}`). |
+| 5 | `do` | `string` | Reaction: `call` (service UDS RPC), `start`, `restart`, `stop`, or `unfreeze`. |
+| 6 | `service` | `string` | Target managed service name. |
+| 7 | `call_method` | `string` | Target `<component>.<method>` for `do=call`. |
+| 8 | `params` | `object` | Optional RPC parameters for `do=call`. |
+| 9 | `pass_event` | `bool` | Pass matched event fields to `start` (`MESH_EVENT_*` env) or `call` (`event` param). |
+| 10 | `cooldown_ms` | `u64` | Minimum interval between firings in milliseconds (default `1000`). |
+| 11 | `once` | `bool` | Disarm or unregister the handler after firing once. |
+
+### Response (JSON object; untagged)
+
+- `list`: returns `handlers`, an array of active declarative and dynamic
+  handler descriptors.
+- `register`: returns `registered` (`true`), `name`, `event`, `do`, and
+  `service`.
+- `unregister`: returns `unregistered` (`bool`) and `name`.

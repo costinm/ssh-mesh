@@ -76,6 +76,8 @@ impl JobConfig {
                 protect_home: self.protect_home.clone(),
                 read_write_paths: self.read_write_paths.clone(),
                 read_only_paths: self.read_only_paths.clone(),
+                bind_paths: self.bind_paths.clone(),
+                bind_read_only_paths: self.bind_read_only_paths.clone(),
                 inaccessible_paths: self.inaccessible_paths.clone(),
                 capability_bounding_set: self.capability_bounding_set.clone(),
                 ambient_capabilities: self.ambient_capabilities.clone(),
@@ -115,6 +117,7 @@ impl JobConfig {
                 .map(|a| a.impersonation.clone())
                 .unwrap_or_default(),
             triggers: Vec::new(),
+            event_handlers: Vec::new(),
         };
 
         let content = toml::to_string_pretty(&file)?;

@@ -59,7 +59,11 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {
     if config.tty_path.is_some() && unsafe { libc::geteuid() } == 0 {
         crate::console_tty::validate_source_path(path, &content)?;
     }
-    if config.root_directory.is_some() && unsafe { libc::geteuid() } == 0 {
+    if (config.root_directory.is_some()
+        || !config.bind_paths.is_empty()
+        || !config.bind_read_only_paths.is_empty())
+        && unsafe { libc::geteuid() } == 0
+    {
         // App-writable manifests cannot authorize privileged host mounts.
         // Root policy belongs in an operator-owned config directory.
         let canonical = std::fs::canonicalize(path)?;
@@ -67,7 +71,7 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {
             let metadata = std::fs::metadata(ancestor)?;
             if !matches!(metadata.uid(), 0 | 1000) || metadata.mode() & 0o022 != 0 {
                 return Err(ConfigError::Invalid(format!(
-                    "RootDirectory requires operator-owned, non-group/world-writable config and ancestors: {}",
+                    "RootDirectory/BindPaths require operator-owned, non-group/world-writable config and ancestors: {}",
                     ancestor.display()
                 )));
             }
@@ -353,15 +357,19 @@ pub(crate) fn strip_untrusted_triggers(
     config_dirs: &[ConfigDirEntry],
     reason: &str,
 ) {
-    if !cfg.triggers.is_empty() && !manifest_triggers_trusted(cfg, config_dirs) {
+    if (!cfg.triggers.is_empty() || !cfg.event_handlers.is_empty())
+        && !manifest_triggers_trusted(cfg, config_dirs)
+    {
         warn!(
             service = %cfg.name,
             source = cfg.source_path.as_deref().unwrap_or("<none>"),
-            count = cfg.triggers.len(),
+            triggers = cfg.triggers.len(),
+            event_handlers = cfg.event_handlers.len(),
             reason,
             "untrusted_manifest_triggers_stripped"
         );
         cfg.triggers.clear();
+        cfg.event_handlers.clear();
     }
 }
 
@@ -898,11 +906,9 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsString;
-    use std::sync::{Mutex, OnceLock};
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    fn env_lock() -> &'static std::sync::Mutex<()> {
+        crate::env_lock()
     }
 
     fn env_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<OsString> + 'a {
@@ -1356,6 +1362,31 @@ to = "*"
         assert_eq!(auth.peers[1].delegate.as_deref(), Some("*.mesh.local"));
         assert_eq!(auth.impersonation.len(), 1);
         assert!(auth.can_impersonate("root@example.m", "root@host3-vm.example.m"));
+    }
+
+    #[test]
+    fn managed_requires_single_accepted_unix_socket_without_restart() {
+        let unit = r#"
+[Service]
+ExecStart = "/bin/true"
+MeshActivationMode = "managed"
+Restart = "no"
+[Socket]
+Accept = true
+ListenStream = "/run/mesh/app.sock"
+"#;
+        assert_eq!(
+            parse_service(unit, Some("app")).unwrap().activation_mode,
+            ServiceActivationMode::Managed
+        );
+        for invalid in [
+            unit.replace("true\nListen", "false\nListen"),
+            unit.replace("\"no\"", "\"always\""),
+            unit.replace("/run/mesh/app.sock", "127.0.0.1:1234"),
+            unit.split("[Socket]").next().unwrap().to_owned(),
+        ] {
+            assert!(parse_service(&invalid, Some("app")).is_err(), "{invalid}");
+        }
     }
 
     #[test]

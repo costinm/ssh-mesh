@@ -125,6 +125,7 @@ struct SandboxPlan {
     protect_home: Option<ProtectHomeMode>,
     read_write_paths: Vec<CString>,
     read_only_paths: Vec<CString>,
+    bind_mounts: Vec<root::BindMount>,
     inaccessible_paths: Vec<(CString, MaskKind)>,
     bounding_caps: Option<Vec<i32>>,
     ambient_caps: Vec<i32>,
@@ -139,6 +140,7 @@ impl SandboxPlan {
             || self.protect_home.is_some()
             || !self.read_write_paths.is_empty()
             || !self.read_only_paths.is_empty()
+            || !self.bind_mounts.is_empty()
             || !self.inaccessible_paths.is_empty()
     }
 
@@ -302,8 +304,15 @@ fn build_sandbox_plan(config: &AppConfig) -> Result<SandboxPlan, ProcessError> {
         }
     }
 
+    let root_plan = root::RootPlan::build(config)?;
+    let bind_mounts = if root_plan.is_some() {
+        Vec::new()
+    } else {
+        root::parse_bind_mounts(&config.bind_paths, &config.bind_read_only_paths)?
+    };
+
     Ok(SandboxPlan {
-        root: root::RootPlan::build(config)?,
+        root: root_plan,
         private_tmp: config.private_tmp,
         private_devices: config.private_devices,
         private_network: config.private_network,
@@ -312,6 +321,7 @@ fn build_sandbox_plan(config: &AppConfig) -> Result<SandboxPlan, ProcessError> {
         protect_home,
         read_write_paths: path_list_to_cstrings(&config.read_write_paths, "ReadWritePaths")?,
         read_only_paths: path_list_to_cstrings(&config.read_only_paths, "ReadOnlyPaths")?,
+        bind_mounts,
         inaccessible_paths: inaccessible_paths(
             &config.inaccessible_paths,
             config.root_directory.as_deref(),
@@ -697,6 +707,9 @@ unsafe fn apply_sandbox_before_identity(plan: &SandboxPlan) -> std::io::Result<(
                 root.enter()?;
             } else {
                 apply_default_read_only_host_mounts()?;
+                for bind in &plan.bind_mounts {
+                    root::apply_bind_mount(None, bind)?;
+                }
             }
         }
         if plan.private_tmp {
@@ -1118,7 +1131,31 @@ pub fn spawn_process(
         "spawning_service"
     );
 
-    prepare_service_directories(config)?;
+    let managed = config.activation_mode == crate::config::ServiceActivationMode::Managed
+        && matches!(&passed_fd, Some(ActivationFd::Stdio(_)));
+    if config.activation_mode == crate::config::ServiceActivationMode::Managed && !managed {
+        return Err(ProcessError::SpawnFailed(
+            "managed activation requires a client socket".into(),
+        ));
+    }
+    // A transient instance uses the configured user's existing home. Never
+    // create/chown /home/NAME@N or an IPC directory for a reusable slot.
+    if !managed {
+        prepare_service_directories(config)?;
+    }
+    let require_scope = managed && unsafe { libc::geteuid() } == 0;
+    let scope = if require_scope {
+        if cgroup_path == "/sys/fs/cgroup" {
+            return Err(ProcessError::SpawnFailed("missing managed cgroup".into()));
+        }
+        Some(
+            OpenOptions::new()
+                .write(true)
+                .open(Path::new(cgroup_path).join("cgroup.procs"))?,
+        )
+    } else {
+        None
+    };
 
     let mut cmd = std::process::Command::new(&config.command);
     cmd.args(&config.args);
@@ -1131,17 +1168,27 @@ pub fn spawn_process(
         cmd.current_dir(config.working_directory.as_deref().unwrap_or(&home));
     }
 
+    if managed {
+        cmd.env_clear();
+        // User-mode services share their supervisor's login runtime. Root
+        // services get the target UID's runtime from user_runtime::configure.
+        if !require_scope && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            cmd.env("XDG_RUNTIME_DIR", runtime);
+        }
+    }
     apply_config_environment(&mut cmd, config);
     // Every service receives its own mutable home by default. A config may
     // deliberately override HOME in [Environment] for an exceptional layout.
-    cmd.env(
-        "HOME",
-        if config.root_directory.is_some() {
-            format!("/home/{}", config.name)
-        } else {
-            home.clone()
-        },
-    );
+    if !config.env.contains_key("HOME") {
+        cmd.env(
+            "HOME",
+            if config.root_directory.is_some() {
+                format!("/home/{}", config.name)
+            } else {
+                home.clone()
+            },
+        );
+    }
     cmd.env(
         "PATH",
         config
@@ -1191,6 +1238,15 @@ pub fn spawn_process(
 
         unsafe {
             cmd.pre_exec(move || {
+                // Attach before exec so even the first fork inherits the limits.
+                if let Some(scope) = &scope
+                    && libc::write(scope.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if managed && libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 // Command has already wired fd 0/1/2 to the TTY. Acquire it
                 // before entering the sandbox or dropping user/group IDs.
                 if let Some(claim) = tty_claim {
@@ -1387,7 +1443,7 @@ pub fn spawn_process(
     info!(service = %config.name, pid, "service_spawned");
 
     // Move into cgroup
-    if let Err(e) = crate::cgroup::move_to_cgroup(pid, cgroup_path) {
+    if !require_scope && let Err(e) = crate::cgroup::move_to_cgroup(pid, cgroup_path) {
         warn!(pid, cgroup = %cgroup_path, error = %e, "move_to_cgroup_failed");
     }
 
@@ -1956,6 +2012,24 @@ mod tests {
             &vec![CAP_NET_BIND_SERVICE, CAP_SETPCAP]
         );
         assert_eq!(plan.ambient_caps, vec![CAP_NET_BIND_SERVICE]);
+    }
+
+    #[test]
+    fn bind_paths_parsing_validation_and_namespace_trigger() {
+        let mut config = test_config("bind-plan");
+        config.bind_read_only_paths = vec!["/etc/passwd:/etc/passwd".into()];
+        config.bind_paths = vec!["-/dev/dri".into()];
+        let plan = build_sandbox_plan(&config).unwrap();
+        assert!(plan.needs_mount_namespace());
+        assert_eq!(plan.bind_mounts.len(), 2);
+        assert!(!plan.bind_mounts[0].readonly);
+        assert!(plan.bind_mounts[0].ignore_missing);
+        assert!(plan.bind_mounts[1].readonly);
+        assert!(!plan.bind_mounts[1].ignore_missing);
+
+        let mut bad = test_config("bad-bind");
+        bad.bind_paths = vec!["relative/path".into()];
+        assert!(build_sandbox_plan(&bad).is_err());
     }
 
     #[test]

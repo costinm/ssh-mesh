@@ -217,7 +217,7 @@ impl ResourceManager {
         if new_low > 0 {
             let committed = self.committed_memory_low();
             let available = read_available_memory().unwrap_or(u64::MAX);
-            let total_needed = committed + new_low;
+            let total_needed = committed.saturating_add(new_low);
 
             if total_needed > available {
                 warn!(
@@ -244,15 +244,20 @@ impl ResourceManager {
         true
     }
 
-    /// Sum of `memory_low` reservations for all currently running services.
+    /// Frozen scopes retain their memory protection until stopped.
     pub fn committed_memory_low(&self) -> u64 {
         use crate::protocol::ServiceState;
         let services = self.services.lock();
         services
             .values()
-            .filter(|p| p.protocol_state() == ServiceState::Running)
+            .filter(|p| {
+                matches!(
+                    p.protocol_state(),
+                    ServiceState::Running | ServiceState::Frozen
+                )
+            })
             .map(|p| p.config.resources.memory_low.unwrap_or(0))
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -345,6 +350,10 @@ Cached:         32937264 kB
 
         assert_eq!(rm.committed_memory_low(), 256 * 1024 * 1024);
 
+        services.lock().get_mut("svc1").unwrap().state = crate::states::ServiceState::Frozen {
+            reason: crate::states::FreezeReason::Idle,
+            since: std::time::Instant::now(),
+        };
         // A stopped service should not count
         let cfg2 = AppConfig {
             name: "svc2".to_string(),

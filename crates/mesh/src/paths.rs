@@ -370,7 +370,10 @@ pub fn stream_is_connectable(_path: &std::path::Path) -> bool {
 
 /// True when `path` is a socket (`.fval` seqpacket or stream) a client can connect to right now.
 fn socket_is_connectable(path: &std::path::Path) -> bool {
-    if path.extension().and_then(|ext| ext.to_str()) == Some("cbor") {
+    if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("fval" | "cbor")
+    ) {
         seqpacket_is_connectable(path)
     } else {
         stream_is_connectable(path) || seqpacket_is_connectable(path)
@@ -585,5 +588,23 @@ mod tests {
             select_connectable_socket(vec![missing], fallback_path.clone()),
             fallback_path
         );
+    }
+
+    #[test]
+    fn socket_is_connectable_distinguishes_fval_seqpacket_from_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_fval = dir.path().join("stream.sock.fval");
+        let _stream_listener = std::os::unix::net::UnixListener::bind(&fake_fval).unwrap();
+        assert!(!socket_is_connectable(&fake_fval));
+
+        let real_fval = dir.path().join("real.sock.fval");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _seq_listener = rt.block_on(async {
+            crate::seqpacket::UnixSeqpacketListener::bind(&real_fval).unwrap()
+        });
+        assert!(socket_is_connectable(&real_fval));
     }
 }

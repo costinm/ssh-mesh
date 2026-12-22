@@ -23,6 +23,15 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, timeout};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Json,
+    Raw,
+    Text,
+    Tsv,
+}
+
 #[derive(Clone, Parser, Debug)]
 #[command(name = "mesh", about = "Generic mesh and SSH-compatible client")]
 struct Cli {
@@ -51,6 +60,9 @@ struct Cli {
     /// Environment `MESH_DEST_FORMAT` supplies the same default.
     #[arg(long, value_parser = ["auto", "fval", "cbor", "json-rpc", "jsonl", "text"])]
     rpc_format: Option<String>,
+    /// Output format for RPC responses.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
     /// Read streaming responses continuously until EOF or timeout.
     #[arg(long)]
     stream: bool,
@@ -175,6 +187,30 @@ fn print_local_help(destination: &str, command: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn print_local_components_help() -> Result<()> {
+    let components = service_catalog_resolver().list_components();
+    let mut stdout = std::io::stdout().lock();
+    if components.is_empty() {
+        if let Err(error) = writeln!(
+            stdout,
+            "No installed component schemas found in MESH_SCHEMA_DIR, $HOME/var/schemas, or /var/schemas."
+        ) && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+    for component in components {
+        if let Err(error) = writeln!(stdout, "{component}") {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -191,6 +227,150 @@ fn record_json(
         Some(catalog) => catalog.to_jsonl_response(request, response),
         None => to_json(response, None),
     }
+}
+
+fn format_error_value(err: &Value) -> String {
+    if let Some(msg) = err.get("message").and_then(Value::as_str) {
+        return msg.to_owned();
+    }
+    if let Some(msg) = err.get("error").and_then(Value::as_str) {
+        return msg.to_owned();
+    }
+    if let Some(msg) = err.as_str() {
+        return msg.to_owned();
+    }
+    err.to_string()
+}
+
+fn extract_rpc_value(envelope: &Value) -> Result<Value> {
+    if let Some(error) = envelope.get("error").filter(|v| !v.is_null()) {
+        anyhow::bail!("{}", format_error_value(error));
+    }
+    let payload = envelope
+        .get("result")
+        .cloned()
+        .unwrap_or_else(|| envelope.clone());
+    if let Some(success) = payload.get("success").and_then(Value::as_bool) {
+        if !success {
+            let msg = payload
+                .get("error")
+                .or_else(|| payload.get("message"))
+                .map(format_error_value)
+                .unwrap_or_else(|| "RPC failed".to_owned());
+            anyhow::bail!("{msg}");
+        }
+        if let Some(data) = payload.get("data") {
+            return Ok(data.clone());
+        }
+    }
+    Ok(payload)
+}
+
+fn escape_tsv(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn flatten_tsv(value: &Value, path: &str, out: &mut String) {
+    match value {
+        Value::Object(values) if values.is_empty() => {
+            out.push_str("value\t");
+            out.push_str(path);
+            out.push_str("\t{}\n");
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                let path = if path.is_empty() {
+                    key.to_owned()
+                } else {
+                    format!("{path}.{key}")
+                };
+                flatten_tsv(value, &path, out);
+            }
+        }
+        Value::Array(values) if values.is_empty() => {
+            out.push_str("value\t");
+            out.push_str(path);
+            out.push_str("\t[]\n");
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                flatten_tsv(value, &format!("{path}[{index}]"), out);
+            }
+        }
+        value => {
+            out.push_str("value\t");
+            out.push_str(path);
+            out.push('\t');
+            let rendered = match value {
+                Value::String(value) => value.clone(),
+                value => value.to_string(),
+            };
+            out.push_str(&escape_tsv(&rendered));
+            out.push('\n');
+        }
+    }
+}
+
+fn format_tsv(value: &Value) -> String {
+    let mut out = String::from("kind\tpath\tvalue\n");
+    flatten_tsv(value, "", &mut out);
+    out
+}
+
+fn emit_rpc_envelope_to(envelope: &Value, format: OutputFormat, to_stderr: bool) -> Result<()> {
+    let write_output = |text: &str, newline: bool| -> Result<()> {
+        let res = if to_stderr {
+            let mut stderr = std::io::stderr().lock();
+            if newline {
+                writeln!(stderr, "{text}")
+            } else {
+                write!(stderr, "{text}")
+            }
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            if newline {
+                writeln!(stdout, "{text}")
+            } else {
+                write!(stdout, "{text}")
+            }
+        };
+        if let Err(error) = res
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
+        Ok(())
+    };
+    match format {
+        OutputFormat::Raw => {
+            write_output(&serde_json::to_string_pretty(envelope)?, true)?;
+            extract_rpc_value(envelope)?;
+        }
+        OutputFormat::Json => {
+            let data = extract_rpc_value(envelope)?;
+            write_output(&serde_json::to_string_pretty(&data)?, true)?;
+        }
+        OutputFormat::Text => {
+            let data = extract_rpc_value(envelope)?;
+            write_output(
+                &mesh::message::format_text_response(true, None, Some(&data)),
+                true,
+            )?;
+        }
+        OutputFormat::Tsv => {
+            let data = extract_rpc_value(envelope)?;
+            write_output(&format_tsv(&data), false)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_rpc_envelope(envelope: &Value, format: OutputFormat) -> Result<()> {
+    emit_rpc_envelope_to(envelope, format, false)
 }
 
 async fn read_input_body(path: Option<&Path>) -> Result<Vec<u8>> {
@@ -215,6 +395,7 @@ async fn rpc_http(
     record: &TaggedRecord,
     catalog: Option<&TaggedCatalog>,
     api_key: Option<&str>,
+    output_format: OutputFormat,
 ) -> Result<()> {
     let mut request = reqwest::Client::new()
         .post(destination)
@@ -241,8 +422,7 @@ async fn rpc_http(
         )
     }
     let value: Value = serde_json::from_slice(&bytes).context("decode HTTP JSON response")?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
+    emit_rpc_envelope(&value, output_format)
 }
 
 fn build_rpc_registry(gateway: Option<PathBuf>) -> RpcRegistry {
@@ -259,9 +439,20 @@ async fn rpc<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    rpc_with_options(stream, record, catalog, encoding, false, &[], None).await
+    rpc_with_options(
+        stream,
+        record,
+        catalog,
+        encoding,
+        false,
+        &[],
+        None,
+        OutputFormat::Json,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rpc_with_options<S>(
     stream: S,
     record: TaggedRecord,
@@ -270,6 +461,7 @@ async fn rpc_with_options<S>(
     force_stream: bool,
     input_body: &[u8],
     output_path: Option<&Path>,
+    output_format: OutputFormat,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -313,10 +505,8 @@ where
     if is_subscribe {
         if *encoding == RpcEncoding::TaggedCbor {
             while let Some(response) = read_cbor_record(&mut reader).await? {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&record_json(&record, &response, catalog))?
-                );
+                let envelope = record_json(&record, &response, catalog);
+                emit_rpc_envelope(&envelope, output_format)?;
             }
             return Ok(());
         }
@@ -326,10 +516,17 @@ where
             if !trimmed.is_empty() {
                 if trimmed.starts_with('{') || trimmed.starts_with('[') {
                     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                        println!("{}", serde_json::to_string_pretty(&value)?);
+                        emit_rpc_envelope(&value, output_format)?;
                     } else {
                         println!("{trimmed}");
                     }
+                } else if *encoding == RpcEncoding::Text {
+                    let parsed = mesh::wire::parse_text_response_line(
+                        trimmed,
+                        record.id.clone().unwrap_or(Value::Null),
+                    )?;
+                    let envelope = record_json(&record, &parsed, catalog);
+                    emit_rpc_envelope(&envelope, output_format)?;
                 } else {
                     println!("{trimmed}");
                 }
@@ -346,14 +543,14 @@ where
             .context("empty CBOR stream response")?;
         let response = mesh::cbor::decode_record(&header_bytes)
             .context("decode CBOR response header")?;
-        let header_json = serde_json::to_string_pretty(&record_json(&record, &response, catalog))?;
-        if out_path == Path::new("-") {
-            eprintln!("{header_json}");
+        let envelope = record_json(&record, &response, catalog);
+        let write_to_stderr = out_path == Path::new("-");
+        emit_rpc_envelope_to(&envelope, output_format, write_to_stderr)?;
+        if write_to_stderr {
             let mut stdout = tokio::io::stdout();
             tokio::io::copy(&mut reader, &mut stdout).await?;
             stdout.flush().await?;
         } else {
-            println!("{header_json}");
             let mut file = tokio::fs::File::create(out_path)
                 .await
                 .with_context(|| format!("create stream output {}", out_path.display()))?;
@@ -379,10 +576,8 @@ where
                 break;
             };
             count += 1;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&record_json(&record, &response, catalog))?
-            );
+            let envelope = record_json(&record, &response, catalog);
+            emit_rpc_envelope(&envelope, output_format)?;
         }
         if count == 0 {
             anyhow::bail!("empty CBOR RPC response");
@@ -390,9 +585,20 @@ where
     } else {
         let mut line = String::new();
         reader.read_line(&mut line).await?;
-        if line.trim_start().starts_with('{') || line.trim_start().starts_with('[') {
-            let value: Value = serde_json::from_str(line.trim())?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("empty RPC response");
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            let value: Value = serde_json::from_str(trimmed)?;
+            emit_rpc_envelope(&value, output_format)?;
+        } else if *encoding == RpcEncoding::Text {
+            let parsed = mesh::wire::parse_text_response_line(
+                trimmed,
+                record.id.clone().unwrap_or(Value::Null),
+            )?;
+            let envelope = record_json(&record, &parsed, catalog);
+            emit_rpc_envelope(&envelope, output_format)?;
         } else {
             print!("{line}");
         }
@@ -421,6 +627,7 @@ where
             cli.stream,
             input_body,
             cli.output_path.as_deref(),
+            cli.format,
         ),
     )
     .await
@@ -471,7 +678,13 @@ async fn rpc_destination(
             }
             timeout(
                 Duration::from_secs(cli.timeout_sec),
-                rpc_http(url, &record, catalog.as_deref(), cli.api_key.as_deref()),
+                rpc_http(
+                    url,
+                    &record,
+                    catalog.as_deref(),
+                    cli.api_key.as_deref(),
+                    cli.format,
+                ),
             )
             .await
             .context("mesh HTTP RPC timed out")??;
@@ -493,13 +706,13 @@ async fn rpc_destination(
             .await
             .context("mesh RPC timed out")??
             .context("tagged-CBOR endpoint closed without a response")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&record_json(&record, &response, catalog.as_deref()))?
-            );
+            let envelope = record_json(&record, &response, catalog.as_deref());
+            emit_rpc_envelope(&envelope, cli.format)?;
         }
         RpcTransport::UdsStream(path) => {
-            let stream = tokio::net::UnixStream::connect(path).await?;
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .with_context(|| format!("connect UDS endpoint {}", path.display()))?;
             run_stream_rpc(
                 cli,
                 stream,
@@ -571,14 +784,8 @@ async fn rpc_destination(
                 .await
                 .with_context(|| format!("mesh {scheme}:// RPC timed out"))??
                 .with_context(|| format!("{scheme}:// endpoint returned no response"))?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&record_json(
-                        &record,
-                        &response,
-                        catalog.as_deref(),
-                    ))?
-                );
+                let envelope = record_json(&record, &response, catalog.as_deref());
+                emit_rpc_envelope(&envelope, cli.format)?;
             }
         }
         RpcTransport::Tcp(addr) => {
@@ -1106,6 +1313,7 @@ mod tests {
             false,
             b"upload-payload",
             Some(&out_file),
+            OutputFormat::Json,
         )
         .await
         .unwrap();
@@ -1320,6 +1528,201 @@ mod tests {
             .unwrap();
         server_task.await.unwrap();
     }
+
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &std::ffi::OsStr) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe { std::env::set_var(key, val) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    #[test]
+    fn local_host_cli_parses_positional_args_and_double_dash() {
+        let stop_cli = Cli::try_parse_from(["mesh", "local", "mesh-init", "stop", "example"]).unwrap();
+        assert_eq!(stop_cli.destination, "local");
+        assert_eq!(stop_cli.arguments, ["mesh-init", "stop", "example"]);
+        assert!(!is_ssh_only_invocation(&stop_cli));
+
+        let start_cli = Cli::try_parse_from([
+            "mesh",
+            "local",
+            "mesh-init",
+            "start",
+            "demo",
+            "--",
+            "--port",
+            "8080",
+        ])
+        .unwrap();
+        assert_eq!(start_cli.destination, "local");
+        assert_eq!(
+            start_cli.arguments,
+            ["mesh-init", "start", "demo", "--", "--port", "8080"]
+        );
+
+        let empty_local = Cli::try_parse_from(["mesh", "local"]).unwrap();
+        assert!(!is_ssh_only_invocation(&empty_local));
+        let registry = build_rpc_registry(None);
+        assert!(resolve_local_host(&empty_local, &registry, None).is_err());
+
+        let ssh_local = Cli::try_parse_from(["mesh", "-L", "8080:127.0.0.1:80", "local"]).unwrap();
+        assert!(is_ssh_only_invocation(&ssh_local));
+    }
+
+    #[test]
+    fn local_host_routing_prefers_direct_socket_and_falls_back_to_gateway() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let svc_dir = dir.path().join(".local/run/demo");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        let fval_path = svc_dir.join("mesh.sock.fval");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _listener = rt.block_on(async {
+            mesh::seqpacket::UnixSeqpacketListener::bind(&fval_path).unwrap()
+        });
+
+        let gw_path = dir.path().join("ssh-mesh.sock");
+        let _home_guard = EnvVarGuard::set("HOME", dir.path().as_os_str());
+        let _gw_guard = EnvVarGuard::set("MESH_GATEWAY_SOCKET", gw_path.as_os_str());
+
+        let registry = build_rpc_registry(None);
+
+        // Live local service socket is used directly when --gateway is unset.
+        let cli_direct = Cli::try_parse_from(["mesh", "local", "demo", "status"]).unwrap();
+        let (ep_direct, cat_direct) = resolve_local_host(&cli_direct, &registry, None).unwrap();
+        assert_eq!(cat_direct, "demo");
+        assert_eq!(ep_direct.transport, RpcTransport::UdsSeqpacket(fval_path));
+        assert_eq!(ep_direct.encoding, RpcEncoding::TaggedCbor);
+
+        // Explicit --gateway routes through that gateway UDS even when direct socket exists.
+        let explicit_gw = dir.path().join("explicit-gw.sock");
+        let cli_gw = Cli::try_parse_from([
+            "mesh",
+            "--gateway",
+            explicit_gw.to_str().unwrap(),
+            "local",
+            "demo",
+            "status",
+        ])
+        .unwrap();
+        let (ep_gw, cat_gw) = resolve_local_host(&cli_gw, &registry, None).unwrap();
+        assert_eq!(cat_gw, "demo");
+        assert_eq!(ep_gw.transport, RpcTransport::UdsStream(explicit_gw));
+        assert_eq!(ep_gw.encoding, RpcEncoding::TaggedCbor);
+
+        // Component without a direct local socket falls back to MESH_GATEWAY_SOCKET.
+        let cli_fallback =
+            Cli::try_parse_from(["mesh", "local", "wifi.interface.list"]).unwrap();
+        let (ep_fb, cat_fb) = resolve_local_host(&cli_fallback, &registry, None).unwrap();
+        assert_eq!(cat_fb, "wifi");
+        assert_eq!(ep_fb.transport, RpcTransport::UdsStream(gw_path));
+        assert_eq!(ep_fb.encoding, RpcEncoding::TaggedCbor);
+    }
+
+    #[test]
+    fn extract_rpc_value_and_output_formats_handle_success_and_errors() {
+        let ok_wrapped = json!({"method": "mesh-init.status", "id": 1, "result": {"success": true, "data": {"pid": 42}}});
+        assert_eq!(extract_rpc_value(&ok_wrapped).unwrap(), json!({"pid": 42}));
+        assert!(emit_rpc_envelope(&ok_wrapped, OutputFormat::Json).is_ok());
+        assert!(emit_rpc_envelope(&ok_wrapped, OutputFormat::Raw).is_ok());
+        assert!(emit_rpc_envelope(&ok_wrapped, OutputFormat::Text).is_ok());
+        assert!(emit_rpc_envelope(&ok_wrapped, OutputFormat::Tsv).is_ok());
+        assert_eq!(
+            format_tsv(&json!({"pid": 42})),
+            "kind\tpath\tvalue\nvalue\tpid\t42\n"
+        );
+
+        let cbor_err = json!({"method": "files.get", "id": 1, "error": {"code": 2, "error": "not found"}});
+        assert!(
+            extract_rpc_value(&cbor_err)
+                .unwrap_err()
+                .to_string()
+                .contains("not found")
+        );
+        assert!(emit_rpc_envelope(&cbor_err, OutputFormat::Raw).is_err());
+
+        let jsonrpc_err = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}});
+        assert!(
+            extract_rpc_value(&jsonrpc_err)
+                .unwrap_err()
+                .to_string()
+                .contains("Method not found")
+        );
+
+        let app_err = json!({"method": "mesh-init.stop", "id": 1, "result": {"success": false, "error": "unknown service"}});
+        assert!(
+            extract_rpc_value(&app_err)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown service")
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_with_options_returns_err_on_error_replies_and_avoids_creating_out_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("should-not-exist.bin");
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let frame = mesh::wire::read_cbor_stream_frame(&mut server)
+                .await
+                .unwrap()
+                .unwrap();
+            write_cbor_stream_frame(
+                &mut server,
+                &TaggedRecord {
+                    id: frame.record.id,
+                    error: Some(json!({"error": "denied"})),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+            server.shutdown().await.unwrap();
+        });
+        let record = TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("files".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("get".to_owned()),
+            id: Some(json!(5)),
+            ..Default::default()
+        };
+        let err = rpc_with_options(
+            client,
+            record,
+            None,
+            &RpcEncoding::TaggedCbor,
+            false,
+            &[],
+            Some(&out_file),
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("denied"));
+        assert!(!out_file.exists());
+        server_task.await.unwrap();
+    }
 }
 
 fn is_circuit_cid_hex(token: &str) -> bool {
@@ -1380,9 +1783,76 @@ fn is_ssh_only_invocation(cli: &Cli) -> bool {
         || cli.destination.starts_with("ssh://")
         || cli.destination.starts_with("mux://")
         || (cli.arguments.is_empty()
+            && cli.destination != "local"
             && !cli.destination.contains("://")
             && !cli.destination.starts_with('/')
             && !cli.destination.starts_with("./"))
+}
+
+fn local_gateway_endpoint(
+    registry: &RpcRegistry,
+    gateway: Option<&Path>,
+    format_override: Option<&str>,
+) -> Result<RpcEndpoint> {
+    let encoding = match format_override.filter(|value| !value.is_empty()) {
+        None | Some("auto") => RpcEncoding::TaggedCbor,
+        Some(value) => registry.parse_encoding(value)?,
+    };
+    anyhow::ensure!(
+        encoding == RpcEncoding::TaggedCbor,
+        "ssh-mesh gateway UDS requires tagged-CBOR encoding (cbor)"
+    );
+    let path = gateway
+        .map(Path::to_path_buf)
+        .unwrap_or_else(mesh::rpc::resolve_gateway_socket);
+    Ok(RpcEndpoint {
+        transport: RpcTransport::UdsStream(path),
+        encoding,
+    })
+}
+
+fn direct_local_socket_exists(endpoint: &RpcEndpoint) -> bool {
+    match &endpoint.transport {
+        RpcTransport::UdsSeqpacket(path)
+        | RpcTransport::UdsStream(path)
+        | RpcTransport::QuicMuxUds(path) => path.exists(),
+        _ => true,
+    }
+}
+
+fn resolve_local_host(
+    cli: &Cli,
+    registry: &RpcRegistry,
+    format_override: Option<&str>,
+) -> Result<(RpcEndpoint, String)> {
+    let first = cli.arguments.first().context(
+        "missing component and method; try `mesh local help` or `mesh local <component> <method>`",
+    )?;
+    let component = first
+        .split_once('.')
+        .map(|(c, _)| c)
+        .unwrap_or(first.as_str());
+    anyhow::ensure!(!component.is_empty(), "missing component in {first:?}");
+    let catalog_destination = component.to_owned();
+
+    if let Some(gw_path) = &cli.gateway {
+        return Ok((
+            local_gateway_endpoint(registry, Some(gw_path), format_override)?,
+            catalog_destination,
+        ));
+    }
+
+    if !component.contains(['.', ':', '/', '@'])
+        && let Some(endpoint) = registry.resolve_destination(component, format_override)?
+        && direct_local_socket_exists(&endpoint)
+    {
+        return Ok((endpoint, catalog_destination));
+    }
+
+    Ok((
+        local_gateway_endpoint(registry, None, format_override)?,
+        catalog_destination,
+    ))
 }
 
 fn resolve_cli_endpoint(
@@ -1409,6 +1879,29 @@ async fn main() -> Result<()> {
     let mut cli = Cli::parse();
     cli.destination = normalize_cli_destination(&cli.destination, cli.via.as_deref())?;
     let registry = build_rpc_registry(cli.gateway.clone());
+    let format_override = cli
+        .rpc_format
+        .clone()
+        .or_else(|| std::env::var("MESH_DEST_FORMAT").ok());
+    if cli.destination == "local" && !is_ssh_only_invocation(&cli) {
+        match cli.arguments.as_slice() {
+            [] => anyhow::bail!(
+                "missing component and method; try `mesh local help` or `mesh local <component> <method>`"
+            ),
+            [first] if first == "help" => return print_local_components_help(),
+            [first, rest @ ..] if first == "help" => {
+                return print_local_help(&rest[0], rest.get(1).map(String::as_str));
+            }
+            [component, second, rest @ ..] if second == "help" => {
+                return print_local_help(component, rest.first().map(String::as_str));
+            }
+            _ => {
+                let (endpoint, catalog_destination) =
+                    resolve_local_host(&cli, &registry, format_override.as_deref())?;
+                return rpc_destination(&cli, &registry, &endpoint, &catalog_destination).await;
+            }
+        }
+    }
     let catalog_destination = cli.destination.clone();
     // `help` for a local service name (no path, URL, or dots) prints its installed catalog.
     let explicit = cli.destination.contains("://")
@@ -1418,10 +1911,6 @@ async fn main() -> Result<()> {
     if !explicit && cli.arguments.first().map(String::as_str) == Some("help") {
         return print_local_help(&cli.destination, cli.arguments.get(1).map(String::as_str));
     }
-    let format_override = cli
-        .rpc_format
-        .clone()
-        .or_else(|| std::env::var("MESH_DEST_FORMAT").ok());
     let resolved = resolve_cli_endpoint(&cli, &registry, format_override.as_deref())?;
     if let Some(endpoint) = resolved {
         // The logical destination selects a service or egress gateway endpoint.

@@ -17,6 +17,47 @@ pub const DEFAULT_MESH_TUN_MTU: u32 = 65_520;
 // Service / Job Unified Config
 // ============================================================================
 
+/// Declarative event handler rule attached to `mesh-init` event streams
+/// (`net.event`, `device.event`, `service.exit`, or custom `event` RPCs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EventHandlerConfig {
+    /// Unique handler label (optional; synthesized if empty).
+    #[serde(default)]
+    pub name: String,
+    /// Event stream/name: `"net.event"`, `"device.event"`, `"service.exit"`,
+    /// or custom `event` name.
+    #[serde(alias = "on")]
+    pub event: String,
+    /// Equality / glob (`*`) filters over normalized event fields (e.g.
+    /// `ifname = "wlan*"`, `action = "new_link"`).
+    #[serde(default, rename = "match")]
+    pub filter: std::collections::BTreeMap<String, String>,
+    /// Action when matched: `"call"` (local service RPC), `"start"`,
+    /// `"restart"`, `"stop"`, or `"unfreeze"`. Defaults to `"call"` if
+    /// `method` is set, else `"start"`.
+    #[serde(default, alias = "do")]
+    pub action: Option<String>,
+    /// Target managed service name.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Target RPC `<component>.<method>` (for `action = "call"`).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional parameters passed to the RPC method (for `action = "call"`).
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Forward normalized event fields (`MESH_EVENT_*` env vars on `start`, or
+    /// `event` parameter on `call`).
+    #[serde(default)]
+    pub pass_event: bool,
+    /// Minimum milliseconds between firings of this handler (default `1000`).
+    #[serde(default)]
+    pub cooldown_ms: Option<u64>,
+    /// Fire once and then disarm until next config reload (or unregister if dynamic).
+    #[serde(default)]
+    pub once: bool,
+}
+
 /// Top-level TOML structure for a mesh-init service or job config file.
 ///
 /// Keep `crates/mesh-init/examples/all-fields.toml` in sync with this parser.
@@ -54,6 +95,10 @@ pub struct AppConfigFile {
     /// CEL trigger chains attached to mesh-init lifecycle/policy hooks.
     #[serde(default, rename = "Trigger")]
     pub triggers: Vec<crate::hooks::TriggerConfig>,
+    /// Declarative event handlers triggered on kernel/service events (`net.event`,
+    /// `device.event`, `service.exit`, or custom `event` notifications).
+    #[serde(default, rename = "EventHandler")]
+    pub event_handlers: Vec<EventHandlerConfig>,
 
     // Job-specific metadata
     #[serde(default = "default_true", rename = "MeshPersisted")]
@@ -227,6 +272,14 @@ pub struct ServiceSection {
     pub read_write_paths: Vec<String>,
     #[serde(default, rename = "ReadOnlyPaths", deserialize_with = "string_or_vec")]
     pub read_only_paths: Vec<String>,
+    #[serde(default, rename = "BindPaths", deserialize_with = "string_or_vec")]
+    pub bind_paths: Vec<String>,
+    #[serde(
+        default,
+        rename = "BindReadOnlyPaths",
+        deserialize_with = "string_or_vec"
+    )]
+    pub bind_read_only_paths: Vec<String>,
     #[serde(
         default,
         rename = "InaccessiblePaths",
@@ -352,6 +405,8 @@ pub enum ServiceActivationMode {
     /// Hybrid: service receives its JSONL listener first, then accepted FDs
     /// are sent to that socket with SCM_RIGHTS.
     Hybrid,
+    /// One admitted, tracked service instance per accepted local connection.
+    Managed,
 }
 
 /// Socket activation entry derived from a service TOML `[Socket]` table.
@@ -572,6 +627,8 @@ pub struct AppConfig {
     pub protect_home: Option<String>,
     pub read_write_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub bind_paths: Vec<String>,
+    pub bind_read_only_paths: Vec<String>,
     pub inaccessible_paths: Vec<String>,
     pub capability_bounding_set: Option<Vec<String>>,
     pub ambient_capabilities: Vec<String>,
@@ -586,6 +643,8 @@ pub struct AppConfig {
     pub auth: Option<AuthConfig>,
     /// CEL trigger chains parsed from `[[Trigger]]` sections.
     pub triggers: Vec<crate::hooks::TriggerConfig>,
+    /// Declarative event handlers parsed from `[[EventHandler]]` sections.
+    pub event_handlers: Vec<EventHandlerConfig>,
 
     // Job optional sections
     pub schedule: Option<ScheduleConfig>,
@@ -1194,6 +1253,17 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
     let kill_signal = parse_signal(file.service.kill_signal.as_deref())?;
     let umask = parse_umask(file.service.umask.as_deref())?;
     let activation = socket_to_activation_configs(file.socket.as_ref(), &name)?;
+    if file.service.activation_mode == ServiceActivationMode::Managed
+        && (activation.len() != 1
+            || activation[0].socket.is_none()
+            || activation[0].wait
+            || file.service.restart != RestartPolicy::No
+            || name.len() > 230)
+    {
+        return Err(ConfigError::Invalid(
+            "managed activation requires one Accept=true Unix stream, Restart=no and a service name of at most 230 bytes".into(),
+        ));
+    }
     let supplementary_groups = file
         .service
         .supplementary_groups
@@ -1217,6 +1287,12 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
         return Err(ConfigError::Invalid(
             "RootOverlay requires RootDirectory".into(),
         ));
+    }
+    for spec in &file.service.bind_paths {
+        validate_bind_spec(spec, "BindPaths")?;
+    }
+    for spec in &file.service.bind_read_only_paths {
+        validate_bind_spec(spec, "BindReadOnlyPaths")?;
     }
     let activation_socket = validate_activation_socket(file.service.activation_socket, &name)?;
     Ok(AppConfig {
@@ -1281,6 +1357,8 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
         protect_home: file.service.protect_home,
         read_write_paths: file.service.read_write_paths,
         read_only_paths: file.service.read_only_paths,
+        bind_paths: file.service.bind_paths,
+        bind_read_only_paths: file.service.bind_read_only_paths,
         inaccessible_paths: file.service.inaccessible_paths,
         capability_bounding_set: file.service.capability_bounding_set,
         ambient_capabilities: file.service.ambient_capabilities,
@@ -1298,6 +1376,7 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
             })
         },
         triggers: file.triggers,
+        event_handlers: file.event_handlers,
 
         schedule: file.schedule,
         constraints: file.constraints,
@@ -1536,6 +1615,53 @@ fn validate_activation_socket(
     Ok(Some(socket))
 }
 
+fn validate_bind_component(path: &str, field: &str, label: &str) -> Result<(), ConfigError> {
+    if path.is_empty()
+        || !std::path::Path::new(path).is_absolute()
+        || path.contains('\0')
+        || std::path::Path::new(path)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{field} {label} must be an absolute path without '..' or NUL: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a `BindPaths` / `BindReadOnlyPaths` entry:
+/// `[-]/abs/src[:/abs/dst]`.
+pub fn parse_bind_spec(raw: &str, field: &str) -> Result<(String, String, bool), ConfigError> {
+    let (ignore_missing, rest) = match raw.strip_prefix('-') {
+        Some(tail) => (true, tail),
+        None => (false, raw),
+    };
+    let (src, dst) = match rest.split_once(':') {
+        Some((s, d)) => {
+            if d.contains(':') {
+                return Err(ConfigError::Invalid(format!(
+                    "{field} entry has unsupported extra ':': {raw:?}"
+                )));
+            }
+            (s, d)
+        }
+        None => (rest, rest),
+    };
+    validate_bind_component(src, field, "source")?;
+    validate_bind_component(dst, field, "destination")?;
+    if dst == "/" {
+        return Err(ConfigError::Invalid(format!(
+            "{field} destination cannot be '/': {raw:?}"
+        )));
+    }
+    Ok((src.to_string(), dst.to_string(), ignore_missing))
+}
+
+fn validate_bind_spec(raw: &str, field: &str) -> Result<(), ConfigError> {
+    parse_bind_spec(raw, field).map(|_| ())
+}
+
 #[cfg(test)]
 mod name_validation_tests {
     use super::*;
@@ -1675,5 +1801,32 @@ AllowDangerousEnv = ["PATH", "LD_LIBRARY_PATH"]
             config.mesh.unwrap().address.as_deref(),
             Some("unix:///run/mesh/demo/mesh.sock")
         );
+    }
+
+    #[test]
+    fn validates_bind_paths_and_bind_read_only_paths() {
+        let ok = parse_service(
+            r#"
+[Service]
+ExecStart = "/bin/true"
+BindPaths = ["/run/mesh", "-/dev/dri:/dev/dri"]
+BindReadOnlyPaths = ["/etc/passwd:/etc/passwd"]
+"#,
+            Some("bind-ok"),
+        )
+        .unwrap();
+        assert_eq!(ok.bind_paths, vec!["/run/mesh", "-/dev/dri:/dev/dri"]);
+        assert_eq!(ok.bind_read_only_paths, vec!["/etc/passwd:/etc/passwd"]);
+
+        for bad in [
+            "BindPaths = [\"relative/path\"]",
+            "BindPaths = [\"/a:/b:rbind\"]",
+            "BindPaths = [\"/a/../b:/c\"]",
+            "BindReadOnlyPaths = [\"/a:/\"]",
+            "BindReadOnlyPaths = [\":/dst\"]",
+        ] {
+            let text = format!("[Service]\nExecStart = \"/bin/true\"\n{bad}");
+            assert!(parse_service(&text, Some("bind-bad")).is_err(), "{bad}");
+        }
     }
 }

@@ -341,6 +341,34 @@ pub enum Request {
     /// Freeze or thaw one cgroup.
     #[serde(rename = "freeze_cgroup")]
     FreezeCgroup { path: String, freeze: bool },
+
+    /// Register, unregister, or list kernel/service event handlers.
+    #[serde(rename = "handler")]
+    Handler {
+        /// Operation: `"register"`, `"unregister"`, or `"list"` (default `"list"`).
+        #[serde(default)]
+        action: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "match", alias = "filter")]
+        filter: Option<std::collections::BTreeMap<String, String>>,
+        #[serde(default, rename = "do", alias = "handler_action")]
+        handler_action: Option<String>,
+        #[serde(default)]
+        service: Option<String>,
+        #[serde(default, rename = "call_method", alias = "rpc", alias = "target_method")]
+        call_method: Option<String>,
+        #[serde(default)]
+        params: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        #[serde(default)]
+        pass_event: Option<bool>,
+        #[serde(default)]
+        cooldown_ms: Option<u64>,
+        #[serde(default)]
+        once: Option<bool>,
+    },
 }
 
 // ============================================================================
