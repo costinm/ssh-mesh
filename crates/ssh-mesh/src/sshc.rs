@@ -673,10 +673,16 @@ impl SshClientManager {
     /// Disconnect a connection by id.
     pub async fn disconnect(&self, id: u64) -> Result<()> {
         let mut conns = self.connections.lock().await;
-        if let Some(conn) = conns.remove(&id) {
+        if let Some(mut conn) = conns.remove(&id) {
             // Stop mux server first
             if let Some(ref mux) = conn.mux_server {
                 mux.stop();
+            }
+            // Abort local forward listener tasks: they hold the bound local
+            // sockets, and a reconnect must be able to re-add the same
+            // forwards without EADDRINUSE.
+            for task in conn._forward_tasks.drain(..) {
+                task.abort();
             }
             let session = conn.session.lock().await;
             let _ = session

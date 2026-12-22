@@ -21,6 +21,7 @@ use super::keys::{set_permissions, ssh_key_from_pkcs8_pem, ssh_to_pkcs8_pem};
 pub struct AuthorizedKeyEntry {
     pub key: Option<ssh_key::PublicKey>,
     pub fingerprint: Option<String>,
+    pub wildcard: bool,
     pub options: Option<String>,
     pub comment: Option<String>,
 }
@@ -53,6 +54,8 @@ pub async fn validate_public_key(
         } else if let Some(auth_fp) = &entry.fingerprint
             && auth_fp == &incoming_fp
         {
+            matched = true;
+        } else if entry.wildcard {
             matched = true;
         }
 
@@ -257,6 +260,7 @@ pub fn parse_authorized_keys_content(content: &str) -> Result<Vec<AuthorizedKeyE
                         comment: Some(key.comment().to_string()),
                         key: Some(key),
                         fingerprint: None,
+                        wildcard: false,
                         options: None,
                     });
                 }
@@ -267,6 +271,7 @@ pub fn parse_authorized_keys_content(content: &str) -> Result<Vec<AuthorizedKeyE
                         comment: Some(key.comment().to_string()),
                         key: Some(key),
                         fingerprint: None,
+                        wildcard: false,
                         options: Some(options),
                     });
                 }
@@ -275,7 +280,26 @@ pub fn parse_authorized_keys_content(content: &str) -> Result<Vec<AuthorizedKeyE
                 entries.push(AuthorizedKeyEntry {
                     key: None,
                     fingerprint: Some(fingerprint),
+                    wildcard: false,
                     options: None,
+                    comment,
+                });
+            }
+            ParsedLine::WildcardOnly(comment) => {
+                entries.push(AuthorizedKeyEntry {
+                    key: None,
+                    fingerprint: None,
+                    wildcard: true,
+                    options: None,
+                    comment,
+                });
+            }
+            ParsedLine::WildcardWithOptions(options, comment) => {
+                entries.push(AuthorizedKeyEntry {
+                    key: None,
+                    fingerprint: None,
+                    wildcard: true,
+                    options: Some(options),
                     comment,
                 });
             }
@@ -295,8 +319,21 @@ enum ParsedLine<'a> {
     WithOptions(String, &'a str),
     /// Line is a bare fingerprint (`SHA256:...` / `MD5:...`) with optional comment.
     FingerprintOnly(String, Option<String>),
+    /// Line is a wildcard `*` accepting any valid public key (with optional comment).
+    WildcardOnly(Option<String>),
+    /// Line has options followed by a wildcard `*` accepting any valid public key.
+    WildcardWithOptions(String, Option<String>),
     /// Line could not be parsed.
     Unparsable,
+}
+
+fn optional_comment(tail: &str) -> Option<String> {
+    let comment = tail.trim();
+    if comment.is_empty() {
+        None
+    } else {
+        Some(comment.to_string())
+    }
 }
 
 /// Split an authorized_keys line into an optional options field and the key
@@ -309,16 +346,17 @@ fn split_options_and_key(line: &str) -> ParsedLine<'_> {
         return ParsedLine::KeyOnly(line);
     }
 
+    if first_token == "*" {
+        return ParsedLine::WildcardOnly(optional_comment(&line[first_token.len()..]));
+    }
+
     // Fingerprint-only line.
     if first_token.starts_with("SHA256:") || first_token.starts_with("MD5:") {
         let fingerprint = first_token.to_string();
-        let comment = line[first_token.len()..].trim();
-        let comment = if comment.is_empty() {
-            None
-        } else {
-            Some(comment.to_string())
-        };
-        return ParsedLine::FingerprintOnly(fingerprint, comment);
+        return ParsedLine::FingerprintOnly(
+            fingerprint,
+            optional_comment(&line[first_token.len()..]),
+        );
     }
 
     // Otherwise the first field is an options string. Scan respecting quotes
@@ -336,6 +374,12 @@ fn split_options_and_key(line: &str) -> ParsedLine<'_> {
             let rest = line[i..].trim_start();
             // The next token should be the key type; verify.
             let key_type = rest.split_whitespace().next().unwrap_or("");
+            if key_type == "*" {
+                return ParsedLine::WildcardWithOptions(
+                    options,
+                    optional_comment(&rest[key_type.len()..]),
+                );
+            }
             if is_known_key_type(key_type) {
                 return ParsedLine::WithOptions(options, rest);
             }
@@ -699,5 +743,57 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(res.status, server::Auth::Reject { .. }));
+    }
+
+    #[test]
+    fn test_parse_authorized_keys_wildcard() {
+        let content = "*\n* any key\nno-pty,no-port-forwarding * comment\n";
+        let entries = parse_authorized_keys_content(content).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].wildcard);
+        assert_eq!(entries[0].options, None);
+        assert_eq!(entries[0].comment, None);
+        assert!(entries[1].wildcard);
+        assert_eq!(entries[1].comment.as_deref(), Some("any key"));
+        assert!(entries[2].wildcard);
+        assert_eq!(
+            entries[2].options.as_deref(),
+            Some("no-pty,no-port-forwarding")
+        );
+        assert_eq!(entries[2].comment.as_deref(), Some("comment"));
+    }
+
+    #[tokio::test]
+    async fn test_validate_public_key_wildcard_accepts_any_valid_key_and_rejects_invalid() {
+        let key =
+            ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let other_key =
+            ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let public_key = key.public_key().to_openssh().unwrap();
+        let other_public_key = other_key.public_key().to_openssh().unwrap();
+
+        let wildcard_entries =
+            parse_authorized_keys_content("no-pty,no-port-forwarding * any key").unwrap();
+        let res = validate_public_key("cfs", &public_key, &wildcard_entries)
+            .await
+            .unwrap();
+        assert!(matches!(res.status, server::Auth::Accept));
+        assert_eq!(
+            res.options.as_deref(),
+            Some("no-pty,no-port-forwarding")
+        );
+        assert_eq!(res.comment, "any key");
+
+        // Malformed public key data must still be rejected with an error.
+        assert!(validate_public_key("cfs", "not-a-valid-key", &wildcard_entries)
+            .await
+            .is_err());
+
+        // Non-wildcard authorized_keys must continue rejecting unknown keys.
+        let strict_entries = parse_authorized_keys_content(&other_public_key).unwrap();
+        let strict_res = validate_public_key("cfs", &public_key, &strict_entries)
+            .await
+            .unwrap();
+        assert!(matches!(strict_res.status, server::Auth::Reject { .. }));
     }
 }

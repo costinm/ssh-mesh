@@ -1594,7 +1594,7 @@ fn safe_user_part(identity: &str) -> Option<String> {
     }
 }
 
-fn cert_terminal_for_user(user: &str) -> Option<MeshInitTerminal> {
+fn cert_terminal_for_user(user: &str, config_dir: &std::path::Path) -> Option<MeshInitTerminal> {
     let home_root = std::env::var("SSH_MESH_HOME_ROOT")
         .or_else(|_| std::env::var("MESH_HOME_BASE"))
         .map(std::path::PathBuf::from)
@@ -1605,6 +1605,8 @@ fn cert_terminal_for_user(user: &str) -> Option<MeshInitTerminal> {
             home_path = std::path::PathBuf::from("/root");
         } else if std::path::Path::new(&format!("/home/{user}")).is_dir() {
             home_path = std::path::PathBuf::from(format!("/home/{user}"));
+        } else if config_dir.join("users").join(user).is_dir() {
+            home_path = config_dir.join("users").join(user);
         } else if std::path::Path::new("/tmp").is_dir() {
             home_path = std::path::PathBuf::from("/tmp");
         }
@@ -2755,8 +2757,32 @@ impl server::Handler for SshHandler {
         let remote_forward_listeners = self.remote_forward_listeners.clone();
         let bind_addr = address.to_string();
         let bind_port = *port;
+        let hook_server = self.server.clone();
+        let hook_user = self.user.clone();
 
         let fut = async move {
+            if !crate::hooks::check_ssh_channel_open_hook(
+                &hook_server.hooks,
+                &hook_user,
+                &bind_addr,
+                bind_port,
+                "remote-forward",
+                0,
+            )
+            .await
+            {
+                log::warn!(
+                    "Denied remote TCP/IP forward {}:{} for user {}",
+                    bind_addr, bind_port, hook_user
+                );
+                return (
+                    Err(anyhow::anyhow!(
+                        "remote forward denied by ssh.channel_open trigger"
+                    )),
+                    0,
+                );
+            }
+
             let listen_addr = format!("{}:{}", bind_addr, bind_port);
             let listener = match tokio::net::TcpListener::bind(&listen_addr).await {
                 Ok(l) => l,
@@ -3282,10 +3308,11 @@ impl server::Handler for SshHandler {
         let route = self.matching_ssh_route(Some(&command));
         let session_handle = session.handle();
         let local_future = if route.is_none() {
+            let config_dir = self.server.config_dir();
             let mesh_init_terminal = self
                 .terminal_user
                 .as_deref()
-                .and_then(cert_terminal_for_user);
+                .and_then(|u| cert_terminal_for_user(u, &config_dir));
             Some(Self::spawn_command(
                 Some(command.clone()),
                 channel,
@@ -3364,10 +3391,11 @@ impl server::Handler for SshHandler {
         let route = self.matching_ssh_route(None);
         let session_handle = session.handle();
         let local_future = if route.is_none() {
+            let config_dir = self.server.config_dir();
             let mesh_init_terminal = self
                 .terminal_user
                 .as_deref()
-                .and_then(cert_terminal_for_user);
+                .and_then(|u| cert_terminal_for_user(u, &config_dir));
 
             Some(Self::spawn_command(
                 None,
@@ -3627,8 +3655,29 @@ impl server::Handler for SshHandler {
         let subsystem_name = name.to_string();
         let tcp_writers = self.channel_writers.clone();
         let session_handle = session.handle();
+        let hook_server = self.server.clone();
+        let hook_user = self.user.clone();
 
         async move {
+            let subsystem_cmd = format!("subsystem:{subsystem_name}");
+            if let Some(reason) = crate::hooks::check_ssh_exec_hook(
+                &hook_server.hooks,
+                &hook_user,
+                Some(&subsystem_cmd),
+                false,
+                None,
+            )
+            .await
+            {
+                let _ = session_handle
+                    .extended_data(channel_id, 1, Bytes::from(format!("{reason}\n")))
+                    .await;
+                let _ = session_handle.channel_failure(channel_id).await;
+                let _ = session_handle.eof(channel_id).await;
+                let _ = session_handle.close(channel_id).await;
+                return Ok(());
+            }
+
             if subsystem_name == "sftp" {
                 #[cfg(feature = "sftp")]
                 if self.server.cfg.sftp_server_path.is_none() {

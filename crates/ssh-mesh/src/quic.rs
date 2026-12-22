@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
@@ -292,26 +292,86 @@ impl QuicNodeHandler {
         if let Some((_name, service)) = self.resolve_service(&record.component) {
             return dispatch(&service, record).await;
         }
-        let component = match &record.component {
-            NameOrTag::Name(name) if !name.is_empty() => name.clone(),
-            other => bail!("no registered service for component {other:?}"),
+        let (candidates, catalog) = resolve_local_candidates(&record)?;
+        let mut found = None;
+        for candidate in &candidates {
+            if let Ok(service) = self.node.mesh_services.service(candidate) {
+                return dispatch(&service, record).await;
+            }
+            match self
+                .node
+                .router
+                .locator
+                .locate(&Address::new(None, candidate))
+                .await
+            {
+                Ok(Some(endpoint)) => {
+                    found = Some((candidate.clone(), endpoint));
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) if candidates.len() == 1 => return Err(err),
+                Err(err) => debug!(component = %candidate, error = %err, "locate failed"),
+            }
+        }
+        if found.is_none()
+            && let Some(activator) = &self.node.router.activator
+        {
+            let caller = Caller {
+                identity: None,
+                ingress: Ingress::Uds,
+                local: true,
+            };
+            for candidate in &candidates {
+                let addr = Address::new(None, candidate);
+                match activator.activate(&addr, &caller).await {
+                    Ok(()) => {
+                        if let Some(endpoint) = self.node.router.locator.locate(&addr).await? {
+                            found = Some((candidate.clone(), endpoint));
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        debug!(component = %candidate, error = %err, "local component activation failed");
+                    }
+                }
+            }
+        }
+        let (component, endpoint) = found.with_context(|| {
+            format!("unknown mesh component {:?}", candidates.join(" / "))
+        })?;
+        let wire_record = || {
+            catalog
+                .as_deref()
+                .map(|c| c.prepare_cbor_record(&record))
+                .unwrap_or_else(|| record.clone())
         };
-        let addr = Address::new(None, &component);
-        let endpoint = self
-            .node
-            .router
-            .locator
-            .locate(&addr)
-            .await?
-            .with_context(|| format!("unknown mesh component {component:?}"))?;
         match endpoint {
             Endpoint::InProcess(handler) => handler.handle_record(record).await,
-            Endpoint::Seqpacket(path) => call_seqpacket_record(&path, &record).await,
+            Endpoint::Seqpacket(path) => call_seqpacket_record(&path, &wire_record()).await,
             Endpoint::UdsStream(path) => {
-                let stream = tokio::net::UnixStream::connect(&path)
+                let mut fval_os = path.clone().into_os_string();
+                fval_os.push(".fval");
+                let fval_path = std::path::PathBuf::from(fval_os);
+                if fval_path.exists() {
+                    match mesh::seqpacket::UnixSeqpacket::connect(&fval_path).await {
+                        Ok(socket) => {
+                            return exchange_seqpacket_connected(socket, &wire_record()).await;
+                        }
+                        Err(err) => {
+                            debug!(
+                                path = %fval_path.display(),
+                                error = %err,
+                                "seqpacket endpoint unavailable; falling back to stream socket"
+                            );
+                        }
+                    }
+                }
+                let detected = mesh::rpc::RpcEndpoint::detect_unix(&path);
+                let timeout = Duration::from_millis(record.timeout.unwrap_or(9_000));
+                mesh::rpc::RpcRegistry::default()
+                    .call(&detected, &record, catalog.as_deref(), timeout)
                     .await
-                    .with_context(|| format!("connect UDS service {}", path.display()))?;
-                call_stream(stream, &record, None, &RpcEncoding::TaggedCbor).await
             }
             Endpoint::Forward(client) => {
                 let mut forwarded = record;
@@ -320,6 +380,111 @@ impl QuicNodeHandler {
             }
         }
     }
+}
+
+fn resolve_local_candidates(
+    record: &TaggedRecord,
+) -> Result<(Vec<String>, Option<Arc<TaggedCatalog>>)> {
+    let resolver = mesh::catalog::service_catalog_resolver();
+    match &record.component {
+        NameOrTag::Tag(tag) => {
+            let resolved = resolver
+                .resolve_by_component_id(*tag)
+                .transpose()
+                .map_err(|err| anyhow!("failed to load schema for component @{tag}: {err:#}"))?
+                .ok_or_else(|| {
+                    anyhow!("no registered service or installed schema for component @{tag}")
+                })?;
+            let declared_component = resolved
+                .schema
+                .as_ref()
+                .and_then(|schema| {
+                    schema
+                        .components
+                        .iter()
+                        .find(|c| c.index == Some(*tag))
+                        .map(|c| c.name.clone())
+                })
+                .or_else(|| {
+                    resolved.api.as_ref().and_then(|api| {
+                        api.get("components")
+                            .and_then(Value::as_array)
+                            .and_then(|comps| {
+                                comps.iter().find_map(|c| {
+                                    (c.get("index").and_then(Value::as_u64)
+                                        == Some(u64::from(*tag)))
+                                    .then(|| c.get("name").and_then(Value::as_str))
+                                    .flatten()
+                                    .map(str::to_owned)
+                                })
+                            })
+                    })
+                })
+                .or_else(|| {
+                    resolved.catalog.method_names().find_map(|method_name| {
+                        let method = resolved.catalog.method(method_name)?;
+                        (method.component == NameOrTag::Tag(*tag))
+                            .then(|| method_name.split_once('.').map(|(c, _)| c.to_owned()))
+                            .flatten()
+                    })
+                })
+                .unwrap_or_else(|| resolved.component.clone());
+            let mut candidates = Vec::new();
+            if !declared_component.is_empty() {
+                candidates.push(declared_component);
+            }
+            if !resolved.component.is_empty()
+                && !candidates.iter().any(|c| c == &resolved.component)
+            {
+                candidates.push(resolved.component.clone());
+            }
+            anyhow::ensure!(
+                !candidates.is_empty(),
+                "schema for component @{tag} declared no component name"
+            );
+            Ok((candidates, Some(resolved.catalog.clone())))
+        }
+        NameOrTag::Name(name) if !name.is_empty() => {
+            let resolved = resolver
+                .resolve(name)
+                .transpose()
+                .ok()
+                .flatten()
+                .or_else(|| match &record.method {
+                    NameOrTag::Name(method) if !method.is_empty() => resolver
+                        .resolve_method(&format!("{name}.{method}"))
+                        .transpose()
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                });
+            let mut candidates = vec![name.clone()];
+            if let Some(resolved) = &resolved
+                && !resolved.component.is_empty()
+                && !candidates.iter().any(|c| c == &resolved.component)
+            {
+                candidates.push(resolved.component.clone());
+            }
+            Ok((candidates, resolved.map(|r| r.catalog.clone())))
+        }
+        other => bail!("no registered service for component {other:?}"),
+    }
+}
+
+async fn exchange_seqpacket_connected(
+    socket: mesh::seqpacket::UnixSeqpacket,
+    record: &TaggedRecord,
+) -> Result<Option<TaggedRecord>> {
+    let one_way = matches!(record.kind()?, RecordKind::Message);
+    socket.send_cbor_record(record, &[]).await?;
+    if one_way {
+        return Ok(None);
+    }
+    let Some((reply, fds)) = socket.recv_cbor_record().await? else {
+        bail!("seqpacket endpoint closed without a response");
+    };
+    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in RPC reply");
+    Ok(Some(reply))
 }
 
 fn default_qmux_tcp_target(target: &str) -> String {
@@ -3093,5 +3258,328 @@ uds = "{}"
         assert_eq!(on_demand.result.unwrap()["name"], json!("esp2"));
 
         task_b.abort();
+    }
+
+    struct LocalTestEnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl LocalTestEnvGuard {
+        fn set(vars: &[(&'static str, &std::path::Path)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                saved.push((*key, std::env::var_os(key)));
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for LocalTestEnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                unsafe {
+                    match prev {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_test_tools_schema(schema_root: &std::path::Path, service: &str, tools: Value) {
+        let dir = schema_root.join(service);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tools.json"),
+            serde_json::to_vec_pretty(&tools).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_resolves_numeric_component_tag_and_prefers_fval_seqpacket() {
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_root = dir.path().join("schemas");
+        let run_base = dir.path().join("run");
+        let svc_dir = run_base.join("demo_fval");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        write_test_tools_schema(
+            &schema_root,
+            "demo_fval",
+            json!([{
+                "name": "demo_fval.ping",
+                "x-component-index": 1901,
+                "x-method-index": 1,
+                "inputSchema": {
+                    "properties": {
+                        "msg": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"}
+                    }
+                }
+            }]),
+        );
+        let _env_guard = LocalTestEnvGuard::set(&[
+            ("MESH_SCHEMA_DIR", &schema_root),
+            ("MESH_RUN_BASE", &run_base),
+        ]);
+
+        // Bind both `.sock` (should NOT be used) and `.sock.fval` (preferred).
+        let _dummy_stream =
+            tokio::net::UnixListener::bind(svc_dir.join("mesh.sock")).unwrap();
+        let fval_listener =
+            mesh::seqpacket::UnixSeqpacketListener::bind(svc_dir.join("mesh.sock.fval"))
+                .unwrap();
+        let fval_task = tokio::spawn(async move {
+            let conn = fval_listener.accept().await.unwrap();
+            let (rec, _fds) = conn.recv_cbor_record().await.unwrap().unwrap();
+            assert_eq!(rec.component, NameOrTag::Tag(1901));
+            assert_eq!(rec.method, NameOrTag::Tag(1));
+            assert_eq!(rec.env.get(&NameOrTag::Tag(1)), Some(&json!("hello")));
+            let reply = response_ok(rec.id.unwrap(), json!({"transport": "fval", "echo": "hello"}));
+            conn.send_cbor_record(&reply, &[]).await.unwrap();
+        });
+
+        let node = MeshNode::new(Some(dir.path().join("node")), None);
+        assert!(node.mesh_services.service("demo_fval").is_err());
+
+        let reply = QuicNodeHandler::new(node)
+            .handle_record(TaggedRecord {
+                component: NameOrTag::Tag(1901),
+                method: NameOrTag::Tag(1),
+                id: Some(json!(11)),
+                env: [(NameOrTag::Tag(1), json!("hello"))].into_iter().collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply.result,
+            Some(json!({"transport": "fval", "echo": "hello"}))
+        );
+        fval_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_translates_numeric_tag_to_json_rpc_stream() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_root = dir.path().join("schemas");
+        let run_base = dir.path().join("run");
+        let svc_dir = run_base.join("demo_json");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        write_test_tools_schema(
+            &schema_root,
+            "demo_json",
+            json!([{
+                "name": "demo_json.echo",
+                "x-component-index": 1902,
+                "x-method-index": 2,
+                "inputSchema": {
+                    "properties": {
+                        "text": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"}
+                    }
+                }
+            }]),
+        );
+        let _env_guard = LocalTestEnvGuard::set(&[
+            ("MESH_SCHEMA_DIR", &schema_root),
+            ("MESH_RUN_BASE", &run_base),
+        ]);
+
+        let stream_listener =
+            tokio::net::UnixListener::bind(svc_dir.join("mesh.sock")).unwrap();
+        let json_task = tokio::spawn(async move {
+            let (stream, _) = stream_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req["jsonrpc"], json!("2.0"));
+            assert_eq!(req["method"], json!("demo_json.echo"));
+            assert_eq!(req["params"]["text"], json!("hello"));
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"echoed": "hello"}
+            });
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let node = MeshNode::new(Some(dir.path().join("node")), None);
+        let reply = QuicNodeHandler::new(node)
+            .handle_record(TaggedRecord {
+                component: NameOrTag::Tag(1902),
+                method: NameOrTag::Tag(2),
+                id: Some(json!(22)),
+                env: [(NameOrTag::Tag(1), json!("hello"))].into_iter().collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, Some(json!(22)));
+        assert_eq!(reply.result, Some(json!({"echoed": "hello"})));
+        json_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_activates_missing_component_via_router_activator() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockActivator {
+            run_base: std::path::PathBuf,
+            calls: Arc<AtomicUsize>,
+            server_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+        }
+
+        #[async_trait]
+        impl crate::router::Activator for MockActivator {
+            async fn activate(&self, to: &Address, caller: &Caller) -> Result<()> {
+                assert!(caller.local);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let svc_dir = self.run_base.join(&to.component);
+                std::fs::create_dir_all(&svc_dir)?;
+                let listener =
+                    mesh::seqpacket::UnixSeqpacketListener::bind(svc_dir.join("mesh.sock.fval"))?;
+                let task = tokio::spawn(async move {
+                    let conn = listener.accept().await.unwrap();
+                    let (rec, _fds) = conn.recv_cbor_record().await.unwrap().unwrap();
+                    let reply = response_ok(rec.id.unwrap(), json!({"activated": true}));
+                    conn.send_cbor_record(&reply, &[]).await.unwrap();
+                });
+                *self.server_task.lock().unwrap() = Some(task);
+                Ok(())
+            }
+        }
+
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_root = dir.path().join("schemas");
+        let run_base = dir.path().join("run");
+        write_test_tools_schema(
+            &schema_root,
+            "demo_act",
+            json!([{
+                "name": "demo_act.ping",
+                "x-component-index": 1903,
+                "x-method-index": 1,
+                "inputSchema": {
+                    "properties": {
+                        "msg": {"type": "string", "x-protobuf-index": 1, "x-protobuf-type": "string"}
+                    }
+                }
+            }]),
+        );
+        let _env_guard = LocalTestEnvGuard::set(&[
+            ("MESH_SCHEMA_DIR", &schema_root),
+            ("MESH_RUN_BASE", &run_base),
+        ]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let activator = Arc::new(MockActivator {
+            run_base: run_base.clone(),
+            calls: calls.clone(),
+            server_task: Mutex::new(None),
+        });
+        let mut node = MeshNode::new(Some(dir.path().join("node")), None);
+        node.router = Arc::new(crate::router::Router {
+            table: node.router.table.clone(),
+            client: node.router.client.clone(),
+            locator: node.router.locator.clone(),
+            activator: Some(activator.clone()),
+            hooks: node.router.hooks.clone(),
+        });
+
+        let reply = QuicNodeHandler::new(node)
+            .handle_record(TaggedRecord {
+                component: NameOrTag::Tag(1903),
+                method: NameOrTag::Tag(1),
+                id: Some(json!(33)),
+                env: [(NameOrTag::Tag(1), json!("wake"))].into_iter().collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reply.result, Some(json!({"activated": true})));
+        let task = activator.server_task.lock().unwrap().take().unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_cbor_stream_dispatches_local_numeric_component_without_to() {
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let schema_root = dir.path().join("schemas");
+        let run_base = dir.path().join("run");
+        let svc_dir = run_base.join("demo_gw");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        write_test_tools_schema(
+            &schema_root,
+            "demo_gw",
+            json!([{
+                "name": "demo_gw.status",
+                "x-component-index": 1904,
+                "x-method-index": 1,
+                "inputSchema": {"properties": {}}
+            }]),
+        );
+        let _env_guard = LocalTestEnvGuard::set(&[
+            ("MESH_SCHEMA_DIR", &schema_root),
+            ("MESH_RUN_BASE", &run_base),
+        ]);
+
+        let fval_listener =
+            mesh::seqpacket::UnixSeqpacketListener::bind(svc_dir.join("mesh.sock.fval"))
+                .unwrap();
+        let fval_task = tokio::spawn(async move {
+            let conn = fval_listener.accept().await.unwrap();
+            let (rec, _fds) = conn.recv_cbor_record().await.unwrap().unwrap();
+            let reply = response_ok(rec.id.unwrap(), json!({"service": "demo_gw", "ok": true}));
+            conn.send_cbor_record(&reply, &[]).await.unwrap();
+        });
+
+        let node = MeshNode::new(Some(dir.path().join("node")), None);
+        let gw_sock = dir.path().join("ssh-mesh.sock");
+        let gw_listener = tokio::net::UnixListener::bind(&gw_sock).unwrap();
+        let gw_task = tokio::spawn(async move {
+            let (stream, _) = gw_listener.accept().await.unwrap();
+            handle_gateway_cbor_stream(node, stream).await.unwrap();
+        });
+
+        let client_stream = tokio::net::UnixStream::connect(&gw_sock).await.unwrap();
+        let reply = call_stream(
+            client_stream,
+            &TaggedRecord {
+                component: NameOrTag::Tag(1904),
+                method: NameOrTag::Tag(1),
+                id: Some(json!(44)),
+                to: None,
+                ..Default::default()
+            },
+            None,
+            &RpcEncoding::TaggedCbor,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply.id, Some(json!(44)));
+        assert_eq!(reply.result, Some(json!({"service": "demo_gw", "ok": true})));
+
+        fval_task.await.unwrap();
+        gw_task.await.unwrap();
     }
 }

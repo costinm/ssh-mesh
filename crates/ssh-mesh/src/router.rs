@@ -926,12 +926,20 @@ impl Locator for ConventionLocator {
         // Prefer the stream socket while route_stream cannot bridge
         // seqpacket record by record.
         if path.exists() {
-            Ok(Some(Endpoint::UdsStream(path)))
-        } else if cbor.exists() {
-            Ok(Some(Endpoint::Seqpacket(cbor)))
-        } else {
-            Ok(None)
+            return Ok(Some(Endpoint::UdsStream(path)));
         }
+        if cbor.exists() {
+            return Ok(Some(Endpoint::Seqpacket(cbor)));
+        }
+        let is_fval = |p: &std::path::Path| p.extension().and_then(|e| e.to_str()) == Some("fval");
+        let candidates = mesh::paths::service_socket_candidates(&to.component);
+        if let Some(cand) = candidates.iter().find(|cand| !is_fval(cand) && cand.exists()) {
+            return Ok(Some(Endpoint::UdsStream(cand.clone())));
+        }
+        if let Some(cand) = candidates.iter().find(|cand| is_fval(cand) && cand.exists()) {
+            return Ok(Some(Endpoint::Seqpacket(cand.clone())));
+        }
+        Ok(None)
     }
 }
 

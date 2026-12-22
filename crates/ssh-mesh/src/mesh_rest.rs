@@ -1654,8 +1654,6 @@ mod tests {
         assert_eq!(bearer.status(), StatusCode::OK);
     }
 
-    static SCHEMA_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     struct SchemaDirGuard {
         previous: Option<std::ffi::OsString>,
     }
@@ -1679,7 +1677,7 @@ mod tests {
 
     #[tokio::test]
     async fn schemas_routes_serve_cbor_and_json_catalogs() {
-        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let schema_dir = dir.path().join("schemas");
         let comp_dir = schema_dir.join("demo/2");
@@ -1799,7 +1797,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_call_projects_cbor_response_field_names_in_json_and_text() {
-        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let schema_dir = dir.path().join("schemas");
         let comp_dir = schema_dir.join("postcall_demo/1");
@@ -1906,7 +1904,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_call_rejects_private_schema_methods() {
-        let _env_lock = SCHEMA_ENV_LOCK.lock().await;
+        let _env_lock = crate::test_utils::TEST_MUTEX.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let schema_dir = dir.path().join("schemas");
         let comp_dir = schema_dir.join("visibility_demo/1");
