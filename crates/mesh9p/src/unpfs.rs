@@ -13,6 +13,7 @@ use {
         io::SeekFrom,
         os::unix::{fs::PermissionsExt, io::FromRawFd},
         path::{Component, Path, PathBuf},
+        sync::Arc,
     },
     tokio::{
         fs,
@@ -43,6 +44,11 @@ const UNIX_FLAGS: u32 = (O_WRONLY | O_RDONLY | O_RDWR | O_CREAT | O_TRUNC) as u3
 pub struct UnpfsFid {
     vpath: RwLock<PathBuf>,
     file: Mutex<Option<fs::File>>,
+    /// Sorted directory entries cached after the first Treaddir, so paging
+    /// large directories does not re-read and re-stat them on every call.
+    /// The fid's vpath never changes after creation, so the cache stays
+    /// consistent until the fid is clunked.
+    dir_entries: Mutex<Option<Arc<Vec<(String, Qid, u8)>>>>,
 }
 
 impl Default for UnpfsFid {
@@ -50,6 +56,7 @@ impl Default for UnpfsFid {
         Self {
             vpath: RwLock::new(PathBuf::from("/")),
             file: Mutex::new(None),
+            dir_entries: Mutex::new(None),
         }
     }
 }
@@ -255,16 +262,24 @@ impl Filesystem for Unpfs {
         fid: &Fid<Self::Fid>,
         _afid: Option<&Fid<Self::Fid>>,
         _uname: &str,
-        _aname: &str,
+        aname: &str,
         _n_uname: u32,
     ) -> Result<Fcall> {
+        // Attach at the directory the client requested (mount -t 9p with a
+        // host:/subdir source); an empty aname attaches at the namespace root.
+        let attach_path = if aname.is_empty() {
+            PathBuf::from("/")
+        } else {
+            normalize_virtual_path(Path::new(aname))?
+        };
+        let node = self.resolve(&attach_path)?;
         {
             let mut vpath = fid.aux.vpath.write().await;
-            *vpath = PathBuf::from("/");
+            *vpath = attach_path;
         }
 
         Ok(Fcall::Rattach {
-            qid: node_qid(&self.resolve(Path::new("/"))?).await?,
+            qid: node_qid(&node).await?,
         })
     }
 
@@ -426,14 +441,14 @@ impl Filesystem for Unpfs {
             dirents.push(DirEntry {
                 qid: node_qid(&node).await?,
                 offset: 0,
-                typ: 0,
+                typ: 4, // DT_DIR
                 name: ".".to_string(),
             });
             let parent = self.child_path(&vpath, "..")?;
             dirents.push(DirEntry {
                 qid: node_qid(&self.resolve(&parent)?).await?,
                 offset: 1,
-                typ: 0,
+                typ: 4, // DT_DIR
                 name: "..".to_string(),
             });
             off
@@ -441,31 +456,61 @@ impl Filesystem for Unpfs {
             off - 1
         } as usize;
 
-        let mut entries_by_name: BTreeMap<String, Qid> = BTreeMap::new();
+        let entries: Arc<Vec<(String, Qid, u8)>> = {
+            let cached = fid.aux.dir_entries.lock().await.clone();
+            if let Some(entries) = cached {
+                entries
+            } else {
+                let mut entries_by_name: BTreeMap<String, (Qid, u8)> = BTreeMap::new();
 
-        if let ResolvedPath::Real { realpath, .. } = &node {
-            let mut entries = ReadDirStream::new(fs::read_dir(realpath).await?);
-            while let Some(entry) = entries.next().await {
-                let entry = entry?;
-                entries_by_name.insert(
-                    entry.file_name().to_string_lossy().into_owned(),
-                    qid_from_attr(&entry.metadata().await?),
+                if let ResolvedPath::Real { realpath, .. } = &node {
+                    let mut entries = ReadDirStream::new(fs::read_dir(realpath).await?);
+                    while let Some(entry) = entries.next().await {
+                        let entry = entry?;
+                        // lstat: qids here must match what rwalk/rgetattr report
+                        // for the same name, or clients revalidate every entry.
+                        let meta = fs::symlink_metadata(entry.path()).await?;
+                        entries_by_name.insert(
+                            entry.file_name().to_string_lossy().into_owned(),
+                            (qid_from_attr(&meta), d_type_from_attr(&meta)),
+                        );
+                    }
+                }
+
+                for name in self.direct_virtual_children(&vpath) {
+                    let child = self.child_path(&vpath, &name)?;
+                    // A mountpoint whose export source is missing must not fail the
+                    // whole listing; hide it instead (direct walks still report the
+                    // underlying error).
+                    let qid = match node_qid(&self.resolve(&child)?).await {
+                        Ok(qid) => qid,
+                        Err(_) => continue,
+                    };
+                    let d_type = if qid.typ.contains(QidType::DIR) {
+                        4 // DT_DIR
+                    } else {
+                        0
+                    };
+                    entries_by_name.insert(name, (qid, d_type));
+                }
+
+                let entries = Arc::new(
+                    entries_by_name
+                        .into_iter()
+                        .map(|(name, (qid, d_type))| (name, qid, d_type))
+                        .collect::<Vec<_>>(),
                 );
+                *fid.aux.dir_entries.lock().await = Some(entries.clone());
+                entries
             }
-        }
+        };
 
-        for name in self.direct_virtual_children(&vpath) {
-            let child = self.child_path(&vpath, &name)?;
-            let qid = node_qid(&self.resolve(&child)?).await?;
-            entries_by_name.insert(name, qid);
-        }
-
-        for (i, (name, qid)) in entries_by_name.into_iter().skip(offset).enumerate() {
+        for (i, (name, qid, d_type)) in entries.iter().skip(offset).enumerate() {
             let dirent = DirEntry {
-                qid,
+                qid: *qid,
                 offset: 2 + offset as u64 + i as u64,
-                typ: 0,
-                name,
+                typ: *d_type,
+                name: name.clone(),
             };
             if dirents.size() + dirent.size() > count {
                 break;

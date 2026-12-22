@@ -54,14 +54,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut listener = mesh::server::MeshListener::new("mesh9p", args.listen.as_deref())?;
 
+    let mut serving: Option<tokio::task::JoinHandle<()>> = None;
     while let Some(stream) = listener.accept().await? {
         let fs = fs.clone();
-        tokio::spawn(async move {
+        serving = Some(tokio::spawn(async move {
             let (readhalf, writehalf) = tokio::io::split(stream);
             if let Err(e) = mesh9p::srv::dispatch(fs, readhalf, writehalf).await {
                 tracing::error!("Error serving 9p connection: {:?}", e);
             }
-        });
+        }));
+    }
+
+    // Stdio (inetd-style) activation delivers exactly one connection and then
+    // ends the accept loop; await the spawned task so the runtime is not shut
+    // down before the connection is served.
+    if let Some(handle) = serving {
+        let _ = handle.await;
     }
 
     Ok(())

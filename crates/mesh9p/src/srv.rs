@@ -306,7 +306,8 @@ where
             _                                                                   => return Err(error::Error::No(EOPNOTSUPP)),
         };
 
-        fut.await?
+        let out = fut.await;
+        out?
     };
 
     /* Drop the fid which the Tclunk contains */
@@ -401,6 +402,9 @@ where
     loop {
         let (stream, peer) = listener.accept().await?;
         info!("accepted: {:?}", peer);
+        // 9p is a request/response protocol; small frames must not sit in
+        // the Nagle buffer waiting for an ACK.
+        let _ = stream.set_nodelay(true);
 
         let fs = filesystem.clone();
         tokio::spawn(async move {
