@@ -13,7 +13,6 @@ export RUST_SDK_ROOT="${RUST_SDK_ROOT:-$DEV_ROOT/rust}"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 flake="${SSH_MESH_FLAKE:-github:costinm/ssh-mesh}"
 mkdir -p "$SSH_MESH_DEV"/{bin,cargo,nix} "$HOME/var/schemas" "$RUST_SDK_ROOT/rustup/toolchains" "$REPO/target"
-ln -sfn "$REPO/scripts/mesh-dev" "$SSH_MESH_DEV/bin/mesh-dev"
 # rust-sdk is a plain Rust distribution (bin/, lib/), NOT a rustup home.
 # Keep the SDK root writable for the optional ESP toolchain link.
 nix build "$flake#rust-sdk" --out-link "$SSH_MESH_DEV/nix/rust-sdk"

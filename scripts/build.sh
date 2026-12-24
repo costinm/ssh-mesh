@@ -236,7 +236,7 @@ stage_opt_tree() {
 
     rm -rf "$package" "$opt/busybox"
     copy_runtime_bins "$src" "$package/bin" $BIN_TARGETS mesh-schema
-    command install -m755 scripts/mesh-dev bin/run_bwrap.sh bin/run_podman.sh "$package/bin/"
+    command install -m755 bin/run_bwrap.sh bin/run_podman.sh "$package/bin/"
     for name in mesh-init ssh-mesh; do
         command install -Dm644 -t "$package/share/mesh/schemas/$name/1" \
             crates/"$name"/resources/schema.json crates/"$name"/resources/tools.json
