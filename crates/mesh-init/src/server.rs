@@ -822,6 +822,20 @@ pub async fn send_request(socket_path: &str, request: &Request) -> Result<Respon
         .and_then(|map| map.remove("method"))
         .and_then(|value| value.as_str().map(str::to_owned))
         .context("mesh-init request omitted method")?;
+    send_control(socket_path, &method, params).await
+}
+
+/// Pivot is dispatched separately from the core Request enum.
+pub async fn send_pivot(socket_path: &str, command: &str) -> Result<Response> {
+    let params = serde_json::json!({"command": command, "stop_services": true});
+    send_control(socket_path, "mesh-init.pivot", params).await
+}
+
+async fn send_control(
+    socket_path: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<Response> {
     let envelope = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,

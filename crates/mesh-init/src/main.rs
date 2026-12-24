@@ -20,6 +20,8 @@ use tracing::info;
 
 use mesh_init::daemon::{Daemon, DaemonConfig};
 
+mod pivot;
+
 #[cfg(target_os = "linux")]
 mod vm_boot;
 
@@ -48,6 +50,10 @@ async fn termination_signal() -> Result<&'static str> {
 #[derive(Parser, Debug)]
 #[clap(name = "mesh-init", version = "0.1.0", trailing_var_arg = true)]
 struct Args {
+    /// Replace the running supervisor, stop services and wait for autostart services.
+    #[arg(long, value_name = "MESH_INIT", conflicts_with = "command")]
+    pivot: Option<std::path::PathBuf>,
+
     /// Command to execute immediately. If omitted, runs as a daemon.
     command: Vec<String>,
 }
@@ -84,6 +90,13 @@ fn supervisor_main(vm: bool) -> Result<()> {
     } else {
         Args::parse()
     };
+    if let Some(target) = args.pivot {
+        anyhow::ensure!(!vm, "pivot is unavailable in VM mode");
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(pivot::run(&get_socket_path(), &target));
+    }
     // Operator commands keep their preview/help output on the invoking terminal.
     let operator_command = args
         .command
