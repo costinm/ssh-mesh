@@ -154,7 +154,7 @@ pub struct ImpersonationRule {
 // ============================================================================
 
 /// Runtime peer identity, resolved from direct connection or delegation.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerIdentity {
     /// Workload identity (FQDN).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +168,69 @@ pub struct PeerIdentity {
     /// Local UID (set for direct UDS connections).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
+}
+
+impl PeerIdentity {
+    /// Unauthenticated caller identity used until transport-level peer auth is present.
+    pub fn anon() -> Self {
+        Self {
+            id: Some("anon".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Direct local Unix peer identity from `SO_PEERCRED`.
+    pub fn from_uid(uid: u32) -> Self {
+        Self {
+            uid: Some(uid),
+            ..Default::default()
+        }
+    }
+
+    /// Build a delegated identity from a principal string.
+    ///
+    /// Empty strings and `"anon"` map to [`Self::anon`]. Strings containing
+    /// `'@'` populate `email`; all other values populate `id`.
+    pub fn from_name(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("anon") {
+            return Self::anon();
+        }
+        if trimmed.contains('@') {
+            Self {
+                email: Some(trimmed.to_owned()),
+                ..Default::default()
+            }
+        } else {
+            Self {
+                id: Some(trimmed.to_owned()),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Returns true when the identity represents an unauthenticated caller.
+    pub fn is_anonymous(&self) -> bool {
+        self.uid.is_none()
+            && self.email.is_none()
+            && matches!(self.id.as_deref(), None | Some("") | Some("anon"))
+    }
+
+    /// Human-readable caller label for logs and error messages.
+    pub fn label(&self) -> String {
+        if let Some(email) = &self.email {
+            email.clone()
+        } else if let Some(id) = &self.id {
+            id.clone()
+        } else if let Some(uid) = self.uid {
+            format!("uid:{uid}")
+        } else if let Some(ip) = &self.ip {
+            ip.clone()
+        } else {
+            "anon".to_owned()
+        }
+    }
 }
 
 /// JSON envelope sent by a delegate as the first line on a connection.
@@ -293,6 +356,60 @@ impl AuthConfig {
         }
 
         Ok(())
+    }
+
+    /// Resolve the effective caller identity for a UDS connection with kernel `peer_uid`.
+    ///
+    /// - Explicit `[[peer]] uid = X, delegate = pattern`: `delegated` is required,
+    ///   must match `pattern` and [`Self::is_peer_allowed`], and `uid` is cleared.
+    /// - Built-in `ssh-mesh` UID (when not overridden by an explicit `delegate` rule):
+    ///   defaults to pattern `"*"`; missing `delegated` resolves to `from_uid(peer_uid)`.
+    ///   When `delegated` is present, `uid` is cleared and [`Self::is_peer_allowed`] is checked.
+    /// - Non-delegates: `delegated` is ignored; authorized UIDs resolve to `from_uid(peer_uid)`.
+    pub fn resolve_uds_peer(
+        &self,
+        peer_uid: u32,
+        current_uid: u32,
+        delegated: Option<&PeerIdentity>,
+    ) -> Result<PeerIdentity, String> {
+        if self.get_delegate(peer_uid).is_some() {
+            let raw = delegated.ok_or_else(|| {
+                format!("delegate UID {peer_uid} must supply caller identity")
+            })?;
+            let mut identity = raw.clone();
+            identity.uid = None;
+            self.validate_delegation(peer_uid, &identity)?;
+            if !self.is_peer_allowed(&identity) {
+                return Err(format!(
+                    "delegated peer '{}' is not allowed",
+                    identity.label()
+                ));
+            }
+            return Ok(identity);
+        }
+
+        if ssh_mesh_uid() == Some(peer_uid) {
+            if let Some(raw) = delegated {
+                let mut identity = raw.clone();
+                identity.uid = None;
+                if identity.id.is_none() && identity.email.is_none() {
+                    return Ok(PeerIdentity::anon());
+                }
+                if !self.is_peer_allowed(&identity) {
+                    return Err(format!(
+                        "delegated peer '{}' is not allowed",
+                        identity.label()
+                    ));
+                }
+                return Ok(identity);
+            }
+            return Ok(PeerIdentity::from_uid(peer_uid));
+        }
+
+        if !self.is_uid_authorized(peer_uid, current_uid) {
+            return Err(format!("unauthorized local peer UID {peer_uid}"));
+        }
+        Ok(PeerIdentity::from_uid(peer_uid))
     }
 
     /// Check whether authenticated identity `from` may act as requested
@@ -835,5 +952,156 @@ to = "*"
         // uid and email should be omitted
         assert!(!json.contains("uid"));
         assert!(!json.contains("email"));
+    }
+
+    #[test]
+    fn test_peer_identity_helpers() {
+        let anon = PeerIdentity::anon();
+        assert!(anon.is_anonymous());
+        assert_eq!(anon.label(), "anon");
+        assert_eq!(PeerIdentity::from_name(""), anon);
+        assert_eq!(PeerIdentity::from_name("  anon "), anon);
+        assert!(PeerIdentity::default().is_anonymous());
+
+        let email = PeerIdentity::from_name("alice@example.com");
+        assert!(!email.is_anonymous());
+        assert_eq!(email.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(email.id, None);
+        assert_eq!(email.label(), "alice@example.com");
+
+        let id = PeerIdentity::from_name("node-1.mesh.local");
+        assert!(!id.is_anonymous());
+        assert_eq!(id.id.as_deref(), Some("node-1.mesh.local"));
+        assert_eq!(id.email, None);
+        assert_eq!(id.label(), "node-1.mesh.local");
+
+        let uid = PeerIdentity::from_uid(1000);
+        assert!(!uid.is_anonymous());
+        assert_eq!(uid.uid, Some(1000));
+        assert_eq!(uid.label(), "uid:1000");
+    }
+
+    #[test]
+    fn test_resolve_uds_peer() {
+        let current_uid = 500;
+        let mesh_uid = ssh_mesh_uid().unwrap_or(DEFAULT_SSH_MESH_UID);
+        let config = AuthConfig {
+            peers: vec![
+                PeerConfig {
+                    uid: Some(1000),
+                    ..Default::default()
+                },
+                PeerConfig {
+                    uid: Some(3001),
+                    delegate: Some("*.example.com".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Direct authorized UIDs
+        assert_eq!(
+            config.resolve_uds_peer(0, current_uid, None).unwrap(),
+            PeerIdentity::from_uid(0)
+        );
+        assert_eq!(
+            config
+                .resolve_uds_peer(ADMIN_UID, current_uid, None)
+                .unwrap(),
+            PeerIdentity::from_uid(ADMIN_UID)
+        );
+        assert_eq!(
+            config
+                .resolve_uds_peer(current_uid, current_uid, None)
+                .unwrap(),
+            PeerIdentity::from_uid(current_uid)
+        );
+        assert_eq!(
+            config.resolve_uds_peer(1000, current_uid, None).unwrap(),
+            PeerIdentity::from_uid(1000)
+        );
+        // Unauthorized UID rejected
+        assert!(config.resolve_uds_peer(10000, current_uid, None).is_err());
+
+        // Non-delegate cannot spoof `from`
+        let spoof = PeerIdentity {
+            email: Some("root@example.com".to_string()),
+            uid: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_uds_peer(1000, current_uid, Some(&spoof))
+                .unwrap(),
+            PeerIdentity::from_uid(1000)
+        );
+
+        // Built-in ssh-mesh without `from` resolves to its UID
+        assert_eq!(
+            config
+                .resolve_uds_peer(mesh_uid, current_uid, None)
+                .unwrap(),
+            PeerIdentity::from_uid(mesh_uid)
+        );
+        // Built-in ssh-mesh forwarding valid identity clears uid
+        let forwarded = config
+            .resolve_uds_peer(mesh_uid, current_uid, Some(&spoof))
+            .unwrap();
+        assert_eq!(forwarded.email.as_deref(), Some("root@example.com"));
+        assert_eq!(forwarded.uid, None);
+        // Built-in ssh-mesh forwarding anon succeeds when no id/email rules exist
+        assert_eq!(
+            config
+                .resolve_uds_peer(mesh_uid, current_uid, Some(&PeerIdentity::anon()))
+                .unwrap(),
+            PeerIdentity::anon()
+        );
+
+        // Explicit delegate requires `from` and enforces pattern
+        assert!(config.resolve_uds_peer(3001, current_uid, None).is_err());
+        let ok_del = PeerIdentity {
+            email: Some("alice@sub.example.com".to_string()),
+            uid: Some(0),
+            ..Default::default()
+        };
+        let resolved = config
+            .resolve_uds_peer(3001, current_uid, Some(&ok_del))
+            .unwrap();
+        assert_eq!(resolved.email.as_deref(), Some("alice@sub.example.com"));
+        assert_eq!(resolved.uid, None);
+        let bad_del = PeerIdentity::from_name("bob@evil.org");
+        assert!(
+            config
+                .resolve_uds_peer(3001, current_uid, Some(&bad_del))
+                .is_err()
+        );
+
+        // Built-in ssh-mesh respects identity allowlist when id/email rules are present
+        let restricted = AuthConfig {
+            peers: vec![PeerConfig {
+                email: Some("alice@example.com".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            restricted
+                .resolve_uds_peer(
+                    mesh_uid,
+                    current_uid,
+                    Some(&PeerIdentity::from_name("alice@example.com"))
+                )
+                .is_ok()
+        );
+        assert!(
+            restricted
+                .resolve_uds_peer(
+                    mesh_uid,
+                    current_uid,
+                    Some(&PeerIdentity::from_name("bob@evil.org"))
+                )
+                .is_err()
+        );
     }
 }

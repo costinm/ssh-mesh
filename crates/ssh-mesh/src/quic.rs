@@ -256,11 +256,17 @@ pub async fn call_cbor_datagram(
 /// [`TaggedRecordHandler`] backed by a [`MeshNode`]'s service registry and router.
 pub struct QuicNodeHandler {
     node: MeshNode,
+    caller: Option<mesh::auth::PeerIdentity>,
 }
 
 impl QuicNodeHandler {
     pub fn new(node: MeshNode) -> Self {
-        Self { node }
+        Self { node, caller: None }
+    }
+
+    pub fn with_caller(mut self, caller: Option<mesh::auth::PeerIdentity>) -> Self {
+        self.caller = caller;
+        self
     }
 
     fn resolve_service(&self, component: &NameOrTag) -> Option<(String, MeshService)> {
@@ -276,7 +282,10 @@ impl QuicNodeHandler {
         }
     }
 
-    async fn dispatch_local(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+    async fn dispatch_local(&self, mut record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+        if let Some(caller) = &self.caller {
+            record.from = Some(caller.clone());
+        }
         if is_probe_start_record(&record) {
             return Ok(handle_probe_start(&self.node, &record).await);
         }
@@ -318,7 +327,10 @@ impl QuicNodeHandler {
             && let Some(activator) = &self.node.router.activator
         {
             let caller = Caller {
-                identity: None,
+                identity: self
+                    .caller
+                    .as_ref()
+                    .and_then(|peer| peer.email.clone().or_else(|| peer.id.clone())),
                 ingress: Ingress::Uds,
                 local: true,
             };
@@ -1637,12 +1649,24 @@ impl TaggedRecordHandler for QuicNodeHandler {
 /// while stream transports strip `to`, write the header, and bridge the remaining
 /// stream bytes (supporting `--in`, `--out`, and `--stream`) bidirectionally.
 /// Requests without `to` dispatch to local `ssh-mesh` services.
-pub async fn handle_gateway_cbor_stream<S>(node: MeshNode, mut stream: S) -> Result<()>
+pub async fn handle_gateway_cbor_stream<S>(node: MeshNode, stream: S) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    handle_gateway_cbor_stream_as(node, stream, None).await
+}
+
+pub async fn handle_gateway_cbor_stream_as<S>(
+    node: MeshNode,
+    mut stream: S,
+    caller: Option<mesh::auth::PeerIdentity>,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     while let Some(header_bytes) = mesh::wire::read_cbor_header_bytes(&mut stream).await? {
         let mut record = mesh::cbor::decode_record(&header_bytes)?;
+        record.from = caller.clone();
         let req_id = record.id.clone();
         let one_way = matches!(record.kind()?, RecordKind::Message);
         let destination = record
@@ -1729,7 +1753,10 @@ where
             return Ok(());
         }
 
-        let outcome = QuicNodeHandler::new(node.clone()).handle_record(record).await;
+        let outcome = QuicNodeHandler::new(node.clone())
+            .with_caller(caller.clone())
+            .handle_record(record)
+            .await;
         if one_way {
             if let Err(err) = outcome {
                 warn!(%err, "gateway_local_message_failed");

@@ -157,6 +157,18 @@ pub async fn run_axum_https_listener(
                 .alpn_protocol()
                 .map(|value| String::from_utf8_lossy(value).into_owned())
                 .unwrap_or_else(|| "(none)".to_owned());
+            let app = if let Some(cert_der) = connection
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                && let Some(name) = super::x509::extract_peer_identity(cert_der.as_ref())
+            {
+                app.layer(axum::Extension(crate::httpauth::Identity {
+                    name,
+                    method: crate::httpauth::AuthMethod::Mtls,
+                }))
+            } else {
+                app
+            };
             let io = TokioIo::new(tls_stream);
 
             if let Err(err) = auto::Builder::new(TokioExecutor::new())

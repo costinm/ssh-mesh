@@ -817,17 +817,20 @@ impl Router {
                         addr.component
                     );
                 }
-                self.open_endpoint(endpoint, &addr).await
+                self.open_endpoint(endpoint, &addr, request.caller).await
             }
         }
     }
 
-    async fn open_endpoint(&self, endpoint: Endpoint, addr: &Address) -> Result<ResolvedTarget> {
+    async fn open_endpoint(
+        &self,
+        endpoint: Endpoint,
+        addr: &Address,
+        caller: Caller,
+    ) -> Result<ResolvedTarget> {
         match endpoint {
-            Endpoint::InProcess(handler) => Ok(ResolvedTarget::Component(handler)),
-            Endpoint::Seqpacket(_) => {
-                bail!("seqpacket endpoints not supported by route_stream yet")
-            }
+            Endpoint::InProcess(handler) => Ok(ResolvedTarget::Component(handler, caller)),
+            Endpoint::Seqpacket(path) => Ok(ResolvedTarget::Seqpacket(path, caller)),
             Endpoint::UdsStream(path) => Ok(ResolvedTarget::Stream(Box::new(
                 tokio::net::UnixStream::connect(path).await?,
             ))),
@@ -842,12 +845,20 @@ impl Router {
     }
 }
 
+fn caller_peer_identity(caller: &Caller) -> mesh::auth::PeerIdentity {
+    match caller.identity.as_deref() {
+        Some(identity) => mesh::auth::PeerIdentity::from_name(identity),
+        None => mesh::auth::PeerIdentity::anon(),
+    }
+}
+
 // Resolution is shared by channel-based ingresses and ingresses that already
 // own a stream. The latter retain synchronous handler/session error propagation.
 enum ResolvedTarget {
     Stream(Box<dyn MeshStream>),
     Handler(Arc<dyn StreamHandler>, StreamRequest),
-    Component(Arc<dyn TaggedRecordHandler>),
+    Component(Arc<dyn TaggedRecordHandler>, Caller),
+    Seqpacket(PathBuf, Caller),
 }
 
 impl ResolvedTarget {
@@ -858,30 +869,79 @@ impl ResolvedTarget {
                 Ok(())
             }
             Self::Handler(handler, request) => handler.handle(request, stream).await,
-            Self::Component(handler) => {
-                mesh::wire::serve_cbor_session(&mut stream, &DynHandler(handler)).await
+            Self::Component(handler, caller) => {
+                mesh::wire::serve_cbor_session(
+                    &mut stream,
+                    &DynHandler {
+                        inner: handler,
+                        peer: caller_peer_identity(&caller),
+                    },
+                )
+                .await
+            }
+            Self::Seqpacket(path, caller) => {
+                mesh::wire::serve_cbor_session(
+                    &mut stream,
+                    &SeqpacketForwardHandler {
+                        path,
+                        peer: caller_peer_identity(&caller),
+                    },
+                )
+                .await
             }
         }
     }
 }
 
-/// Adapts a shared handler to the `Sized` bound of `serve_cbor_session`.
-struct DynHandler(Arc<dyn TaggedRecordHandler>);
+/// Adapts a shared handler to the `Sized` bound of `serve_cbor_session`,
+/// stamping the authenticated caller identity onto every record.
+struct DynHandler {
+    inner: Arc<dyn TaggedRecordHandler>,
+    peer: mesh::auth::PeerIdentity,
+}
 
 #[async_trait::async_trait]
 impl TaggedRecordHandler for DynHandler {
     async fn handle_record(
         &self,
-        record: mesh::tagged::TaggedRecord,
+        mut record: mesh::tagged::TaggedRecord,
     ) -> Result<Option<mesh::tagged::TaggedRecord>> {
-        self.0.handle_record(record).await
+        record.from = Some(self.peer.clone());
+        self.inner.handle_record(record).await
     }
 
     async fn forward_record(
         &self,
-        record: mesh::tagged::TaggedRecord,
+        mut record: mesh::tagged::TaggedRecord,
     ) -> Result<Option<mesh::tagged::TaggedRecord>> {
-        self.0.forward_record(record).await
+        record.from = Some(self.peer.clone());
+        self.inner.forward_record(record).await
+    }
+}
+
+/// Forwards each record on a CBOR stream session over `SOCK_SEQPACKET`,
+/// stamping the authenticated caller identity onto every record.
+struct SeqpacketForwardHandler {
+    path: PathBuf,
+    peer: mesh::auth::PeerIdentity,
+}
+
+#[async_trait::async_trait]
+impl TaggedRecordHandler for SeqpacketForwardHandler {
+    async fn handle_record(
+        &self,
+        mut record: mesh::tagged::TaggedRecord,
+    ) -> Result<Option<mesh::tagged::TaggedRecord>> {
+        record.from = Some(self.peer.clone());
+        mesh::rpc::call_seqpacket_record(&self.path, &record).await
+    }
+
+    async fn forward_record(
+        &self,
+        mut record: mesh::tagged::TaggedRecord,
+    ) -> Result<Option<mesh::tagged::TaggedRecord>> {
+        record.from = Some(self.peer.clone());
+        mesh::rpc::call_seqpacket_record(&self.path, &record).await
     }
 }
 
@@ -1600,16 +1660,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("no component"), "{e}");
-        // Seqpacket is refused.
-        struct Seq;
+        // Seqpacket forwards each record and stamps Caller.identity into `from`.
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("svc.fval");
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (req, _fds) = stream.recv_cbor_record().await.unwrap().unwrap();
+            let reply = TaggedRecord {
+                id: req.id,
+                result: Some(serde_json::json!({
+                    "email": req.from.and_then(|f| f.email),
+                })),
+                ..Default::default()
+            };
+            stream.send_cbor_record(&reply, &[]).await.unwrap();
+        });
+        struct Seq(PathBuf);
         #[async_trait::async_trait]
         impl Locator for Seq {
             async fn locate(&self, _t: &Address) -> Result<Option<Endpoint>> {
-                Ok(Some(Endpoint::Seqpacket("/x".into())))
+                Ok(Some(Endpoint::Seqpacket(self.0.clone())))
             }
         }
         let mut r2 = router();
-        r2.locator = Arc::new(Seq);
+        r2.locator = Arc::new(Seq(sock_path));
         route(
             &r2,
             RouteTarget::Local {
@@ -1618,12 +1693,37 @@ mod tests {
             },
             RoutePolicy::default(),
         );
-        let (s, _p) = duplex();
-        let e = r2
-            .route_stream(req("a.m", caller(None, true)), s)
+        let (s, mut peer) = duplex();
+        let task = tokio::spawn(async move {
+            r2.route_stream(
+                req(
+                    "a.m",
+                    Caller {
+                        identity: Some("alice@example.com".into()),
+                        ingress: Ingress::Ssh,
+                        local: false,
+                    },
+                ),
+                s,
+            )
             .await
-            .unwrap_err();
-        assert!(e.to_string().contains("seqpacket endpoints not supported"));
+        });
+        let request = TaggedRecord {
+            component: NameOrTag::Name("c".into()),
+            method: NameOrTag::Name("ping".into()),
+            id: Some(serde_json::json!(9)),
+            from: Some(mesh::auth::PeerIdentity::from_name("spoof@evil.org")),
+            ..Default::default()
+        };
+        write_cbor_record(&mut peer, &request).await.unwrap();
+        let reply = read_cbor_record(&mut peer).await.unwrap().unwrap();
+        assert_eq!(
+            reply.result,
+            Some(serde_json::json!({"email": "alice@example.com"}))
+        );
+        drop(peer);
+        task.await.unwrap().unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

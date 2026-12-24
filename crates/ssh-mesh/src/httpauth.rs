@@ -302,6 +302,7 @@ impl Secrets {
 pub enum AuthMethod {
     ApiKey,
     Session,
+    Mtls,
 }
 
 /// The authenticated caller; added to the request extensions.
@@ -630,6 +631,9 @@ async fn require_auth(
         return next.run(req).await;
     }
     if (web && matches!(path, LOGIN_PATH | LOGOUT_PATH)) || (!web && auth.is_exempt(path)) {
+        return next.run(req).await;
+    }
+    if req.extensions().get::<Identity>().is_some() {
         return next.run(req).await;
     }
     match auth.authenticate_request(req.headers(), SystemTime::now()) {
@@ -1100,5 +1104,30 @@ mod tests {
             AuthMode::None
         );
         assert_eq!(HttpAuthConfig::default().session_ttl_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn mtls_identity_extension_passes_require_auth() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::Service;
+
+        let a = auth(AuthMode::ApiKey);
+        let mut app = a
+            .apply(axum::Router::new().route("/ok", get(|| async { "ok" })))
+            .layer(axum::Extension(Identity {
+                name: "alice@example.com".to_owned(),
+                method: AuthMethod::Mtls,
+            }));
+        std::future::poll_fn(|cx| {
+            <axum::Router as tower::Service<Request<Body>>>::poll_ready(&mut app, cx)
+        })
+        .await
+        .unwrap();
+        let resp = app
+            .call(Request::builder().uri("/ok").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

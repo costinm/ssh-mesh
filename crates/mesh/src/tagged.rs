@@ -60,6 +60,11 @@ pub struct TaggedRecord {
     /// lane distinct from normal typed fields lets proxy stubs forward large
     /// records without base64 or an intermediate JSON value.
     pub data: Option<Vec<u8>>,
+    /// Authenticated caller identity asserted by a trusted delegate.
+    /// Envelope key 12 (key 11 is reserved for `frpc::envelope` `extensions`).
+    /// Untrusted peers may not supply this field; receivers validate delegation
+    /// or overwrite it from transport credentials.
+    pub from: Option<crate::auth::PeerIdentity>,
 }
 
 /// The envelope kind is derived from field presence; there is intentionally no
@@ -1737,6 +1742,7 @@ pub fn record_from_json(value: &Value) -> Result<TaggedRecord> {
         to: object.get("to").cloned(),
         timeout: object.get("timeout").and_then(Value::as_u64),
         data,
+        from: None,
     };
     record.kind()?;
     Ok(record)

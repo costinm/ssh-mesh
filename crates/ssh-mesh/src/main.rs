@@ -701,7 +701,16 @@ async fn handle_jsonl_stream(
     }
     let prefixed = mesh::wire::PrefixedStream::new(first[0], stream);
     if mesh::wire::is_wire_record_prefix(first[0]) {
-        return ssh_mesh::quic::handle_gateway_cbor_stream((*node).clone(), prefixed).await;
+        return ssh_mesh::quic::handle_gateway_cbor_stream_as(
+            (*node).clone(),
+            prefixed,
+            Some(mesh::auth::PeerIdentity {
+                id: Some(format!("local-uid:{peer_uid}")),
+                uid: Some(peer_uid),
+                ..Default::default()
+            }),
+        )
+        .await;
     }
 
     let registry = ssh_mesh::mcp_proxy::service_registry();

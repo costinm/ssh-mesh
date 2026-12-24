@@ -69,7 +69,8 @@ fn map_wire_err(e: fval::Error) -> anyhow::Error {
 }
 
 /// Encode the format-neutral gateway record as a Part 1 `TAGGED` (`0xF4`) container.
-/// Root keys are strictly ascending (`1..=10`) so the same schema IDs are valid protobuf field numbers.
+/// Root keys are strictly ascending (`1..=12`, with key 11 reserved for `frpc` extensions)
+/// so the same schema IDs are valid protobuf field numbers.
 pub fn encode_record(record: &TaggedRecord) -> Result<Vec<u8>> {
     record.kind()?;
     let mut encoder = Encoder::to_vec();
@@ -113,6 +114,10 @@ pub fn encode_record(record: &TaggedRecord) -> Result<Vec<u8>> {
     if let Some(data) = &record.data {
         encoder.u64(10).map_err(map_wire_err)?;
         encoder.bytes(data).map_err(map_wire_err)?;
+    }
+    if let Some(from) = &record.from {
+        encoder.u64(12).map_err(map_wire_err)?;
+        encode_value(&mut encoder, &serde_json::to_value(from)?)?;
     }
     encoder.end().map_err(map_wire_err)?;
     Ok(encoder.finish_vec())
@@ -233,6 +238,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
     let mut to = None;
     let mut timeout = None;
     let mut data = None;
+    let mut from = None;
 
     while !decoder.consume_break() {
         let key = decoder.u64().map_err(map_wire_err)?;
@@ -264,6 +270,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
             8 => timeout = Some(decoder.u64().map_err(map_wire_err)?),
             9 => to = Some(decode_value(&mut decoder)?),
             10 => data = Some(decoder.bytes().map_err(map_wire_err)?.to_vec()),
+            12 => from = Some(decode_peer_identity(decode_value(&mut decoder)?)?),
             _ => decoder.skip().map_err(map_wire_err)?,
         }
     }
@@ -290,6 +297,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
         to,
         timeout,
         data,
+        from,
     };
     if is_reply {
         record.component = NameOrTag::default();
@@ -804,6 +812,10 @@ pub fn encode_flat_record(record: &TaggedRecord) -> Result<Vec<u8>> {
         b.u64(10).map_err(map_wire_err)?;
         b.bytes(data).map_err(map_wire_err)?;
     }
+    if let Some(from) = &record.from {
+        b.u64(12).map_err(map_wire_err)?;
+        encode_flat_value(&mut b, &serde_json::to_value(from)?)?;
+    }
     b.end().map_err(map_wire_err)?;
     b.finish_vec().map_err(map_wire_err)
 }
@@ -829,6 +841,7 @@ pub fn decode_flat_record(bytes: &[u8]) -> Result<TaggedRecord> {
     let mut to = None;
     let mut timeout = None;
     let mut data = None;
+    let mut from = None;
 
     for i in 0..count {
         let (k, v) = root.pair_at(i).map_err(map_wire_err)?;
@@ -861,6 +874,7 @@ pub fn decode_flat_record(bytes: &[u8]) -> Result<TaggedRecord> {
             8 => timeout = Some(v.as_u64().map_err(map_wire_err)?),
             9 => to = Some(decode_flat_val(v)?),
             10 => data = Some(v.as_bytes().map_err(map_wire_err)?.to_vec()),
+            12 => from = Some(decode_peer_identity(decode_flat_val(v)?)?),
             _ => {}
         }
     }
@@ -885,6 +899,7 @@ pub fn decode_flat_record(bytes: &[u8]) -> Result<TaggedRecord> {
         to,
         timeout,
         data,
+        from,
     };
     if is_reply {
         record.component = NameOrTag::default();
@@ -914,6 +929,14 @@ pub fn decode_flat_value_bytes(bytes: &[u8]) -> Result<Value> {
     let flat = Flat::from_bytes(bytes).map_err(map_wire_err)?;
     flat.validate_all().map_err(map_wire_err)?;
     decode_flat_val(flat.root())
+}
+
+fn decode_peer_identity(value: Value) -> Result<crate::auth::PeerIdentity> {
+    match value {
+        Value::String(name) => Ok(crate::auth::PeerIdentity::from_name(name)),
+        other => serde_json::from_value(other)
+            .map_err(|e| anyhow!("invalid tagged record `from` identity: {e}")),
+    }
 }
 
 fn encode_flat_name_or_tag(
@@ -1343,5 +1366,39 @@ mod tests {
         };
         let decoded = decode_record(&encode_record(&record).unwrap()).unwrap();
         assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn record_from_round_trips_fval2_and_fval4() {
+        let record = TaggedRecord {
+            component: NameOrTag::Name("transport".into()),
+            method: NameOrTag::Name("set".into()),
+            id: Some(json!(7)),
+            from: Some(crate::auth::PeerIdentity {
+                email: Some("alice@example.com".into()),
+                id: Some("web".into()),
+                ip: Some("10.0.0.2".into()),
+                uid: Some(1000),
+            }),
+            ..Default::default()
+        };
+        let wire = encode_record(&record).unwrap();
+        assert_eq!(decode_record(&wire).unwrap(), record);
+
+        let flat = encode_flat_record(&record).unwrap();
+        assert_eq!(decode_flat_record(&flat).unwrap(), record);
+
+        let anon_record = TaggedRecord {
+            from: Some(crate::auth::PeerIdentity::anon()),
+            ..record
+        };
+        assert_eq!(
+            decode_record(&encode_record(&anon_record).unwrap()).unwrap(),
+            anon_record
+        );
+        assert_eq!(
+            decode_flat_record(&encode_flat_record(&anon_record).unwrap()).unwrap(),
+            anon_record
+        );
     }
 }

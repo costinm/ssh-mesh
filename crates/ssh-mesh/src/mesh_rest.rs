@@ -267,6 +267,13 @@ impl MeshServiceRegistry {
             .expect("mesh service registry lock poisoned") = key.filter(|key| !key.is_empty());
     }
 
+    pub fn has_api_key(&self) -> bool {
+        self.api_key
+            .read()
+            .expect("mesh service registry lock poisoned")
+            .is_some()
+    }
+
     /// Returns whether a valid query parameter should be persisted as a
     /// cookie. Query parameters take precedence over a cookie so callers can
     /// rotate a local key without clearing browser state.
@@ -623,20 +630,42 @@ pub(crate) async fn dispatch(
     }
 }
 
+fn resolved_http_caller(
+    identity: Option<&crate::httpauth::Identity>,
+    has_api_key: bool,
+) -> mesh::auth::PeerIdentity {
+    if let Some(identity) = identity {
+        mesh::auth::PeerIdentity::from_name(&identity.name)
+    } else if has_api_key {
+        mesh::auth::PeerIdentity::from_name("http-apikey")
+    } else {
+        mesh::auth::PeerIdentity::anon()
+    }
+}
+
 async fn post_record(
     State(state): State<AppState>,
     Path(service_name): Path<String>,
     Query(query): Query<DeliveryQuery>,
     headers: HeaderMap,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
     body: Bytes,
 ) -> Response {
-    let persist = match state
-        .mesh_services()
-        .authorize(query.apikey.as_deref(), &headers)
-    {
-        Ok(persist) => persist,
-        Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+    let persist = if identity.is_some() {
+        false
+    } else {
+        match state
+            .mesh_services()
+            .authorize(query.apikey.as_deref(), &headers)
+        {
+            Ok(persist) => persist,
+            Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+        }
     };
+    let caller = resolved_http_caller(
+        identity.as_ref().map(|ext| &ext.0),
+        state.mesh_services().has_api_key(),
+    );
     let cbor = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -673,6 +702,7 @@ async fn post_record(
             record.to = Some(Value::String(to.clone()));
         }
         let one_way = prepare_delivery(state.mesh_services(), &query, &mut record)?;
+        record.from = Some(caller);
         let service = state.mesh_services().service(&service_name)?;
         let response = dispatch(&service, record.clone()).await?;
         if one_way {
@@ -726,15 +756,24 @@ async fn post_call(
     Path((service_name, method)): Path<(String, String)>,
     Query(query): Query<DeliveryQuery>,
     headers: HeaderMap,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
     body: Bytes,
 ) -> Response {
-    let persist = match state
-        .mesh_services()
-        .authorize(query.apikey.as_deref(), &headers)
-    {
-        Ok(persist) => persist,
-        Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+    let persist = if identity.is_some() {
+        false
+    } else {
+        match state
+            .mesh_services()
+            .authorize(query.apikey.as_deref(), &headers)
+        {
+            Ok(persist) => persist,
+            Err(error) => return error_response(StatusCode::UNAUTHORIZED, error),
+        }
     };
+    let caller = resolved_http_caller(
+        identity.as_ref().map(|ext| &ext.0),
+        state.mesh_services().has_api_key(),
+    );
     let format = match response_format(&query) {
         Ok(format) => format,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
@@ -759,6 +798,7 @@ async fn post_call(
             record.to = Some(Value::String(to.clone()));
         }
         let one_way = prepare_delivery(state.mesh_services(), &query, &mut record)?;
+        record.from = Some(caller);
         let response = dispatch(&service, record.clone()).await?;
         if one_way {
             if response.is_some() {
@@ -1027,22 +1067,31 @@ async fn post_json_rpc(
     State(state): State<AppState>,
     Query(query): Query<DeliveryQuery>,
     headers: HeaderMap,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
     body: Bytes,
 ) -> Response {
-    let persist = match state
-        .mesh_services()
-        .authorize(query.apikey.as_deref(), &headers)
-    {
-        Ok(persist) => persist,
-        Err(error) => {
-            return json_rpc_error_response(
-                StatusCode::UNAUTHORIZED,
-                Value::Null,
-                -32001,
-                error.to_string(),
-            );
+    let persist = if identity.is_some() {
+        false
+    } else {
+        match state
+            .mesh_services()
+            .authorize(query.apikey.as_deref(), &headers)
+        {
+            Ok(persist) => persist,
+            Err(error) => {
+                return json_rpc_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    Value::Null,
+                    -32001,
+                    error.to_string(),
+                );
+            }
         }
     };
+    let caller = resolved_http_caller(
+        identity.as_ref().map(|ext| &ext.0),
+        state.mesh_services().has_api_key(),
+    );
     let req: JsonRpcHttpRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(error) => {
@@ -1105,6 +1154,7 @@ async fn post_json_rpc(
                 state.mesh_services().assign_request_id(&mut record);
             }
         }
+        record.from = Some(caller);
         let response = dispatch(&service, record.clone()).await?;
         if one_way {
             return Ok::<_, anyhow::Error>(json!({
@@ -1613,6 +1663,7 @@ mod tests {
             State(state.clone()),
             Query(DeliveryQuery::default()),
             HeaderMap::new(),
+            None,
             body.clone(),
         )
         .await;
@@ -1625,6 +1676,7 @@ mod tests {
             State(state.clone()),
             Query(DeliveryQuery::default()),
             x_api_headers,
+            None,
             body.clone(),
         )
         .await;
@@ -1648,6 +1700,7 @@ mod tests {
             State(state),
             Query(DeliveryQuery::default()),
             bearer_headers,
+            None,
             body,
         )
         .await;
@@ -1866,6 +1919,7 @@ mod tests {
             Path(("postcall_demo".to_owned(), "postcall_demo.info".to_owned())),
             Query(DeliveryQuery::default()),
             HeaderMap::new(),
+            None,
             Bytes::from_static(b"{}"),
         )
         .await;
@@ -1888,6 +1942,7 @@ mod tests {
                 ..Default::default()
             }),
             HeaderMap::new(),
+            None,
             Bytes::from_static(b"{}"),
         )
         .await;
@@ -1973,6 +2028,7 @@ mod tests {
             Path(("visibility_demo".to_owned(), "visibility_demo.ping".to_owned())),
             Query(DeliveryQuery::default()),
             HeaderMap::new(),
+            None,
             Bytes::from_static(b"{}"),
         )
         .await;
@@ -1986,9 +2042,93 @@ mod tests {
             )),
             Query(DeliveryQuery::default()),
             HeaderMap::new(),
+            None,
             Bytes::from_static(b"{}"),
         )
         .await;
         assert_eq!(private_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn post_record_stamps_and_overwrites_caller_identity() {
+        struct CaptureFrom(Arc<std::sync::Mutex<Option<mesh::auth::PeerIdentity>>>);
+
+        #[async_trait]
+        impl TaggedRecordHandler for CaptureFrom {
+            async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+                *self.0.lock().unwrap() = record.from.clone();
+                Ok(Some(TaggedRecord {
+                    id: record.id,
+                    result: Some(json!({"ok": true})),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.set_api_key(None);
+        node.mesh_services.register(
+            "cap",
+            MeshService {
+                backend: MeshServiceBackend::Direct(Arc::new(CaptureFrom(captured.clone()))),
+                encoding: MeshServiceEncoding::TaggedCbor,
+                component: "cap".to_owned(),
+            },
+        );
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node.clone(),
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let spoofed = TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("cap".into()),
+            method: mesh::tagged::NameOrTag::Name("ping".into()),
+            id: Some(json!(1)),
+            from: Some(mesh::auth::PeerIdentity::from_name("root@example.com")),
+            ..Default::default()
+        };
+        let cbor_body = Bytes::from(encode_record(&spoofed).unwrap());
+        let mut cbor_headers = HeaderMap::new();
+        cbor_headers.insert(header::CONTENT_TYPE, "application/cbor".parse().unwrap());
+
+        // Without identity or API key: stamped as anon, overwriting spoofed `from`
+        let resp = post_record(
+            State(state.clone()),
+            Path("cap".to_owned()),
+            Query(DeliveryQuery::default()),
+            cbor_headers.clone(),
+            None,
+            cbor_body.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(mesh::auth::PeerIdentity::anon())
+        );
+
+        // With API key configured, mTLS/httpauth Identity bypasses shared key and stamps identity
+        node.mesh_services.set_api_key(Some("secret".to_owned()));
+        let resp = post_record(
+            State(state),
+            Path("cap".to_owned()),
+            Query(DeliveryQuery::default()),
+            cbor_headers,
+            Some(axum::Extension(crate::httpauth::Identity {
+                name: "alice@example.com".to_owned(),
+                method: crate::httpauth::AuthMethod::Mtls,
+            })),
+            cbor_body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(mesh::auth::PeerIdentity::from_name("alice@example.com"))
+        );
     }
 }
