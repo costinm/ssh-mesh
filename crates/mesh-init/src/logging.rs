@@ -1,4 +1,4 @@
-//! Supervisor-specific log location and system-account access policy.
+//! Supervisor-specific log location and admin-account access policy.
 
 use mesh::logging::{LogFileAccess, StdioCapture};
 use std::io;
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub struct ProcessLogging {
     /// Shared operational log directory.
     pub directory: PathBuf,
-    /// System-account ownership and regular-file permissions.
+    /// Admin-account ownership and regular-file permissions.
     pub access: LogFileAccess,
     capture_output: bool,
 }
@@ -30,7 +30,7 @@ impl ProcessLogging {
 }
 
 /// Resolve the supervisor's log location and access policy before starting threads.
-/// Root uses the system application's logs directory; non-root uses `$HOME/logs`.
+/// Root uses the admin application's logs directory; non-root uses `$HOME/logs`.
 /// `MESH_LOG_DIR` overrides the location. No structured file is pre-created:
 /// common tracing resolves MESH_LOG_FILE/MESH_SERVICE_NAME and owns that file.
 pub fn prepare_process_logging(capture_output: bool) -> io::Result<ProcessLogging> {
@@ -40,7 +40,7 @@ pub fn prepare_process_logging(capture_output: bool) -> io::Result<ProcessLoggin
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             if root {
-                mesh::paths::AppPaths::for_app("system").logs
+                mesh::paths::AppPaths::for_app("admin").logs
             } else {
                 std::env::var_os("HOME")
                     .map(PathBuf::from)
@@ -49,8 +49,7 @@ pub fn prepare_process_logging(capture_output: bool) -> io::Result<ProcessLoggin
             }
         });
     let owner = if root {
-        mesh::auth::system_uid()
-            .and_then(users::get_user_by_uid)
+        users::get_user_by_uid(mesh::auth::ADMIN_UID)
             .map(|user| (user.uid(), user.primary_group_id()))
     } else {
         None

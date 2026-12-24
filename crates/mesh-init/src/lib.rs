@@ -1,4 +1,5 @@
 pub mod activation;
+mod compartment;
 /// Generated API data types from the normative mesh-init API.md catalog.
 #[doc(hidden)]
 pub mod api;

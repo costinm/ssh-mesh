@@ -24,7 +24,7 @@ RUN RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --locked --target x86_64-unknown-linux-musl --release --workspace --bins
 
 RUN set -eu; \
-    mkdir -p /staging/opt/ssh-mesh/bin /staging/opt/ssh-mesh/share/mesh-init/defaults /staging/etc/ssl/certs /staging/home/system/etc/mesh-init && \
+    mkdir -p /staging/opt/ssh-mesh/bin /staging/opt/ssh-mesh/share/mesh-init/defaults /staging/etc/ssl/certs /staging/home/admin/etc/mesh-init && \
     for bin in mesh-init ssh-mesh mesh mesh-schema h2t meshkeys mesh9p sftp-server ssh-config; do \
         cp "/src/target/x86_64-unknown-linux-musl/release/$bin" "/staging/opt/ssh-mesh/bin/$bin"; \
     done && \
@@ -43,7 +43,7 @@ RUN set -eu; \
         fi; \
     done && \
     cp -r /src/crates/mesh-init/defaults/. /staging/opt/ssh-mesh/share/mesh-init/defaults/ && \
-    cp /src/crates/mesh-init/defaults/ssh-mesh.toml /staging/home/system/etc/mesh-init/ssh-mesh.toml && \
+    cp /src/crates/mesh-init/defaults/ssh-mesh.toml /staging/home/admin/etc/mesh-init/ssh-mesh.toml && \
     for app in ssh-mesh mesh-init mesh; do \
         if [ -d "/src/crates/$app/resources" ]; then \
             mkdir -p "/staging/opt/ssh-mesh/share/mesh/schemas/$app/1"; \

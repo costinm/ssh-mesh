@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -13,31 +14,42 @@ use crate::config::AppConfig;
 // Another service of the same UID must not observe mkdir before fchown.
 static PREPARE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-pub(super) fn configure(cmd: &mut Command, config: &AppConfig) {
+pub(super) fn configure(cmd: &mut Command, config: &AppConfig) -> io::Result<()> {
     let Some(uid) = config.uid.filter(|uid| *uid != 0) else {
-        return;
+        return Ok(());
     };
-    if unsafe { libc::geteuid() } != 0 || config.env.contains_key("XDG_RUNTIME_DIR") {
-        return;
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let managed = config.activation_mode == crate::config::ServiceActivationMode::Managed;
+    if !managed && config.env.contains_key("XDG_RUNTIME_DIR") {
+        return Ok(());
+    }
+    let protected = !matches!(
+        super::parse_protect_home(config.protect_home.as_deref()),
+        Ok(None)
+    );
+    if managed && protected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ProtectHome blocks the writable /run/user directory required by managed templates",
+        ));
     }
     let gid = config.gid.unwrap_or_else(|| unsafe { libc::getegid() });
     if let Some(root) = config.root_directory.as_deref() {
         configure_for_root(cmd, config, Path::new(root), uid, gid, Path::new("/run"));
-        return;
+        return Ok(());
     }
-    if std::env::var_os("XDG_RUNTIME_DIR").is_some()
-        || !matches!(
-            super::parse_protect_home(config.protect_home.as_deref()),
-            Ok(None)
-        )
-    {
-        return;
+    if !managed && (std::env::var_os("XDG_RUNTIME_DIR").is_some() || protected) {
+        return Ok(());
     }
 
-    match prepare(Path::new("/run"), uid, gid) {
+    let users = crate::config::run_user_base();
+    match prepare(&users, uid, gid) {
         Ok(()) => {
-            cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+            cmd.env("XDG_RUNTIME_DIR", users.join(uid.to_string()));
         }
+        Err(error) if managed => return Err(error),
         Err(error) => tracing::warn!(
             service = %config.name,
             uid,
@@ -45,6 +57,7 @@ pub(super) fn configure(cmd: &mut Command, config: &AppConfig) {
             "user_runtime_directory_unavailable"
         ),
     }
+    Ok(())
 }
 
 fn configure_for_root(
@@ -68,7 +81,7 @@ fn configure_for_root(
             Ok((src, _, false)) if src == runtime_path
         )
     });
-    if binds_host_user_runtime && let Err(error) = prepare(run_base, uid, gid) {
+    if binds_host_user_runtime && let Err(error) = prepare(&run_base.join("user"), uid, gid) {
         tracing::warn!(
             service = %config.name,
             uid,
@@ -79,15 +92,21 @@ fn configure_for_root(
     cmd.env("XDG_RUNTIME_DIR", &runtime_path);
 }
 
-fn prepare(run: &Path, uid: u32, gid: u32) -> io::Result<()> {
+fn prepare(base: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let _guard = PREPARE.lock();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid runtime base");
+    if !base.is_absolute() {
+        return Err(invalid());
+    }
+    let name =
+        CString::new(base.file_name().ok_or_else(invalid)?.as_bytes()).map_err(|_| invalid())?;
     let run = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(run)?;
+        .open(base.parent().ok_or_else(invalid)?)?;
     let owner = unsafe { libc::geteuid() };
     check_parent(&run, owner)?;
-    let (users, created) = open_or_create(&run, c"user", 0o755)?;
+    let (users, created) = open_or_create(&run, &name, 0o755)?;
     if created {
         users.set_permissions(Permissions::from_mode(0o755))?;
     }
@@ -149,14 +168,15 @@ mod tests {
     fn creates_and_reuses_private_runtime() {
         let run = tempfile::tempdir().unwrap();
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        prepare(run.path(), uid, gid).unwrap();
-        let runtime = run.path().join("user").join(uid.to_string());
+        let base = run.path().join("custom");
+        prepare(&base, uid, gid).unwrap();
+        let runtime = base.join(uid.to_string());
         let meta = runtime.metadata().unwrap();
         assert_eq!(
             (meta.uid(), meta.gid(), meta.mode() & 0o7777),
             (uid, gid, 0o700)
         );
-        prepare(run.path(), uid, gid).unwrap();
+        prepare(&base, uid, gid).unwrap();
         assert_eq!(runtime.metadata().unwrap().ino(), meta.ino());
     }
 
@@ -168,17 +188,17 @@ mod tests {
         std::fs::create_dir(&users).unwrap();
         let runtime = users.join(uid.to_string());
         symlink(run.path(), &runtime).unwrap();
-        assert!(prepare(run.path(), uid, gid).is_err());
+        assert!(prepare(&users, uid, gid).is_err());
         assert!(runtime.is_symlink());
 
         std::fs::remove_file(&runtime).unwrap();
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, Permissions::from_mode(0o755)).unwrap();
-        assert!(prepare(run.path(), uid, gid).is_err());
+        assert!(prepare(&users, uid, gid).is_err());
         assert_eq!(runtime.metadata().unwrap().mode() & 0o7777, 0o755);
 
         std::fs::set_permissions(&users, Permissions::from_mode(0o777)).unwrap();
-        assert!(prepare(run.path(), uid, gid).is_err());
+        assert!(prepare(&users, uid, gid).is_err());
     }
 
     #[test]
@@ -200,7 +220,14 @@ mod tests {
             ..Default::default()
         };
         let mut cmd_no_run = Command::new("/bin/true");
-        configure_for_root(&mut cmd_no_run, &cfg_no_run, &root_no_run, uid, gid, &host_run);
+        configure_for_root(
+            &mut cmd_no_run,
+            &cfg_no_run,
+            &root_no_run,
+            uid,
+            gid,
+            &host_run,
+        );
         let removed = cmd_no_run
             .get_envs()
             .find(|(k, _)| *k == "XDG_RUNTIME_DIR")

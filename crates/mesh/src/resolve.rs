@@ -541,7 +541,7 @@ fn service_config_candidates(service: &str) -> Vec<PathBuf> {
         return vec![if source.is_dir() { source.join(format!("{service}.toml")) } else { source }];
     }
     vec![
-        PathBuf::from(format!("/home/system/etc/mesh-init/{service}.toml")),
+        PathBuf::from(format!("/home/admin/etc/mesh-init/{service}.toml")),
         PathBuf::from(format!("etc/mesh-init/{service}.toml")),
     ]
 }

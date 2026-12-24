@@ -1,7 +1,7 @@
 # Packaged mesh-init defaults
 
 These files are installed under `/opt/ssh-mesh/share/mesh-init/defaults` and
-seeded into the mutable configuration directory (`/home/system/etc/mesh-init`
+seeded into the mutable configuration directory (`/home/admin/etc/mesh-init`
 as root) on first start.
 
 Rules:
@@ -19,5 +19,5 @@ Rules:
 Mutable operator state (never packaged, never seeded):
 
 - `/home/ssh-mesh/etc/authorized_keys` — SSH public keys allowed by ssh-mesh.
-- `/home/system/etc/uidmap` — service identity allocations.
-- Logs and runtime state under `/home/system/logs` and `/run/mesh`.
+- `/home/admin/etc/uidmap` — service identity allocations.
+- Logs and runtime state under `/home/admin/logs` and `/run/mesh`.

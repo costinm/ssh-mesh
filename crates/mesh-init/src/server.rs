@@ -1,7 +1,7 @@
 //! UDS control server for the mesh-init daemon.
 //!
 //! Accepts JSON-lines requests over a Unix domain socket with peer credential
-//! verification. Only root (UID 0) or the daemon's own UID may connect.
+//! verification. Authorize requests by peer UID and reject compartment peers.
 
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -211,6 +211,9 @@ impl ControlServer {
                         continue;
                     }
                 };
+                if crate::compartment::blocked_peer(peer_uid) {
+                    continue;
+                }
                 let permit = match seqpacket_slots.clone().acquire_owned().await {
                     Ok(permit) => permit,
                     Err(_) => break,
@@ -269,6 +272,9 @@ impl ControlServer {
 
             let peer_uid = peer_cred.uid();
             let peer_gid = peer_cred.gid();
+            if crate::compartment::blocked_peer(peer_uid) {
+                continue;
+            }
 
             // Admit the connection so request-level policy can distinguish the
             // safe `reload` operation from privileged lifecycle/observer calls.
@@ -334,7 +340,7 @@ async fn handle_seqpacket_connection(
                         &response_error(
                             id,
                             format!(
-                                "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                                "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
                             )
                             .into(),
                         ),
@@ -401,7 +407,7 @@ async fn handle_seqpacket_connection(
                 } else if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid)
                 {
                     Response::err(format!(
-                        "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                        "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
                     ))
                 } else {
                     match CONTROL_REGISTRY.dispatch(&method, &params).await {
@@ -496,7 +502,7 @@ async fn handle_connection(
             Ok(ControlRequest::Common { method, params }) => {
                 if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
                     Response::err(format!(
-                        "permission denied: {method} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+                        "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
                     ))
                 } else {
                     match CONTROL_REGISTRY.dispatch(&method, &params).await {
@@ -568,7 +574,7 @@ fn is_mutating_common_method(method: &str) -> bool {
 
 fn is_admin_peer_authorized_for(peer_uid: u32, current_uid: u32) -> bool {
     if current_uid == 0 {
-        mesh::auth::is_system_or_root(peer_uid)
+        mesh::auth::is_admin_or_root(peer_uid)
     } else {
         peer_uid == 0 || peer_uid == current_uid
     }
@@ -890,6 +896,29 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         let parsed: Response = serde_json::from_str(&json).unwrap();
         assert!(parsed.success);
+    }
+
+    #[test]
+    fn compartment_numeric_request_needs_no_template_or_ssh_identity() {
+        let request = decode_tagged_request(&TaggedRecord {
+            component: NameOrTag::Tag(3),
+            method: NameOrTag::Tag(16),
+            id: Some(json!(1)),
+            env: [
+                (NameOrTag::Tag(9), json!(1)),
+                (NameOrTag::Tag(10), json!("work")),
+                (NameOrTag::Tag(11), json!(["/opt/editor", "a b"])),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            matches!(request, ControlRequest::Core(Request::StartTerminal {
+            compartment: Some(profile), argv: Some(args), uid: None, home: None, ..
+        }) if profile == "work" && args == ["/opt/editor", "a b"])
+        );
     }
 
     #[test]
@@ -1542,9 +1571,8 @@ mod tests {
     #[test]
     fn common_mutating_admin_auth_follows_root_and_daemon_uid_policy() {
         assert!(is_admin_peer_authorized_for(0, 0));
-        if let Some(sys_uid) = mesh::auth::system_uid() {
-            assert!(is_admin_peer_authorized_for(sys_uid, 0));
-        }
+        assert!(is_admin_peer_authorized_for(mesh::auth::ADMIN_UID, 0));
+        assert!(!is_admin_peer_authorized_for(1000, 0));
         assert!(!is_admin_peer_authorized_for(150, 0));
         assert!(!is_admin_peer_authorized_for(65534, 0));
         assert!(is_admin_peer_authorized_for(0, 1000));
@@ -1918,6 +1946,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_requires_admin_even_without_policy_hooks() {
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        for peer in [150, 1000, 2000, 10000, 65534] {
+            if peer == unsafe { libc::getuid() } {
+                continue;
+            }
+            let (reply, scheduled) = schedule_and_spawn_shutdown(&daemon, peer, 100).await;
+            assert!(!scheduled && !reply.success);
+            assert!(reply.error.unwrap().contains("permission denied"));
+        }
+    }
+
+    #[tokio::test]
     async fn socket_shutdown_enforces_control_request_hook_before_acknowledging() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -2001,9 +2045,7 @@ rules = [
         let mut line = String::new();
 
         writer
-            .write_all(
-                br#"{"jsonrpc":"2.0","id":92,"method":"mesh-init.shutdown","params":{}}"#,
-            )
+            .write_all(br#"{"jsonrpc":"2.0","id":92,"method":"mesh-init.shutdown","params":{}}"#)
             .await
             .unwrap();
         writer.write_all(b"\n").await.unwrap();

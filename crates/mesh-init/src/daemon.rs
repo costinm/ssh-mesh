@@ -27,14 +27,16 @@ mod terminal;
 
 use self::terminal::TerminalSession;
 
+#[derive(Debug, thiserror::Error)]
+#[error("memory admission refused")]
+pub(crate) struct MemoryPressure;
+
 // ============================================================================
 // Daemon
 // ============================================================================
 
 /// Default non-root UIDs permitted to act as a different user (i.e. spawn or
 /// control a process whose UID differs from the peer's).
-///
-/// - `1000` — the `system` service account
 ///
 /// The ssh-mesh UID (resolved via `mesh::auth::ssh_mesh_uid`, env var
 /// `MESH_SSH_MESH_UID`, default 150) is included because it must spawn shells
@@ -43,11 +45,8 @@ use self::terminal::TerminalSession;
 /// Root (UID 0) is always privileged. The full list can be overridden with the
 /// `MESH_INIT_PRIVILEGED_UIDS` env var (comma-separated).
 ///
-/// **Note:** UID 1000 (system) is root-equivalent for all mesh-init
-/// permissions, including system-wide observer methods. The ssh-mesh UID
-/// (default 150) is trusted for terminal/start operations and impersonation
-/// but NOT for observer methods — see [`require_system_or_root`].
-fn privileged_uids() -> Vec<u32> {
+/// Configuration authorship and desktop launch access do not grant impersonation.
+pub(crate) fn privileged_uids() -> Vec<u32> {
     if let Ok(v) = std::env::var("MESH_INIT_PRIVILEGED_UIDS") {
         let parsed: Vec<u32> = v
             .split(',')
@@ -58,9 +57,6 @@ fn privileged_uids() -> Vec<u32> {
         }
     }
     let mut uids = vec![0];
-    if let Some(sys) = mesh::auth::system_uid() {
-        uids.push(sys);
-    }
     if let Some(mesh) = mesh::auth::ssh_mesh_uid() {
         if !uids.contains(&mesh) {
             uids.push(mesh);
@@ -69,33 +65,33 @@ fn privileged_uids() -> Vec<u32> {
     uids
 }
 
-/// Require that the peer is root (0) or the system UID.
+/// Require that the peer is root (0) or the admin UID.
 ///
 /// Used by system-wide observer methods (`freeze_process`, `move_process`,
 /// `cgroup_high`, `clear_refs`, `freeze_cgroup`) that operate on arbitrary
 /// PIDs or cgroup paths. The ssh-mesh UID is **not**
 /// sufficient for these operations — they must use the named-service APIs
 /// (`start`/`stop`/`freeze`/`unfreeze`) instead.
-fn require_system_or_root(peer_uid: u32) -> Result<(), Response> {
-    if mesh::auth::is_system_or_root(peer_uid) {
+fn require_admin_or_root(peer_uid: u32) -> Result<(), Response> {
+    if mesh::auth::is_admin_or_root(peer_uid) {
         Ok(())
     } else {
         Err(Response::err(format!(
-            "permission denied: system-wide observer methods require root or system UID; peer UID {} is not authorized",
+            "permission denied: system-wide observer methods require root or admin UID; peer UID {} is not authorized",
             peer_uid
         )))
     }
 }
 
 /// Require that the peer is authorized to perform daemon-level administrative
-/// mutations (`pivot`, runtime `config_dir` `add`/`remove`).
+/// mutations (shutdown, events and reload).
 ///
-/// When running as root (UID 0), requires root or the configured `system` UID.
+/// When running as root (UID 0), requires root or the admin UID.
 /// When running unprivileged, allows the daemon's own UID or root.
 fn require_daemon_admin_authorized(peer_uid: u32, action: &str) -> Result<(), Response> {
     let current_uid = unsafe { libc::getuid() };
     let authorized = if current_uid == 0 {
-        mesh::auth::is_system_or_root(peer_uid)
+        mesh::auth::is_admin_or_root(peer_uid)
     } else {
         peer_uid == 0 || peer_uid == current_uid
     };
@@ -103,23 +99,28 @@ fn require_daemon_admin_authorized(peer_uid: u32, action: &str) -> Result<(), Re
         Ok(())
     } else {
         Err(Response::err(format!(
-            "permission denied: {action} requires root or system UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
+            "permission denied: {action} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
         )))
     }
 }
 
 /// Require that the peer is authorized to replace the `mesh-init` process (`exec`).
 ///
-/// When running as root (UID 0), requires root or the configured `system` UID.
-/// When running unprivileged, allows the daemon's own UID or root.
+/// Only the daemon owner or root can replace the supervisor or its trust paths.
 fn require_exec_authorized(peer_uid: u32) -> Result<(), Response> {
-    require_daemon_admin_authorized(peer_uid, "pivot")
+    if peer_uid == 0 || peer_uid == unsafe { libc::getuid() } {
+        Ok(())
+    } else {
+        Err(Response::err(
+            "permission denied: requires root or daemon owner",
+        ))
+    }
 }
 
 /// Require that the peer is authorized to add or remove runtime configuration
 /// directories (`config_dir`).
 fn require_config_dir_authorized(peer_uid: u32) -> Result<(), Response> {
-    require_daemon_admin_authorized(peer_uid, "config_dir")
+    require_exec_authorized(peer_uid)
 }
 
 struct ReconcileOutcome {
@@ -195,35 +196,25 @@ fn service_uid_with(config: &AppConfig, daemon_uid: u32) -> u32 {
     config.uid.unwrap_or(daemon_uid)
 }
 
-/// Read the running kernel version and require at least `min_major.min_minor`.
-///
-/// mesh-init uses `pidfd_open(2)` / `pidfd_send_signal(2)` (Linux 5.3) to
-/// make PID recycling impossible. On older kernels the daemon refuses to
-/// start rather than silently falling back to `kill(2)` + `waitpid(2)`,
-/// which can signal a recycled PID that no longer belongs to the service.
-fn check_kernel_version(min_major: u32, min_minor: u32) {
-    let raw = match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-        Ok(s) => s,
-        Err(error) => {
-            panic!(
-                "mesh-init requires Linux >= {min_major}.{min_minor} for \
-                 pidfd_open / pidfd_send_signal; cannot read /proc/sys/kernel/osrelease: {error}"
-            );
-        }
-    };
-    let mut parts = raw.trim().split('.');
-    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let minor: u32 = parts
-        .next()
-        .and_then(|p| p.split_once('-').map_or(Some(p), |(n, _)| Some(n)))
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(0);
-    if (major, minor) < (min_major, min_minor) {
-        panic!(
-            "mesh-init requires Linux >= {min_major}.{min_minor} for \
-             pidfd_open / pidfd_send_signal; running kernel is {raw} (>= 5.3 required, 2019)"
-        );
-    }
+// Managed spawns need CLOSE_RANGE_CLOEXEC (5.11), capability IDs through
+// CAP_CHECKPOINT_RESTORE (5.9), and pidfds (5.3).
+const MIN_KERNEL: (u32, u32) = (5, 11);
+
+fn kernel_supported(raw: &str) -> bool {
+    let mut parts = raw.trim().split(['.', '-']);
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    matches!((number(), number()), (Some(major), Some(minor)) if (major, minor) >= MIN_KERNEL)
+}
+
+fn check_kernel_version() {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .expect("mesh-init cannot determine Linux version from /proc/sys/kernel/osrelease");
+    let (major, minor) = MIN_KERNEL;
+    assert!(
+        kernel_supported(&raw),
+        "mesh-init requires Linux >= {major}.{minor} for close_range(CLOSE_RANGE_CLOEXEC); running kernel is {}",
+        raw.trim()
+    );
 }
 
 /// Configuration for the daemon.
@@ -248,6 +239,10 @@ pub struct Daemon {
     /// Context prepared by a control request for a later socket activation.
     pub pending_activation_contexts: Arc<Mutex<HashMap<String, VecDeque<ActivationContext>>>>,
     terminal_sessions: Arc<Mutex<HashMap<String, TerminalSession>>>,
+    // A compartment reserves its proposed UID until admission or cancellation.
+    pub(crate) pending_instances: Mutex<HashMap<String, Option<(String, u32)>>>,
+    managed_registration: tokio::sync::Mutex<()>,
+    weak_self: std::sync::Weak<Self>,
     next_terminal_id: AtomicU64,
     observer: Arc<ProcessObserver>,
     pub(crate) resource_manager: Option<ResourceManager>,
@@ -267,6 +262,9 @@ pub struct Daemon {
     notify_receivers: Arc<Mutex<HashMap<String, NotifyReceiverHandle>>>,
     /// Scheduled in-place `execve` target to run on the main thread after shutdown.
     exec_target: Mutex<Option<crate::exec::ExecPlan>>,
+    /// Stop accepting new service starts before signalling the first child.
+    /// shutdown_tx is sent only after cleanup, when the server can exit.
+    draining: tokio::sync::RwLock<bool>,
     /// Original invocation arguments (used for self re-exec when `command` is omitted).
     self_argv: Mutex<Vec<String>>,
     /// Whether `mesh-init` was booted in non-pivotable VM PID 1 mode.
@@ -306,6 +304,15 @@ impl Drop for NotifyReceiverHandle {
 /// scheduler escalates to SIGKILL. Covers both a failed signal and a process
 /// that ignores (or is stuck in uninterruptible sleep against) SIGTERM.
 const STOPPING_ESCALATION_SECS: u64 = 5;
+
+fn stop_grace(proc: &ManagedProcess) -> Duration {
+    let timeout = if proc.has_managed_scope() {
+        proc.config.timeout_stop_sec.unwrap_or(1)
+    } else {
+        STOPPING_ESCALATION_SECS
+    };
+    Duration::from_secs(timeout.max(1))
+}
 
 /// How long `cgroup.freeze=1` may take to confirm `frozen 1` in
 /// `cgroup.events` before the freeze attempt is rolled back.
@@ -469,13 +476,6 @@ fn should_restart_for_policy(policy: RestartPolicy, exit_code: i32) -> bool {
     }
 }
 
-fn is_exec_service(config: &AppConfig) -> bool {
-    config
-        .service_type
-        .as_deref()
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("exec"))
-}
-
 fn start_exec_service_with_activation(daemon: Arc<Daemon>, config: AppConfig) {
     let expected_listener_fds = config.activation.iter().filter(|act| act.wait).count();
     if expected_listener_fds == 0 {
@@ -523,11 +523,7 @@ fn start_exec_service_with_activation(daemon: Arc<Daemon>, config: AppConfig) {
 impl Daemon {
     /// Create a new daemon instance.
     pub fn new(config: DaemonConfig) -> Arc<Self> {
-        // A10: Require Linux >= 5.3 (2019) for pidfd_open / pidfd_send_signal.
-        // These syscalls make PID recycling impossible, which the
-        // `kill + waitpid` flow cannot guarantee. Refuse to start on
-        // older kernels rather than silently fall back to the unsafe flow.
-        check_kernel_version(5, 3);
+        check_kernel_version();
 
         let services = Arc::new(Mutex::new(HashMap::new()));
         let resource_manager = Some(ResourceManager::new(services.clone()));
@@ -543,7 +539,7 @@ impl Daemon {
             .map(config::ConfigDirEntry::plain)
             .collect();
 
-        Arc::new_cyclic(|#[cfg_attr(not(feature = "advanced-hooks"), allow(unused_variables))] weak| {
+        Arc::new_cyclic(|weak| {
             let hooks = Arc::new(mesh::hooks::HookRegistry::new(
                 crate::hooks::MESH_INIT_TRIGGERS,
             ));
@@ -564,6 +560,9 @@ impl Daemon {
                 configs: Arc::new(Mutex::new(HashMap::new())),
                 pending_activation_contexts: Arc::new(Mutex::new(HashMap::new())),
                 terminal_sessions: Arc::new(Mutex::new(HashMap::new())),
+                pending_instances: Mutex::new(HashMap::new()),
+                managed_registration: tokio::sync::Mutex::new(()),
+                weak_self: weak.clone(),
                 next_terminal_id: AtomicU64::new(1),
                 observer,
                 resource_manager,
@@ -580,6 +579,7 @@ impl Daemon {
                 early_exits: Mutex::new(HashMap::new()),
                 notify_receivers: Arc::new(Mutex::new(HashMap::new())),
                 exec_target: Mutex::new(None),
+                draining: tokio::sync::RwLock::new(false),
                 self_argv: Mutex::new(std::env::args().collect()),
                 vm_mode: std::sync::atomic::AtomicBool::new(false),
                 hooks,
@@ -885,6 +885,18 @@ impl Daemon {
         request: &Request,
         peer_uid: u32,
     ) -> Option<Response> {
+        // Both socket transports schedule shutdown outside handle_request.
+        // Gate all three paths even when no policy hooks are configured.
+        let action = match request {
+            Request::Shutdown => Some("shutdown"),
+            Request::Reload => Some("reload"),
+            _ => None,
+        };
+        if let Some(action) = action
+            && let Err(denied) = require_daemon_admin_authorized(peer_uid, action)
+        {
+            return Some(denied);
+        }
         if !self.hooks.has_triggers("control.request") {
             return None;
         }
@@ -912,9 +924,13 @@ impl Daemon {
                 Some(name.as_str()),
                 serde_json::json!({}),
             ),
-            Request::StartTerminal { name, .. } => {
-                ("start_terminal", Some(name.as_str()), serde_json::json!({}))
-            }
+            Request::StartTerminal {
+                name, compartment, ..
+            } => (
+                "start_terminal",
+                Some(compartment.as_deref().unwrap_or(name)),
+                serde_json::json!({}),
+            ),
             Request::RegisterNamespace { name, .. } => (
                 "register_namespace",
                 Some(name.as_str()),
@@ -1117,7 +1133,8 @@ impl Daemon {
             error!(error = %error, "load_startup_triggers_failed");
             return Err(error);
         }
-        let startup_handlers = crate::event_handlers::collect_event_handlers(&startup_map, &entries);
+        let startup_handlers =
+            crate::event_handlers::collect_event_handlers(&startup_map, &entries);
         self.event_handlers.load_declarative(startup_handlers);
 
         {
@@ -1194,25 +1211,12 @@ impl Daemon {
                 .await;
         });
         for cfg in init_configs.iter().chain(other_configs.iter()) {
-            if cfg.tty_activate_on_input {
+            if !cfg.autostarts() {
                 continue;
             } else if !cfg.activation.is_empty() {
-                if is_exec_service(cfg) {
-                    start_exec_service_with_activation(self.clone(), cfg.clone());
-                }
-            } else {
-                let should_autostart = cfg
-                    .service_type
-                    .as_deref()
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false);
-                if should_autostart {
-                    if let Err(e) = self.start_service_internal(&cfg.name, "autostart").await {
-                        error!(service = %cfg.name, error = %e, "autostart_service_failed");
-                    }
-                } else {
-                    debug!(service = %cfg.name, "service_not_autostarted_no_listeners_no_type");
-                }
+                start_exec_service_with_activation(self.clone(), cfg.clone());
+            } else if let Err(e) = self.start_service_internal(&cfg.name, "autostart").await {
+                error!(service = %cfg.name, error = %e, "autostart_service_failed");
             }
         }
 
@@ -1331,6 +1335,7 @@ impl Daemon {
                 pix_width,
                 pix_height,
             } => self.handle_terminal_resize(
+                peer_uid,
                 &terminal_id,
                 col_width,
                 row_height,
@@ -1341,7 +1346,7 @@ impl Daemon {
                 terminal_id,
                 command,
                 data,
-            } => self.handle_terminal_command(&terminal_id, &command, data),
+            } => self.handle_terminal_command(peer_uid, &terminal_id, &command, data),
             Request::Stop { name, signal } => {
                 self.handle_stop(&name, signal, peer_uid, peer_gid).await
             }
@@ -1406,22 +1411,24 @@ impl Daemon {
                 pass_event,
                 cooldown_ms,
                 once,
-            } => self.handle_handler(
-                action,
-                name,
-                event,
-                filter,
-                handler_action,
-                service,
-                call_method,
-                params,
-                pass_event,
-                cooldown_ms,
-                once,
-                peer_uid,
-                peer_gid,
-            )
-            .await,
+            } => {
+                self.handle_handler(
+                    action,
+                    name,
+                    event,
+                    filter,
+                    handler_action,
+                    service,
+                    call_method,
+                    params,
+                    pass_event,
+                    cooldown_ms,
+                    once,
+                    peer_uid,
+                    peer_gid,
+                )
+                .await
+            }
             // Job scheduling requests are handled by the JobScheduler, not the main Daemon service manager
             Request::ScheduleJob { .. }
             | Request::CancelJob { .. }
@@ -1451,6 +1458,8 @@ impl Daemon {
         match request {
             Request::StartTerminal {
                 name,
+                compartment,
+                argv,
                 home,
                 uid,
                 gid,
@@ -1458,10 +1467,77 @@ impl Daemon {
                 env,
                 context,
                 command,
-                ..
-            } => self.handle_start_terminal(
-                &name, &home, uid, gid, pty, env, context, command, fds, peer_uid, peer_gid,
-            ),
+                fd_count,
+            } => {
+                if fd_count.is_some_and(|n| n as usize != fds.len()) {
+                    return Response::err("start_terminal descriptor count mismatch");
+                }
+                if compartment.is_some() || argv.is_some() {
+                    let (Some(profile), Some(argv)) = (compartment, argv) else {
+                        return Response::err("compartment and argv must be specified together");
+                    };
+                    if !name.is_empty()
+                        || home.is_some()
+                        || uid.is_some()
+                        || gid.is_some()
+                        || pty
+                        || !env.is_empty()
+                        || context.is_some()
+                        || command.is_some()
+                        || fds.len() != 1
+                    {
+                        return Response::err("compartment requires one stream and no overrides");
+                    }
+                    return crate::compartment::start(
+                        self,
+                        &profile,
+                        argv,
+                        fds.into_iter().next().unwrap(),
+                        peer_uid,
+                    )
+                    .await;
+                }
+                if name.is_empty() {
+                    return Response::err("missing terminal or template name");
+                }
+                match (home, uid) {
+                    (Some(home), Some(uid)) => {
+                        let draining = self.draining.read().await;
+                        if *draining {
+                            return Response::err("supervisor is shutting down");
+                        }
+                        self.handle_start_terminal(
+                            &name, &home, uid, gid, pty, env, context, command, fds, peer_uid,
+                            peer_gid,
+                        )
+                    }
+                    (None, None) => {
+                        if gid.is_some()
+                            || pty
+                            || !env.is_empty()
+                            || context.is_some()
+                            || command.is_some()
+                            || fds.len() != 1
+                        {
+                            return Response::err("template requires one stream and no overrides");
+                        }
+                        let Some(config) = self.configs.lock().get(&name).cloned() else {
+                            return Response::err("unknown template");
+                        };
+                        if config.activation_mode != config::ServiceActivationMode::Managed {
+                            return Response::err("service is not a managed template");
+                        }
+                        crate::activation::start_managed(
+                            self,
+                            config,
+                            fds.into_iter().next().unwrap(),
+                            peer_uid,
+                        )
+                        .await
+                    }
+                    _ => Response::err("home and uid must be specified together"),
+                }
+            }
             Request::RegisterNamespace {
                 name,
                 kind,
@@ -1666,7 +1742,7 @@ impl Daemon {
             let configs = self.configs.lock();
             if let Some(cfg) = configs.get(name) {
                 if cfg.activation_mode == crate::config::ServiceActivationMode::Managed {
-                    return Response::err("managed services require socket activation");
+                    return Response::err("managed templates require start_terminal");
                 }
                 if let Err(resp) =
                     check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, name)
@@ -1690,6 +1766,11 @@ impl Daemon {
                         source_path
                     };
                     match config::load_app_config(&reload_path) {
+                        Ok(cfg)
+                            if cfg.activation_mode == config::ServiceActivationMode::Managed =>
+                        {
+                            return Response::err("managed templates require start_terminal");
+                        }
                         Ok(mut new_cfg) => {
                             let matching_entry = self
                                 .config_dirs
@@ -1761,6 +1842,11 @@ impl Daemon {
             } else {
                 if let Some(service_path) = config::select_on_demand_config(name) {
                     match config::load_app_config(&service_path) {
+                        Ok(cfg)
+                            if cfg.activation_mode == config::ServiceActivationMode::Managed =>
+                        {
+                            return Response::err("managed templates require start_terminal");
+                        }
                         Ok(mut new_cfg) => {
                             let matching_entry = self
                                 .config_dirs
@@ -1774,7 +1860,7 @@ impl Daemon {
                                 })
                                 .cloned();
                             // In root mode, app identity is owned by /home/<service>
-                            // and persisted in /home/system/etc/uidmap when needed.
+                            // and persisted in /home/admin/etc/uidmap when needed.
                             if unsafe { libc::getuid() } == 0 {
                                 match config::resolve_or_create_app_identity(name) {
                                     Ok(identity) => {
@@ -2109,8 +2195,8 @@ impl Daemon {
             let Some(proc) = services.get(name) else {
                 return;
             };
-            let explicit =
-                proc.explicit_freeze && !matches!(proc.state, states::ServiceState::Stopping { .. });
+            let explicit = proc.explicit_freeze
+                && !matches!(proc.state, states::ServiceState::Stopping { .. });
             let may_thaw = !explicit || cause == states::UnfreezeCause::Requested;
             let is_thawable = matches!(
                 proc.state,
@@ -2179,13 +2265,81 @@ impl Daemon {
         info!(service = %name, "service_unfrozen");
     }
 
+    // Managed slots can be reused while a stop is awaiting its grace period.
+    // Only the reaper or the cgroup watcher may publish the final exit.
+    async fn stop_managed_scope(
+        &self,
+        config: &AppConfig,
+        started: Option<Instant>,
+        signal: i32,
+    ) -> Result<()> {
+        let mut exits = self.service_exit_tx.subscribe();
+        let (wait, scope) = {
+            let services = self.services.lock();
+            let Some(proc) = services.get(&config.name).filter(|p| {
+                p.started_at == started && matches!(p.state, states::ServiceState::Stopping { .. })
+            }) else {
+                return Ok(());
+            };
+            if let Some(pid) = proc.pid {
+                process::send_signal_pidfd(proc.pidfd.as_ref(), pid, signal)?;
+                (signal != libc::SIGKILL, proc.cgroup_path.clone())
+            } else {
+                (false, None)
+            }
+        };
+        if wait {
+            let grace = Duration::from_secs(config.timeout_stop_sec.unwrap_or(1));
+            let empty = async {
+                if let Some(path) = scope {
+                    match crate::cgroup::wait_empty(&path).await {
+                        Ok(()) => return,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                        Err(e) => warn!(%path, %e, "stop_scope_watch_failed"),
+                    }
+                }
+                std::future::pending::<()>().await
+            };
+            // The reaper can remove an empty scope before its final event
+            // reaches epoll. It publishes exit only after all descendants exit.
+            let exited = async {
+                loop {
+                    use tokio::sync::broadcast::error::RecvError;
+                    match exits.recv().await {
+                        Ok(name) if name == config.name => return,
+                        Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return,
+                    }
+                }
+            };
+            tokio::select! {
+                _ = empty => return Ok(()),
+                _ = exited => return Ok(()),
+                _ = tokio::time::sleep(grace) => {}
+            }
+        }
+        let services = self.services.lock();
+        if let Some(proc) = services.get(&config.name)
+            && proc.started_at == started
+            && matches!(proc.state, states::ServiceState::Stopping { .. })
+        {
+            if let Some(path) = &proc.cgroup_path {
+                crate::cgroup::kill_scope(path)?;
+            } else if let Some(pid) = proc.pid {
+                process::send_signal_pidfd(proc.pidfd.as_ref(), pid, libc::SIGKILL)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Internal stop used by idle and pressure policies (no peer auth).
     async fn stop_service_internal(&self, name: &str, initiator: states::StopInitiator) {
-        let (pid, pidfd, config, cg) = {
+        let (pid, pidfd, config, cg, started) = {
             let mut services = self.services.lock();
             let Some(proc) = services.get_mut(name) else {
                 return;
             };
+            let frozen = proc.protocol_state() == ServiceState::Frozen;
             let _ = states::transition(proc, states::LifecycleEvent::StopRequested { initiator });
             proc.netns_fd = None;
             proc.userns_fd = None;
@@ -2193,13 +2347,24 @@ impl Daemon {
             proc.mesh_tun_attached = false;
             proc.stopping_since = proc.stopping_deadline();
             let mutate_pid = proc.pid;
-            let mutate_pidfd = proc.pidfd.take();
-            let cg = if proc.protocol_state() == ServiceState::Frozen {
+            let mutate_pidfd =
+                if proc.config.activation_mode == config::ServiceActivationMode::Managed {
+                    None
+                } else {
+                    proc.pidfd.take()
+                };
+            let cg = if frozen {
                 proc.cgroup_path.clone()
             } else {
                 None
             };
-            (mutate_pid, mutate_pidfd, proc.config.clone(), cg)
+            (
+                mutate_pid,
+                mutate_pidfd,
+                proc.config.clone(),
+                cg,
+                proc.started_at,
+            )
         };
         // Thaw first when frozen.
         if let Some(cg) = cg {
@@ -2221,6 +2386,15 @@ impl Daemon {
                 },
             )
             .await;
+        }
+        if config.activation_mode == config::ServiceActivationMode::Managed {
+            if let Err(error) = self
+                .stop_managed_scope(&config, started, config.kill_signal)
+                .await
+            {
+                warn!(service = %name, %error, "managed_stop_failed");
+            }
+            return;
         }
         if let Some(pid) = pid {
             let _ = process::stop_process(
@@ -2299,6 +2473,7 @@ impl Daemon {
                     .map(|proc| {
                         (
                             proc.pid,
+                            proc.compartment_owner,
                             service_uid(&proc.config),
                             proc.config.gid,
                             tty_active
@@ -2311,11 +2486,14 @@ impl Daemon {
                     .or_else(|| {
                         configs
                             .get(name)
-                            .map(|cfg| (None, service_uid(cfg), cfg.gid, tty_active))
+                            .map(|cfg| (None, None, service_uid(cfg), cfg.gid, tty_active))
                     })
             };
-            if let Some((pid, svc_uid, svc_gid, active)) = pre_stop_probe {
-                if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+            if let Some((pid, owner, svc_uid, svc_gid, active)) = pre_stop_probe {
+                if owner != Some(peer_uid)
+                    && let Err(resp) =
+                        check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+                {
                     return resp;
                 }
                 if active
@@ -2353,7 +2531,7 @@ impl Daemon {
                 return Response::ok();
             }
         }
-        let (pid, network_pid, pidfd, config) = {
+        let (pid, network_pid, pidfd, config, started) = {
             let mut services = self.services.lock();
             match services.get_mut(name) {
                 Some(proc)
@@ -2366,8 +2544,9 @@ impl Daemon {
                     // services running as its own UID.
                     let svc_uid = service_uid(&proc.config);
                     let svc_gid = proc.config.gid;
-                    if let Err(resp) =
-                        check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+                    if proc.compartment_owner != Some(peer_uid)
+                        && let Err(resp) =
+                            check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
                     {
                         return resp;
                     }
@@ -2399,8 +2578,19 @@ impl Daemon {
                     proc.namespace_pid = None;
                     proc.mesh_tun_attached = false;
                     proc.stopping_since = proc.stopping_deadline();
-                    let pidfd = proc.pidfd.take();
-                    (proc.pid, proc.network_pid, pidfd, proc.config.clone())
+                    let pidfd =
+                        if proc.config.activation_mode == config::ServiceActivationMode::Managed {
+                            None
+                        } else {
+                            proc.pidfd.take()
+                        };
+                    (
+                        proc.pid,
+                        proc.network_pid,
+                        pidfd,
+                        proc.config.clone(),
+                        proc.started_at,
+                    )
                 }
                 Some(_) => return Response::err(format!("service '{}' is not running", name)),
                 None => return Response::err(format!("service '{}' not found", name)),
@@ -2419,6 +2609,15 @@ impl Daemon {
 
         if let Some(network_pid) = network_pid {
             let _ = process::send_signal(network_pid, libc::SIGTERM);
+        }
+        if config.activation_mode == config::ServiceActivationMode::Managed {
+            return match self
+                .stop_managed_scope(&config, started, signal.unwrap_or(config.kill_signal))
+                .await
+            {
+                Ok(()) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            };
         }
         if let Some(pid) = pid
             && config.kill_mode != crate::config::KillMode::None
@@ -2475,7 +2674,9 @@ impl Daemon {
             // running as its own UID.
             let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
-            if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+            if proc.compartment_owner != Some(peer_uid)
+                && let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+            {
                 return resp;
             }
             // Phase 1: freezing without a cgroup is refused; there is no
@@ -2580,7 +2781,9 @@ impl Daemon {
             };
             let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
-            if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+            if proc.compartment_owner != Some(peer_uid)
+                && let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+            {
                 return resp;
             }
             proc.config.clone()
@@ -2608,12 +2811,14 @@ impl Daemon {
             // running as its own UID.
             let svc_uid = service_uid(&proc.config);
             let svc_gid = proc.config.gid;
-            if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name) {
+            if proc.compartment_owner != Some(peer_uid)
+                && let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, name)
+            {
                 return resp;
             }
 
             let config = proc.config.clone();
-            if proc.pid.is_some() {
+            if proc.pid.is_some() || proc.cgroup_path.is_some() {
                 if let Some(cg) = proc.cgroup_path.clone() {
                     if let Err(e) = process::unfreeze_cgroup(&cg) {
                         return Response::err(e.to_string());
@@ -2728,7 +2933,7 @@ impl Daemon {
         interval: u64,
         peer_uid: u32,
     ) -> Response {
-        if let Err(resp) = require_system_or_root(peer_uid) {
+        if let Err(resp) = require_admin_or_root(peer_uid) {
             return resp;
         }
         match self
@@ -2752,7 +2957,7 @@ impl Daemon {
         cgroup_name: Option<String>,
         peer_uid: u32,
     ) -> Response {
-        if let Err(resp) = require_system_or_root(peer_uid) {
+        if let Err(resp) = require_admin_or_root(peer_uid) {
             return resp;
         }
         match self.observer.move_process_to_cgroup(pid, cgroup_name) {
@@ -2762,7 +2967,7 @@ impl Daemon {
     }
 
     fn handle_observer_clear_refs(&self, pid: u32, value: &str, peer_uid: u32) -> Response {
-        if let Err(resp) = require_system_or_root(peer_uid) {
+        if let Err(resp) = require_admin_or_root(peer_uid) {
             return resp;
         }
         match self.observer.clear_refs(pid, value) {
@@ -2774,7 +2979,7 @@ impl Daemon {
     }
 
     fn handle_observer_freeze_process(&self, pid: u32, freeze: bool, peer_uid: u32) -> Response {
-        if let Err(resp) = require_system_or_root(peer_uid) {
+        if let Err(resp) = require_admin_or_root(peer_uid) {
             return resp;
         }
         match self.observer.freeze_process(pid, freeze) {
@@ -2784,7 +2989,7 @@ impl Daemon {
     }
 
     fn handle_observer_freeze_cgroup(&self, path: &str, freeze: bool, peer_uid: u32) -> Response {
-        if let Err(resp) = require_system_or_root(peer_uid) {
+        if let Err(resp) = require_admin_or_root(peer_uid) {
             return resp;
         }
         match self.observer.freeze_cgroup(path, freeze) {
@@ -3382,6 +3587,21 @@ impl Daemon {
             replacement.remove(name);
         }
         changed.sort();
+        // The reload lock excludes managed registration through the commit.
+        // Include stopped slots for pruning, without treating them as units
+        // to reload, restart or report in the configuration diff.
+        let mut affected = changed.clone();
+        for (name, proc) in self.services.lock().iter() {
+            if proc.config.activation_mode == config::ServiceActivationMode::Managed
+                && !previous.contains_key(name)
+                && let Some((template, _)) = name.rsplit_once('@')
+                && changed.iter().any(|unit| unit == template)
+            {
+                affected.push(name.clone());
+            }
+        }
+        affected.sort();
+        affected.dedup();
         let replacement_triggers = crate::hooks::collect_triggers(&replacement, new_dirs);
         self.hooks
             .validate_configs(&replacement_triggers)
@@ -3394,16 +3614,16 @@ impl Daemon {
         let mut stopping = HashMap::new();
         let mut preflighted = HashSet::new();
         loop {
-            let mut pending_pre_stop: Vec<(String, u32)> = Vec::new();
+            let mut pending_pre_stop = Vec::new();
             {
                 let services = self.services.lock();
-                for name in &changed {
+                for name in &affected {
                     let Some(proc) = services.get(name) else {
                         continue;
                     };
-                    let Some(pid) = proc.pid else {
+                    if proc.pid.is_none() && !proc.has_managed_scope() {
                         continue;
-                    };
+                    }
                     if proc.config.kill_mode == crate::config::KillMode::None
                         || !proc.config.send_sigkill
                     {
@@ -3415,11 +3635,11 @@ impl Daemon {
                         && !matches!(proc.protocol_state(), ServiceState::Stopping)
                         && self.hooks.has_triggers("service.pre_stop")
                     {
-                        pending_pre_stop.push((name.clone(), pid));
+                        pending_pre_stop.push((name.clone(), proc.pid));
                     }
                 }
                 if pending_pre_stop.is_empty() {
-                    for name in &changed {
+                    for name in &affected {
                         let Some(proc) = services.get(name) else {
                             continue;
                         };
@@ -3439,12 +3659,12 @@ impl Daemon {
                             }
                         }
                     }
-                    *self.reloading_services.lock() = changed.clone();
+                    *self.reloading_services.lock() = affected.clone();
                     break;
                 }
             }
             for (name, pid) in pending_pre_stop {
-                if let Err(reason) = self.check_pre_stop_hook(&name, Some(pid), "reload").await {
+                if let Err(reason) = self.check_pre_stop_hook(&name, pid, "reload").await {
                     return Err(format!("reload stop {name}: {:?}", Some(reason)));
                 }
                 preflighted.insert(name);
@@ -3455,13 +3675,19 @@ impl Daemon {
 
         let mut restart = Vec::new();
         let mut stopped = Vec::new();
-        for name in &changed {
-            let active_state = self
+        for name in &affected {
+            let active = self
                 .services
                 .lock()
                 .get(name)
-                .and_then(|p| p.pid.map(|_| p.protocol_state()));
-            if let Some(state) = active_state {
+                .filter(|p| p.pid.is_some() || p.has_managed_scope())
+                .map(|p| {
+                    (
+                        p.protocol_state(),
+                        p.cgroup_path.clone().filter(|_| p.has_managed_scope()),
+                    )
+                });
+            if let Some((state, scope)) = active {
                 let mut reply = if matches!(state, ServiceState::Stopping) {
                     Response::ok()
                 } else {
@@ -3503,6 +3729,35 @@ impl Daemon {
                             }
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
+                    }
+                }
+                if reply.success
+                    && matches!(state, ServiceState::Stopping)
+                    && let Some(path) = scope.as_deref()
+                {
+                    // The wrapper may have exited before or during the pidfd
+                    // wait. Reload holds the slot until descendants are gone.
+                    if let Err(e) = crate::cgroup::kill_scope(path) {
+                        reply = Response::err(e.to_string());
+                    }
+                }
+                if reply.success
+                    && let Some(path) = scope
+                {
+                    // A pidfd only confirms the wrapper has exited. Removal
+                    // must also release descendants holding the old mount.
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::cgroup::wait_empty(&path),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            let _ = crate::cgroup::remove_cgroup(&path);
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(Err(e)) => reply = Response::err(e.to_string()),
+                        Err(_) => reply = Response::err("managed scope has not emptied"),
                     }
                 }
                 if !reply.success {
@@ -3549,7 +3804,7 @@ impl Daemon {
         self.event_handlers.load_declarative(replacement_handlers);
         {
             let mut services = self.services.lock();
-            for name in &changed {
+            for name in &affected {
                 if let Some(cfg) = replacement.get(name) {
                     if let Some(proc) = services.get_mut(name) {
                         proc.config = cfg.clone();
@@ -3588,15 +3843,13 @@ impl Daemon {
             .iter()
             .filter_map(|name| replacement.get(name).cloned())
             .filter(|cfg| {
-                if cfg.name == "default" || cfg.tty_activate_on_input {
+                if cfg.name == "default"
+                    || cfg.tty_activate_on_input
+                    || cfg.activation_mode == config::ServiceActivationMode::Managed
+                {
                     return false;
                 }
-                let autostart = cfg.activation.is_empty()
-                    && cfg
-                        .service_type
-                        .as_deref()
-                        .is_some_and(|t| !t.trim().is_empty());
-                restart.contains(&cfg.name) || autostart || is_exec_service(cfg)
+                restart.contains(&cfg.name) || cfg.autostarts()
             })
             .collect();
         to_start.sort_by_key(|cfg| (!cfg.name.starts_with("init-"), cfg.priority));
@@ -3692,7 +3945,7 @@ impl Daemon {
                     "network_sidecar_exited"
                 );
                 proc.network_pid = None;
-                if proc.pid.is_none() {
+                if proc.pid.is_none() && !proc.state.is_alive() {
                     if let Some(ref cg) = proc.cgroup_path.take() {
                         let _ = crate::cgroup::remove_cgroup(cg);
                     }
@@ -3701,6 +3954,20 @@ impl Daemon {
             }
 
             if proc.pid == Some(pid) {
+                if proc.config.activation_mode == config::ServiceActivationMode::Managed
+                    && let Some(path) = proc.cgroup_path.as_deref()
+                    && crate::cgroup::service_scope_populated(path).unwrap_or(true)
+                {
+                    // The executable may just be a wrapper. Never keep its
+                    // recycled PID as a signal target or drop a live scope.
+                    proc.pid = None;
+                    proc.pidfd = None;
+                    if let Some(sidecar) = proc.network_pid {
+                        let _ = process::send_signal(sidecar, libc::SIGTERM);
+                    }
+                    self.watch_descendants(name, path, proc.started_at, pid, exit_code);
+                    return;
+                }
                 let intentionally_stopped = proc.target_state == states::ServiceState::Stopped;
                 info!(
                     service = %name,
@@ -3821,6 +4088,60 @@ impl Daemon {
         debug!(pid, exit_code, "unmanaged_child_exited");
     }
 
+    fn watch_descendants(
+        &self,
+        name: &str,
+        path: &str,
+        started: Option<Instant>,
+        leader: u32,
+        exit_code: i32,
+    ) {
+        let weak = self.weak_self.clone();
+        let name = name.to_owned();
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = crate::cgroup::wait_empty(&path).await {
+                // Keep accounting when epoll registration fails (e.g. EMFILE).
+                warn!(service = %name, %error, "scope_watch_failed");
+                while std::path::Path::new(&path).exists()
+                    && crate::cgroup::service_scope_populated(&path).unwrap_or(true)
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            let Some(daemon) = weak.upgrade() else { return };
+            let mut services = daemon.services.lock();
+            let Some(proc) = services.get_mut(&name) else {
+                return;
+            };
+            if proc.started_at != started
+                || proc.pid.is_some()
+                || proc.cgroup_path.as_deref() != Some(&path)
+            {
+                return;
+            }
+            let intentional = proc.target_state == states::ServiceState::Stopped;
+            states::transition(proc, states::LifecycleEvent::Exited { intentional });
+            proc.target_state = states::ServiceState::Stopped;
+            proc.cgroup_path = None;
+            proc.stopping_since = None;
+            proc.netns_fd = None;
+            proc.userns_fd = None;
+            proc.namespace_pid = None;
+            proc.mesh_tun_attached = false;
+            let _ = crate::cgroup::remove_cgroup(&path);
+            daemon.notify_service_exit(&name);
+            daemon.spawn_service_exit_hook(
+                &name,
+                leader,
+                exit_code,
+                started.map(|t| t.elapsed().as_millis() as u64),
+                proc.consecutive_failures,
+            );
+            daemon.wake_scheduler();
+        });
+    }
+
     fn next_service_deadline(&self) -> Option<std::time::Instant> {
         let now = std::time::Instant::now();
         let services = self.services.lock();
@@ -3834,12 +4155,13 @@ impl Daemon {
                     return Some(proc.next_restart_at.unwrap_or(now));
                 }
                 if let states::ServiceState::Stopping { .. } = proc.state {
+                    if proc.pid.is_none() && !proc.has_managed_scope() {
+                        return None;
+                    }
                     // A Stopping service must not be parked forever if its
                     // signal did not take effect; wake up for the SIGKILL
                     // escalation.
-                    return proc.stop_escalation_deadline(std::time::Duration::from_secs(
-                        STOPPING_ESCALATION_SECS,
-                    ));
+                    return proc.stop_escalation_deadline(stop_grace(proc));
                 }
                 if let states::ServiceState::Frozen { .. } = proc.state {
                     // Frozen idle services: wake the policy at the next wake
@@ -3901,22 +4223,29 @@ impl Daemon {
     }
 
     async fn check_restarts(&self) {
+        if *self.draining.read().await {
+            return;
+        }
         let now = std::time::Instant::now();
         let mut to_restart = Vec::new();
 
         {
             let mut services = self.services.lock();
             for (name, proc) in services.iter_mut() {
-                if proc.stop_escalation_due(
-                    now,
-                    std::time::Duration::from_secs(STOPPING_ESCALATION_SECS),
-                ) {
+                if proc.stop_escalation_due(now, stop_grace(proc)) {
                     warn!(service = %name, pid = proc.pid, "stopping_escalation_sigkill");
-                    if let Some(pid) = proc.pid {
+                    if proc.has_managed_scope()
+                        && let Some(path) = &proc.cgroup_path
+                    {
+                        if let Err(error) = crate::cgroup::kill_scope(path) {
+                            warn!(%path, %error, "managed_stop_escalation_failed");
+                        }
+                        // A slow exit must not leave a past-due timer spinning.
+                        proc.state = states::ServiceState::Stopping { since: now };
+                        proc.stopping_since = Some(now);
+                    } else if let Some(pid) = proc.pid {
                         let _ = process::send_signal(pid, libc::SIGKILL);
                     }
-                    // Keep `stopping_since` so a still-living process is
-                    // escalated again on every scheduler pass until exit.
                 }
             }
             for (_name, proc) in services.iter_mut() {
@@ -4649,7 +4978,7 @@ impl Daemon {
     }
 
     async fn handle_reconcile(&self, peer_uid: u32) -> Response {
-        if let Err(response) = require_system_or_root(peer_uid) {
+        if let Err(response) = require_admin_or_root(peer_uid) {
             return response;
         }
         let (checked, reconciled, failed) = self.reconcile_unexpected_frozen_services().await;
@@ -4834,12 +5163,35 @@ impl Daemon {
 
     pub(crate) async fn start_service_with_config_triggered(
         &self,
-        mut config: AppConfig,
+        config: AppConfig,
         passed_fd: Option<crate::process::ActivationFd>,
         fallback_uid: u32,
         trigger: &str,
     ) -> Result<u32> {
-        if self.reloading_services.lock().contains(&config.name) {
+        self.start_configured(config, passed_fd, fallback_uid, trigger, None)
+            .await
+    }
+
+    pub(crate) async fn start_configured(
+        &self,
+        mut config: AppConfig,
+        passed_fd: Option<crate::process::ActivationFd>,
+        fallback_uid: u32,
+        trigger: &str,
+        source: Option<crate::activation::ManagedSource<'_>>,
+    ) -> Result<u32> {
+        if (config.activation_mode == config::ServiceActivationMode::Managed) != source.is_some() {
+            anyhow::bail!("managed templates require start_terminal");
+        }
+        if *self.draining.read().await {
+            anyhow::bail!("supervisor is shutting down");
+        }
+        if self
+            .reloading_services
+            .lock()
+            .iter()
+            .any(|name| name == &config.name || source.is_some_and(|s| name == &s.config().name))
+        {
             anyhow::bail!("service '{}' is being reloaded", config.name);
         }
 
@@ -4847,6 +5199,9 @@ impl Daemon {
         {
             let services = self.services.lock();
             if let Some(proc) = services.get(&name) {
+                if source.is_some() && proc.state != states::ServiceState::Stopped {
+                    anyhow::bail!("managed instance '{name}' already active");
+                }
                 if proc.state == states::ServiceState::Starting && proc.pid.is_none() {
                     return Err(anyhow::anyhow!(
                         "service '{}' is already starting (double-spawn prevented)",
@@ -4867,6 +5222,55 @@ impl Daemon {
         {
             anyhow::bail!("{reason}");
         }
+
+        // Finish registering any in-flight child before shutdown snapshots
+        // the service list. Hooks may call back into the daemon; keep them outside.
+        let draining = self.draining.read().await;
+        if *draining {
+            anyhow::bail!("supervisor is shutting down");
+        }
+
+        // Hooks may call back into mesh-init. Only serialize the final
+        // admission through registration, never the hooks themselves.
+        let registration = if let Some(source) = source {
+            let admission = self.managed_registration.lock().await;
+            let reload = self
+                .reload_lock
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("configuration reload in progress"))?;
+            {
+                let configs = self.configs.lock();
+                let template = source.config();
+                let current = match source {
+                    crate::activation::ManagedSource::Template(_) => {
+                        configs.get(&template.name) == Some(template)
+                    }
+                    crate::activation::ManagedSource::Compartment(_, _) => {
+                        !configs.contains_key(&template.name)
+                            && !configs
+                                .values()
+                                .any(|c| crate::compartment::uses_id(c, config.uid.unwrap()))
+                            && config.env.get("HOME") == template.env.get("HOME")
+                    }
+                };
+                if !current || configs.contains_key(&name) {
+                    anyhow::bail!("managed template changed during activation");
+                }
+            }
+            if self
+                .resource_manager
+                .as_ref()
+                .is_some_and(|rm| !rm.can_start(&config))
+            {
+                return Err(MemoryPressure.into());
+            }
+            if let crate::activation::ManagedSource::Compartment(template, _) = source {
+                crate::compartment::commit(template)?;
+            }
+            Some((admission, reload))
+        } else {
+            None
+        };
 
         // Keep socket-activated Accept=false services working on manual starts,
         // crash restarts, and internal restarts by attaching their registered
@@ -4908,8 +5312,17 @@ impl Daemon {
         let require_scope = config.activation_mode == crate::config::ServiceActivationMode::Managed
             && unsafe { libc::geteuid() } == 0;
         // Create cgroup
-        let cgroup_path = match crate::cgroup::create_cgroup(&name) {
-            Ok(path) => {
+        let scope = if require_scope {
+            crate::cgroup::create_exclusive_scope(&name).map(Some)
+        } else if source.is_some() {
+            // An unprivileged supervisor never touches the host's mesh.slice.
+            Ok(None)
+        } else {
+            crate::cgroup::create_cgroup(&name).map(Some)
+        };
+        let cgroup_path = match scope {
+            Ok(None) => None,
+            Ok(Some(path)) => {
                 // Set limits
                 if let Err(e) = crate::cgroup::set_limits(&path, &config.resources) {
                     if require_scope {
@@ -5030,6 +5443,10 @@ impl Daemon {
                 proc.network_pid = network_sidecar.as_ref().map(|sidecar| sidecar.pid);
                 proc.started_at = Some(std::time::Instant::now());
                 proc.cgroup_path = cgroup_path;
+                proc.compartment_owner = match source {
+                    Some(crate::activation::ManagedSource::Compartment(_, peer)) => Some(peer),
+                    _ => None,
+                };
                 proc.config = config.clone();
                 proc.ready = config.ready_match.is_none();
                 proc.last_watchdog_ping = None;
@@ -5084,6 +5501,8 @@ impl Daemon {
                 }
             }
         }
+        drop(registration);
+        drop(draining);
         info!(service = %name, pid, "service_started");
         self.wake_scheduler();
 
@@ -5208,13 +5627,23 @@ impl Daemon {
     }
 
     async fn shutdown_internal(&self, stop_services: bool) {
+        *self.draining.write().await = true;
         info!(stop_services, "shutting_down_daemon");
         self.tty_watchers.lock().await.shutdown().await;
         if stop_services {
             let names: Vec<_> = self.configs.lock().keys().cloned().collect();
             self.activation_listeners.lock().await.pause(&names).await;
 
-            let names: Vec<String> = self.services.lock().keys().cloned().collect();
+            // The reaper and scheduler remain live throughout the stop timeouts.
+            // A Restart=always child must not be respawned by the old supervisor.
+            let names: Vec<String> = {
+                let mut services = self.services.lock();
+                for service in services.values_mut() {
+                    service.target_state = states::ServiceState::Stopped;
+                    service.next_restart_at = None;
+                }
+                services.keys().cloned().collect()
+            };
 
             for name in names {
                 let (
@@ -5265,9 +5694,9 @@ impl Daemon {
                         send_sigkill,
                     )
                     .await;
-                    if send_sigkill && let Some(ref cg) = cgroup_path {
-                        let _ = crate::cgroup::kill_scope(cg);
-                    }
+                }
+                if send_sigkill && let Some(ref cg) = cgroup_path {
+                    let _ = crate::cgroup::kill_scope(cg);
                 }
 
                 if let Some(pid) = network_pid {
@@ -5566,6 +5995,95 @@ mod tests {
         proc.pid = Some(12345);
         proc.cgroup_path = Some(cgroup_path);
         proc
+    }
+
+    #[tokio::test]
+    async fn stopping_managed_descendants_keep_an_escalation_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        let kill = dir.path().join("cgroup.kill");
+        std::fs::write(&kill, "0").unwrap();
+        let mut proc = idle_service("worker@1", dir.path().display().to_string(), None);
+        proc.config.activation_mode = config::ServiceActivationMode::Managed;
+        proc.pid = None;
+        proc.state = states::ServiceState::Stopping {
+            since: Instant::now() - Duration::from_secs(10),
+        };
+        proc.target_state = states::ServiceState::Stopped;
+        daemon.services.lock().insert("worker@1".into(), proc);
+        assert!(daemon.next_service_deadline().unwrap() <= Instant::now());
+        daemon.check_restarts().await;
+        assert_eq!(std::fs::read_to_string(kill).unwrap(), "1");
+        assert!(daemon.next_service_deadline().unwrap() > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn managed_descendants_remain_accounted_and_controllable() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "worker@1";
+        let cg = fake_cgroup(dir.path(), name);
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        let mut proc = idle_service(name, cg.clone(), None);
+        proc.config.activation_mode = config::ServiceActivationMode::Managed;
+        proc.config.resources.memory_low = Some(1024);
+        proc.started_at = Some(Instant::now());
+        std::fs::write(format!("{cg}/memory.current"), "4096").unwrap();
+        std::fs::write(format!("{cg}/cgroup.kill"), "0").unwrap();
+        let mut exits = daemon.service_exit_tx.subscribe();
+        daemon.services.lock().insert(name.into(), proc);
+        daemon.handle_child_exit(12345, 0);
+        let status = daemon.services.lock()[name].status();
+        assert_eq!(status.pid, None);
+        assert_eq!(status.state, ServiceState::Running);
+        assert_eq!(status.memory_bytes, Some(4096));
+        assert_eq!(
+            daemon
+                .resource_manager
+                .as_ref()
+                .unwrap()
+                .committed_memory_low(),
+            1024
+        );
+        let snap = daemon.pressure_snapshot(&crate::pressure::PressurePolicy::default());
+        assert_eq!(snap.services[0].cgroup_path, cg);
+        assert!(daemon.handle_freeze(name, None, 0, 0).await.success);
+        assert!(daemon.handle_unfreeze(name, 0, 0).await.success);
+        assert_eq!(
+            daemon.services.lock()[name].protocol_state(),
+            ServiceState::Running
+        );
+        assert!(daemon.handle_stop(name, None, 0, 0).await.success);
+        assert_eq!(
+            std::fs::read_to_string(format!("{cg}/cgroup.kill")).unwrap(),
+            "1"
+        );
+        assert!(exits.try_recv().is_err());
+        std::fs::write(format!("{cg}/cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), exits.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            name
+        );
+        assert_eq!(
+            daemon.services.lock()[name].protocol_state(),
+            ServiceState::Stopped
+        );
+        assert_eq!(
+            daemon
+                .resource_manager
+                .as_ref()
+                .unwrap()
+                .committed_memory_low(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -6152,14 +6670,24 @@ OOMScoreAdjust = -700
         );
     }
 
+    #[test]
+    fn kernel_floor_requires_close_range_cloexec() {
+        for release in ["5.3.0", "5.9.16", "5.10.210", "unknown", "6.invalid"] {
+            assert!(!kernel_supported(release), "{release}");
+        }
+        for release in ["5.11.0", "5.11-custom", "6.0.0\n"] {
+            assert!(kernel_supported(release), "{release}");
+        }
+    }
+
     #[tokio::test]
-    async fn test_privileged_uids_default_includes_root_system_and_mesh() {
+    async fn test_privileged_uids_default_includes_only_root_and_mesh() {
         let _guard = ENV_MUTEX.lock();
         // Ensure no override env var leaks from another test.
         unsafe { std::env::remove_var("MESH_INIT_PRIVILEGED_UIDS") };
         let uids = privileged_uids();
         assert!(uids.contains(&0), "root must be privileged");
-        assert!(uids.contains(&1000), "system (1000) must be privileged");
+        assert_eq!(uids, [0, 150]);
         assert!(
             uids.contains(&150),
             "default ssh-mesh uid (150) must be privileged"
@@ -6180,14 +6708,17 @@ OOMScoreAdjust = -700
     #[tokio::test]
     async fn test_check_impersonation_allows_privileged_for_any_target() {
         let _guard = ENV_MUTEX.lock();
-        // A privileged UID (1000) may target any UID.
-        assert!(check_impersonation(1000, 1000, 0, None, "svc").is_ok());
-        assert!(check_impersonation(1000, 1000, 9999, Some(9999), "svc").is_ok());
+        assert!(check_impersonation(150, 150, 0, None, "svc").is_ok());
+        for uid in [1000, 2000, mesh::auth::ADMIN_UID] {
+            assert!(check_impersonation(uid, uid, 0, None, "svc").is_err());
+        }
     }
 
     #[tokio::test]
     async fn test_check_impersonation_rejects_unprivileged_mismatch() {
         // A non-privileged UID may only target itself.
+        assert!(check_impersonation(2000, 2000, 1000, Some(1000), "system").is_err());
+        assert!(check_impersonation(2000, 2000, 10000, None, "app").is_err());
         assert!(check_impersonation(5000, 5000, 5000, None, "svc").is_ok());
         assert!(check_impersonation(5000, 5000, 0, None, "svc").is_err());
         assert!(check_impersonation(5000, 5000, 5000, Some(6000), "svc").is_err());
@@ -6577,11 +7108,15 @@ rules = [
         let mut cfg = AppConfig {
             name: "restart-guarded".to_string(),
             command: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), format!("printf ok > {}", marker.display())],
+            args: vec![
+                "-c".to_string(),
+                format!("printf ok > {}", marker.display()),
+            ],
             restart: crate::config::RestartPolicy::Always,
             ..Default::default()
         };
-        cfg.env.insert("NOTIFY_SOCKET".to_string(), "none".to_string());
+        cfg.env
+            .insert("NOTIFY_SOCKET".to_string(), "none".to_string());
         let mut proc = ManagedProcess::new(cfg);
         proc.state = states::ServiceState::Stopped;
         proc.target_state = states::ServiceState::Running;
@@ -6644,6 +7179,115 @@ mod reload_tests {
             config_dirs: vec![dir.display().to_string()],
             socket_path: dir.join("control.sock").display().to_string(),
         })
+    }
+
+    #[tokio::test]
+    async fn start_rechecks_managed_mode_after_disk_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("worker.toml");
+        let daemon = daemon(dir.path());
+        std::fs::write(&unit, "[Service]\nExecStart='/bin/true'\n").unwrap();
+        assert!(daemon.handle_reload().await.success);
+        std::fs::write(
+            &unit,
+            "[Service]\nExecStart='/bin/true'\nMeshActivationMode='managed'\n[[Peer]]\nuid=1000\n",
+        )
+        .unwrap();
+        let reply = daemon
+            .handle_start("worker", vec![], HashMap::new(), None, 0, 0)
+            .await;
+        assert_eq!(
+            reply.error.as_deref(),
+            Some("managed templates require start_terminal")
+        );
+        assert!(daemon.services.lock().is_empty());
+        assert!(daemon.notify_receivers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_admission_reload_and_config_dir_removal() {
+        let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return;
+        } // Exercise a user supervisor without host cgroup delegation.
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        daemon.start_child_manager();
+        let unit = dir.path().join("worker.toml");
+        let write = |seconds| {
+            std::fs::write(&unit, format!(
+            "[Service]\nExecStart='/bin/sleep {seconds}'\nWorkingDirectory={:?}\nMeshActivationMode='managed'\nTimeoutStopSec='0'\n[[Peer]]\nuid={uid}\n",
+            dir.path()
+        )).unwrap()
+        };
+        write(60);
+        assert!(daemon.handle_reload().await.success);
+        let launch = || {
+            let template = daemon.configs.lock()["worker"].clone();
+            let (fd, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+            crate::activation::start_managed(&daemon, template, fd.into(), uid)
+        };
+
+        // Park two starts after their hooks, then let both compete for a
+        // budget sufficient for only one. Neither should need a host scope.
+        let available = crate::resource::read_available_memory().unwrap();
+        daemon
+            .configs
+            .lock()
+            .get_mut("worker")
+            .unwrap()
+            .resources
+            .memory_low = Some(available / 4 * 3);
+        let gate = daemon.managed_registration.lock().await;
+        let release = async {
+            assert_eq!(daemon.pending_instances.lock().len(), 2);
+            drop(gate);
+        };
+        let (first, second, ()) = tokio::join!(biased; launch(), launch(), release);
+        assert!(first.success, "{first:?}");
+        assert_eq!(second.data.unwrap()["reason"], "memory_pressure");
+        let slot = "worker@1";
+        {
+            let services = daemon.services.lock();
+            let worker = &services[slot];
+            assert_eq!(worker.config.env["HOME"], dir.path().to_string_lossy());
+            assert!(worker.cgroup_path.is_none());
+            assert!(!worker.status().autostart);
+        }
+
+        // A pending request must not launch the old configuration after
+        // the replacement has committed.
+        let gate = daemon.managed_registration.lock().await;
+        let reload = async {
+            write(61);
+            let reply = daemon.handle_reload().await;
+            assert!(reply.success, "{reply:?}");
+            drop(gate);
+        };
+        let (stale, ()) = tokio::join!(biased; launch(), reload);
+        assert!(stale.error.unwrap().contains("template changed"));
+        assert!(!daemon.services.lock().contains_key(slot));
+        assert!(daemon.pending_instances.lock().is_empty());
+
+        assert!(launch().await.success);
+        let reply = daemon
+            .handle_request(
+                Request::ConfigDir {
+                    action: Some("remove".into()),
+                    dir: Some(dir.path().display().to_string()),
+                    uid: None,
+                    gid: None,
+                    root_dir: None,
+                    workdir: None,
+                },
+                uid,
+                unsafe { libc::getgid() },
+            )
+            .await;
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data.unwrap()["stopped"], serde_json::json!([slot]));
+        assert!(daemon.services.lock().is_empty());
+        assert!(!daemon.configs.lock().contains_key("worker"));
     }
 
     fn port() -> u16 {
@@ -6847,7 +7491,10 @@ mod reload_tests {
         write_service(dir.path(), "reload-other", &[(port(), "other")]);
         assert!(daemon.handle_reload().await.success);
         assert!(daemon.configs.lock().contains_key("reload-other"));
-        assert_eq!(crate::activation::service_listener_fds("reload-other").len(), 1);
+        assert_eq!(
+            crate::activation::service_listener_fds("reload-other").len(),
+            1
+        );
         assert_eq!(daemon.configs.lock().get("reload-malformed"), Some(&before));
         let after = crate::activation::service_listener_fds("reload-malformed");
         assert_eq!(fd_identity(&after[0].fd), identity);
@@ -7058,8 +7705,8 @@ mod reload_tests {
         if current_uid != 0 {
             assert!(require_exec_authorized(current_uid.saturating_add(1)).is_err());
         } else {
-            let sys_uid = mesh::auth::system_uid().unwrap_or(1000);
-            assert!(require_exec_authorized(sys_uid).is_ok());
+            assert!(require_exec_authorized(1000).is_err());
+            assert!(require_exec_authorized(mesh::auth::ADMIN_UID).is_err());
             assert!(require_exec_authorized(150).is_err());
             assert!(require_exec_authorized(65534).is_err());
         }

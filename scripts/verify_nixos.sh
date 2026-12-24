@@ -15,7 +15,7 @@ cd "${PROJECT_ROOT}"
 
 HOST="${SSH_MESH_NIXOS_HOST:-127.0.0.1}"
 PORT="${SSH_MESH_NIXOS_SSH_PORT:-14022}"
-USER="${SSH_MESH_NIXOS_USER:-system}"
+USER="${SSH_MESH_NIXOS_USER:-root}"
 KEY="${SSH_MESH_NIXOS_KEY:-crates/ssh-mesh/tests/testdata/alice/id_ecdsa}"
 STATE="${SSH_MESH_NIXOS_STATE:-target/nixos-vm-fs}"
 FIXTURES="${PROJECT_ROOT}/tests/nixos/mesh-init"
@@ -59,7 +59,7 @@ copy_dir() {
 echo "=== Preparing host-mounted /home and /opt fixtures under ${STATE} ==="
 mkdir -p "${STATE}/home" "${STATE}/opt"
 rm -rf \
-  "${STATE}/home/system/etc/mesh-init" \
+  "${STATE}/home/admin/etc/mesh-init" \
   "${STATE}/home/system/tmp" \
   "${STATE}/home/override-app" \
   "${STATE}/home/demo-app" \
@@ -67,7 +67,7 @@ rm -rf \
   "${STATE}/opt/override-app"
 
 copy_dir "${FIXTURES}/opt" "${STATE}/opt"
-copy_dir "${FIXTURES}/home/system" "${STATE}/home/system"
+copy_dir "${FIXTURES}/home/system" "${STATE}/home/admin"
 copy_dir "${FIXTURES}/home/override-app" "${STATE}/home/override-app"
 
 mkdir -p "${STATE}/home/ssh-mesh/etc" "${STATE}/home/ssh-mesh/run/ssh-mesh"
@@ -78,7 +78,7 @@ install -m 0644 crates/ssh-mesh/tests/testdata/alice/id_ecdsa.pub \
 install -m 0644 crates/ssh-mesh/tests/testdata/alice/id_ecdsa.pub \
   "${STATE}/home/ssh-mesh/etc/authorized_keys"
 mkdir -p "${STATE}/home/system/tmp"
-rm -f "${STATE}/home/system/etc/uidmap"
+rm -f "${STATE}/home/admin/etc/uidmap"
 
 echo "=== Waiting for VM SSH on ${HOST}:${PORT} ==="
 wait_for_ssh
@@ -92,7 +92,7 @@ findmnt -n /home >/dev/null
 findmnt -n /opt >/dev/null
 command -v mesh-init >/dev/null
 command -v mesh >/dev/null
-test -d /home/system/etc/mesh-init
+test -d /home/admin/etc/mesh-init
 '
 
 echo "=== Reloading mesh-init and checking mesh endpoints ==="
@@ -111,7 +111,7 @@ test -S /run/mesh/ssh-mesh/mesh.sock
 test "$(stat -c %a /run/mesh/ssh-mesh/mesh.sock)" = 666
 '
 
-echo "=== Checking core config from /home/system ==="
+echo "=== Checking core config from /home/admin ==="
 ssh_vm 'set -eu
 PATH=/opt/ssh-mesh/bin:$PATH
 export PATH
@@ -156,7 +156,7 @@ ssh_vm 'set -eu
 PATH=/opt/ssh-mesh/bin:$PATH
 export PATH
 rm -rf /home/demo-app
-rm -f /home/system/etc/uidmap
+rm -f /home/admin/etc/uidmap
 mesh mesh-init mesh-init start demo-app
 for path in /home/demo-app/uid /home/demo-app/gid /home/demo-app/source; do
   for i in $(seq 1 60); do
@@ -168,7 +168,7 @@ done
 test -d /home/demo-app
 uid="$(stat -c %u /home/demo-app)"
 gid="$(stat -c %g /home/demo-app)"
-grep -Eq "^demo-app[[:space:]]+${uid}[[:space:]]+${gid}$" /home/system/etc/uidmap
+grep -Eq "^demo-app[[:space:]]+${uid}[[:space:]]+${gid}$" /home/admin/etc/uidmap
 test -d "/run/user/${uid}"
 test "$(stat -c %a "/run/user/${uid}")" = 700
 test "$(stat -c %u "/run/user/${uid}")" = "${uid}"

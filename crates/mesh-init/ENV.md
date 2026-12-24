@@ -12,15 +12,15 @@ Common variables inherited from the `mesh` crate are documented in
 
 ## mesh-init
 
-Root supervisors default to `<system_home>/logs` (`/home/system/logs`), and
+Root supervisors default to `<admin_home>/logs` (`/home/admin/logs`), and
 non-root supervisors to `$HOME/logs`. `MESH_LOG_DIR` overrides the directory.
 `mesh-init.log` contains structured supervisor warnings/errors; in daemon mode,
 inherited stdout/stderr from the supervisor and its children append to
 `mesh-init-console.log`, including startup panics before tracing initializes.
 Both files are created before services start, with mode `0640`; root assigns
-them and newly created log directories (`0750`) to the configured system account
+them and newly created log directories (`0750`) to the admin account when present
 and its primary group. Existing directory ownership/permissions are preserved;
-an operator-selected directory must already allow the system user to traverse it.
+an operator-selected directory must already allow admin to traverse it.
 This works with mesh-init as PID 1 and without systemd.
 Explicit service `StandardOutput`/`StandardError` settings still take precedence.
 `MESH_LOG_FILE` overrides the structured log only; the console log remains in
@@ -39,7 +39,7 @@ stderr and does not prevent the supervisor from starting.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MESH_INIT_PRIVILEGED_UIDS` | `0,1000,150` | Comma-separated UIDs allowed to operate on services for other UIDs/GIDs. If set to a non-empty parsed list, it fully replaces the default (root, system, ssh-mesh). |
+| `MESH_INIT_PRIVILEGED_UIDS` | `0,150` | Comma-separated UIDs allowed to operate on services for other UIDs/GIDs. If set to a non-empty parsed list, it fully replaces the default (root, ssh-mesh). |
 | `MESH_INIT_MAX_ACTIVATION_CHILDREN` | `64` | Maximum concurrent inetd-style activation children. Invalid, zero, or unset values use `64`. |
 | `MESH_INIT_REAP_ALL` | `false` unless running as PID 1 | When `1` or `true`, the child reaper uses `waitpid(-1)` even when not PID 1. |
 | `MESH_INIT_MAX_CONTROL_CONNECTIONS` | `32` | Maximum concurrent control-socket connections. Excess connections wait for a slot to free up. Invalid, zero, or unset values use `32`. |
@@ -72,23 +72,19 @@ the guest; the VM path never hands off PID 1.
 
 ## Privileged UIDs
 
-mesh-init requires a non-root system and ssh-mesh sidecar user. The three
-privileged service UIDs below ship enabled by default and can be disabled
-by setting their env var to `none` or `off`. Disabling any of them is not
-supported as a core feature — mesh-init's design assumes ssh-mesh and the
-system service account can be trusted to perform service lifecycle on
-behalf of any user.
-
-## Privileged UIDs
-
-mesh-init recognizes four privileged service UIDs. Each can be disabled by
-setting its env var to `none` or `off`:
+Set a non-root role's environment variable to `none` or `off` to disable it.
+System, ssh-mesh and shell can all launch [compartments](CONFIG.md#compartments).
 
 | UID  | Env var                  | Default | Purpose                                              |
 |------|--------------------------|---------|------------------------------------------------------|
 | 0    | (root)                   | —       | Unrestricted, always trusted.                        |
-| 1000 | `MESH_SYSTEM_UID`        | 1000    | "system" service account; **root-equivalent** for all permissions including observer methods. |
-| 150  | `MESH_SSH_MESH_UID`      | 150     | ssh-mesh service account. Trusted for terminal/start operations and impersonation. **Not** authorized for system-wide observer methods (`freeze_process`, `move_process`, `cgroup_high`, `clear_refs`, `freeze_cgroup`) — those require root or system. |
+| 1000 | `MESH_SYSTEM_UID`        | 1000    | `system` (AID_SYSTEM): compositor, bar and application launcher. |
+| 2900 | — | fixed | `admin`: host manifests, reload, shutdown and observer controls. No direct impersonation or pivot. |
+| 150  | `MESH_SSH_MESH_UID`      | 150     | ssh-mesh service account. Trusted for terminal/start operations and impersonation. **Not** authorized for system-wide observer methods (`freeze_process`, `move_process`, `cgroup_high`, `clear_refs`, `freeze_cgroup`) — those require root or admin. |
+| 2000 | `MESH_SHELL_UID` | 2000 | `shell` (AID_SHELL): launch compartments and control its instances. No general impersonation or supervisor administration. |
+
+`MESH_INIT_PRIVILEGED_UIDS` controls general impersonation separately.
+Do not add the shell UID to that list. Reserve 10000–19999 for app UIDs/GIDs.
 
 ## Socket Activation Syntax
 
@@ -142,20 +138,22 @@ Specialized:
 
 Config and identity:
 
-| `MESH_INIT_DIR` | root: `/home/system/etc/mesh-init`; non-root: `$HOME/etc/mesh-init` | Full replacement directory for core service configs. |
+| `MESH_INIT_DIR` | root: `/home/admin/etc/mesh-init`; non-root: `$HOME/etc/mesh-init` | Full replacement directory for core service configs. |
 | `MESH_INIT_FALLBACK_DIR` | `share/mesh-init/fallback` relative to the executable’s install prefix, if present | Read-only core units loaded below the operator directory. A live fallback disables startup seeding. An explicit path overrides discovery; an empty value disables it and retains legacy seeding. |
 | `MESH_INIT_DEFAULTS_DIR` | executable-relative `../share/mesh-init/defaults` | Legacy copy-based seed source, not a live config layer. Explicit `mesh-init seed` copies only missing files into the operator directory. |
 | `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | Exact mesh-init control/API socket path. |
 | `MESH_INIT_SEQPACKET_SOCK` | `${MESH_INIT_SOCK}.fval` | FVal4 `SOCK_SEQPACKET` control socket; pairs each FVal4 record with any `SCM_RIGHTS` descriptors. |
-| `MESH_INIT_UIDMAP` | `/home/system/etc/uidmap` | Persistent root-mode on-demand app UID/GID map. |
-| `MESH_INIT_UID_MIN` | `2000` | First UID/GID mesh-init may allocate for root-mode on-demand apps. |
+| `MESH_INIT_UIDMAP` | `/home/admin/etc/uidmap` | Persistent root-mode on-demand app UID/GID map. |
+| `MESH_INIT_UI_UID` | unset | Optional additional trusted launcher UID. Unnecessary when the compositor runs as system. |
+| `MESH_INIT_COMPARTMENT_DIR` | `/var/lib/mesh-compartments` | Persistent, root-owned mapping and private profile homes. |
+| `MESH_INIT_UID_MIN` | `2001` | First ordinary on-demand UID/GID. Allocation skips 2000, configured launcher IDs and 10000–19999 even with custom bounds. |
 | `MESH_INIT_UID_MAX` | `59999` | Last UID/GID mesh-init may allocate for root-mode on-demand apps. |
-| `MESH_RUN_USER_BASE` | `/run/user` | Advanced/test override for the root-mode on-demand app runtime directory base. |
+| `MESH_RUN_USER_BASE` | `/run/user` | Absolute host runtime base for root-mode services and compartment allocation. The parent must exist and be trusted. Chroots retain `/run/user`. |
 | `USER_INIT` | root: `/opt/<name>/etc/mesh-init/<name>.toml`, then `/home/<name>/etc/mesh-init/<name>.toml`; non-root: `$HOME/etc/mesh-init/<name>.toml` | Legacy replacement base for on-demand configs. When set, lookup is `<USER_INIT>/<name>/init.toml`. |
 
 Deprecated - use explicit socket/config envs:
 
-| `MESH_INIT_RUN` | `<system_home>/run/mesh-init` | Deprecated runtime directory override; socket path is `<MESH_INIT_RUN>/control.sock`. |
+| `MESH_INIT_RUN` | `<admin_home>/run/mesh-init` | Deprecated runtime directory override; socket path is `<MESH_INIT_RUN>/control.sock`. |
 
 
 ## VM boot

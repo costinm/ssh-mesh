@@ -76,63 +76,183 @@ fn activation_semaphore() -> Arc<Semaphore> {
         .clone()
 }
 
-// Each managed template has one sequential accept loop. Reuse stopped slots
-// so repeated short-lived invocations do not grow the service table forever.
-async fn start_managed(daemon: &Daemon, mut config: AppConfig, fd: OwnedFd) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut client = StdUnixStream::from(fd);
-    client.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
-    if daemon
-        .resource_manager
-        .as_ref()
-        .is_some_and(|rm| !rm.can_start(&config))
-    {
-        client.write_all(&[1])?;
-        return Ok(());
+/// Reserve a slot across asynchronous pre-start hooks, including cancellation.
+struct Reservation<'a>(&'a Daemon, String);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.pending_instances.lock().remove(&self.1);
     }
+}
+
+fn resolve_managed_identity(config: &mut AppConfig, daemon_uid: u32) -> Result<(), &'static str> {
+    let uid = config.uid.unwrap_or(daemon_uid);
+    // -1 is the "leave unchanged" sentinel for setresuid/setresgid.
+    if uid == 0 || uid == u32::MAX {
+        return Err("managed template requires a non-root identity");
+    }
+    if daemon_uid == 0 && config.gid.is_none() {
+        config.gid = Some(crate::config::resolve_primary_gid(uid).unwrap_or(uid));
+    }
+    if matches!(config.gid, Some(0 | u32::MAX)) || config.supplementary_groups.contains(&0) {
+        return Err("managed template requires non-root groups");
+    }
+    // Resolve HOME before assigning the transient NAME@N. Never create a
+    // home or IPC tree for a slot. Numeric application IDs may lack passwd.
+    if !config.env.contains_key("HOME") {
+        let home = config
+            .working_directory
+            .clone()
+            .or_else(|| {
+                nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                    .ok()
+                    .flatten()
+                    .and_then(|user| user.dir.into_os_string().into_string().ok())
+            })
+            .ok_or("managed template requires HOME or WorkingDirectory for an unknown UID")?;
+        config.env.insert("HOME".into(), home);
+    }
+    if !std::path::Path::new(&config.env["HOME"]).is_absolute() {
+        return Err("managed template requires an absolute HOME");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ManagedSource<'a> {
+    Template(&'a AppConfig),
+    Compartment(&'a AppConfig, u32),
+}
+
+impl<'a> ManagedSource<'a> {
+    pub(crate) fn config(self) -> &'a AppConfig {
+        match self {
+            Self::Template(c) | Self::Compartment(c, _) => c,
+        }
+    }
+}
+
+pub(crate) async fn start_managed(
+    daemon: &Daemon,
+    template: AppConfig,
+    fd: OwnedFd,
+    peer_uid: u32,
+) -> crate::protocol::Response {
+    use crate::protocol::Response;
+    if !template
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.peers.iter().any(|p| p.uid == Some(peer_uid)))
+    {
+        return Response::err("peer not authorized for template");
+    }
+    let stream = match application_stream(fd, peer_uid) {
+        Ok(stream) => stream,
+        Err(error) => return error,
+    };
+    start_instance(daemon, template, None, stream, peer_uid).await
+}
+
+/// Validate the caller's channel before reserving an identity or a slot.
+pub(crate) fn application_stream(
+    fd: OwnedFd,
+    peer_uid: u32,
+) -> Result<StdUnixStream, crate::protocol::Response> {
+    use nix::sys::socket::{SockType, getsockopt, sockopt};
+    let stream = StdUnixStream::from(fd);
+    if !matches!(getsockopt(&stream, sockopt::SockType), Ok(SockType::Stream))
+        || stream.peer_addr().is_err()
+        || get_peer_uid(stream.as_raw_fd()) != Some(peer_uid)
+    {
+        return Err(crate::protocol::Response::err(
+            "expected a connected Unix stream from the requesting UID",
+        ));
+    }
+    Ok(stream)
+}
+
+pub(crate) async fn start_instance(
+    daemon: &Daemon,
+    mut template: AppConfig,
+    profile: Option<&str>,
+    stream: StdUnixStream,
+    peer_uid: u32,
+) -> crate::protocol::Response {
+    use crate::protocol::Response;
+    let refuse = |reason: &str| Response {
+        success: false,
+        error: Some(format!("activation refused: {reason}")),
+        data: Some(serde_json::json!({"reason": reason})),
+    };
+    let daemon_uid = unsafe { libc::geteuid() };
     let slot = {
         let services = daemon.services.lock();
         let configs = daemon.configs.lock();
+        let mut pending = daemon.pending_instances.lock();
         (1..=max_activation_children())
-            .map(|i| format!("{}@{i}", config.name))
+            .map(|i| format!("{}@{i}", template.name))
             .find(|name| {
-                if configs.contains_key(name) {
+                if configs.contains_key(name) || pending.contains_key(name) {
                     return false;
                 }
-                let Ok(path) = crate::cgroup::cgroup_path_for(name) else {
+                if let Some(p) = services.get(name)
+                    && (p.config.activation_mode != ServiceActivationMode::Managed
+                        || p.state != crate::states::ServiceState::Stopped
+                        || p.pid.is_some()
+                        || p.network_pid.is_some())
+                {
                     return false;
-                };
-                // Never adopt an unknown scope after a supervisor restart.
-                let Some(p) = services.get(name) else {
-                    return matches!(std::path::Path::new(&path).try_exists(), Ok(false));
-                };
-                p.config.activation_mode == ServiceActivationMode::Managed
-                    && p.state == crate::states::ServiceState::Stopped
-                    && p.pid.is_none() && p.network_pid.is_none()
-                    // A descendant may have outlived its parent. rmdir only
-                    // succeeds after the entire scope is empty.
-                    && crate::cgroup::remove_cgroup(&path).is_ok()
+                }
+                // rmdir reclaims an empty scope after a restart; the kernel
+                // refuses it while any process or child cgroup remains.
+                daemon_uid != 0
+                    || crate::cgroup::cgroup_path_for(name)
+                        .and_then(|path| crate::cgroup::remove_cgroup(&path))
+                        .is_ok()
+            })
+            .map(|name| {
+                pending.insert(name.clone(), None);
+                Reservation(daemon, name)
             })
     };
-    let Some(name) = slot else {
-        client.write_all(&[2])?;
-        return Ok(());
+    let Some(slot) = slot else {
+        return refuse("instance_limit");
     };
-    config.name = name;
-    config.activation.clear();
+    let source = if let Some(profile) = profile {
+        if let Err(e) = crate::compartment::prepare(daemon, profile, &slot.1, &mut template) {
+            return Response::err(format!("compartment: {e:#}"));
+        }
+        ManagedSource::Compartment(&template, peer_uid)
+    } else {
+        ManagedSource::Template(&template)
+    };
+    let mut config = template.clone();
+    if let Err(reason) = resolve_managed_identity(&mut config, daemon_uid) {
+        return Response::err(reason);
+    }
+    config.name = slot.1.clone();
+    config.env.insert("X_PEER_UID".into(), peer_uid.to_string());
     config.env.insert("NOTIFY_SOCKET".into(), "none".into());
-    // Admission only. The application protocol acknowledges actual startup.
-    client.write_all(&[0])?;
-    client.set_write_timeout(None)?;
-    daemon
-        .start_service_with_config_triggered(
+    match daemon
+        .start_configured(
             config,
-            Some(ActivationFd::Stdio(client.into())),
-            unsafe { libc::geteuid() },
-            "activation",
+            Some(ActivationFd::Stdio(stream.into())),
+            daemon_uid,
+            "start_terminal",
+            Some(source),
         )
-        .await?;
-    Ok(())
+        .await
+    {
+        Ok(pid) => {
+            let mut data = serde_json::json!({"pid": pid, "instance": slot.1});
+            if profile.is_some() {
+                data["uid"] = template.uid.into();
+            }
+            Response::ok_with_data(data)
+        }
+        Err(error) if error.is::<crate::daemon::MemoryPressure>() => refuse("memory_pressure"),
+        Err(error) => Response::err(error.to_string()),
+    }
 }
 
 /// Register one listener for a service in the daemon-held registry.
@@ -1465,12 +1585,6 @@ async fn handle_listener(
                     }
                 }
 
-                if config.activation_mode == ServiceActivationMode::Managed {
-                    if let Err(error) = start_managed(&daemon, config, client_owned).await {
-                        error!(service = %service_name, %error, "managed_activation_failed");
-                    }
-                    continue;
-                }
                 if config.activation_mode == ServiceActivationMode::Hybrid {
                     let activation_socket = activation_socket_for_service(&config, &service_name);
                     if let Err(e) = forward_accepted_fd(
@@ -1550,6 +1664,53 @@ async fn handle_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_numeric_user_gets_a_private_group_and_cannot_retain_root() {
+        let mut cfg = AppConfig {
+            uid: Some(65534),
+            working_directory: Some("/srv/worker".into()),
+            ..Default::default()
+        };
+        resolve_managed_identity(&mut cfg, 0).unwrap();
+        assert_eq!(cfg.env["HOME"], "/srv/worker");
+        assert_eq!(
+            cfg.gid,
+            Some(crate::config::resolve_primary_gid(65534).unwrap_or(65534))
+        );
+        cfg.uid = Some(123456789);
+        cfg.gid = None;
+        resolve_managed_identity(&mut cfg, 0).unwrap();
+        assert_eq!(cfg.gid, cfg.uid);
+        for gid in [0, u32::MAX] {
+            cfg.gid = Some(gid);
+            assert!(resolve_managed_identity(&mut cfg, 0).is_err());
+        }
+        cfg.gid = Some(1234);
+        cfg.supplementary_groups.push(0);
+        assert!(resolve_managed_identity(&mut cfg, 0).is_err());
+        cfg.supplementary_groups.clear();
+        cfg.uid = Some(u32::MAX);
+        assert!(resolve_managed_identity(&mut cfg, 0).is_err());
+    }
+
+    #[test]
+    fn managed_home_uses_the_target_account_without_a_working_directory() {
+        let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return;
+        }
+        let Some(user) = nix::unistd::User::from_uid(uid.into()).unwrap() else {
+            return;
+        };
+        let mut cfg = AppConfig {
+            uid: Some(uid),
+            name: "worker".into(),
+            ..Default::default()
+        };
+        resolve_managed_identity(&mut cfg, 0).unwrap();
+        assert_eq!(std::path::Path::new(&cfg.env["HOME"]), user.dir);
+    }
 
     #[test]
     fn bind_udp_socket_returns_datagram_fd() {

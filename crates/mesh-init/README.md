@@ -77,7 +77,7 @@ Android init syntax should be used, and the protocol and behavior should be cons
 auto-terminates (it is using framework and LMK), the start and
 watching part should be very similar. See https://android.googlesource.com/platform/system/core/+/master/init/README.md only a subset is supported.
 
-The system init files will be located under /etc/mesh-init/, and /system/etc/mesh-init.
+The system init files will be located under /etc/mesh-init/, and /admin/etc/mesh-init.
 
 User init files will be under `/data/data/[APP_ID]/[NAME]-init.rc` - and only a subset of features will work, UID 
 will be assigned automatically based on ownership of parent
@@ -89,26 +89,19 @@ If UID is not 0, it will still work, but without ability to change UIDs and may 
 
 Testing can also be done with bubblewrap and user namespaces.
 
-## Required service users (root equivalent)
-
-mesh-init assumes a non-root system service and ssh-mesh sidecar user that are
-trusted to perform service lifecycle on behalf of any user. By default
-**two non-root privileged UIDs** are trusted for the purposes of starting,
-stopping, freezing, and impersonating services:
+## Default identities
 
 | UID  | Identity     | Env var                  | Purpose                          |
 |------|--------------|--------------------------|----------------------------------|
 | 0    | root         | —                        | Unrestricted, always trusted.    |
-| 1000 | system       | `MESH_SYSTEM_UID`        | Root-equivalent for all permissions including observer methods. |
-| 150  | ssh-mesh     | `MESH_SSH_MESH_UID`      | ssh-mesh service account.        |
+| 150  | ssh-mesh     | `MESH_SSH_MESH_UID`      | Authenticated impersonation and service lifecycle. |
+| 1000 | system       | `MESH_SYSTEM_UID`        | Compositor, bar and launcher. |
+| 2900 | admin        | — | Host configuration and supervisor administration. |
+| 2000 | shell        | `MESH_SHELL_UID`         | Launch compartments and control its own instances. |
+| 10000–19999 | apps | — | One UID/GID per persistent profile. |
 
-Disabling any of these is not supported as a core feature — mesh-init's
-design assumes ssh-mesh and the system service account can be
-trusted to perform service lifecycle on behalf of any user. Operators
-who need to override them must set the corresponding env var
-(`MESH_SYSTEM_UID`, `MESH_SSH_MESH_UID`) to the
-correct UID for their distribution, or use `MESH_INIT_PRIVILEGED_UIDS`
-to provide a custom list.
+System, ssh-mesh and shell can launch any [compartment](CONFIG.md#compartments).
+Check [UID settings](ENV.md#privileged-uids) before deploying on a shared host.
 
 ## Systemd Compatibility And Gaps
 
@@ -167,9 +160,9 @@ Known differences from systemd:
   implementation is main-process oriented, with `KillMode=none` honored.
 - `StandardOutput=journal`/`kmsg` and related console aliases inherit
   mesh-init's own stdout/stderr destination. By default, these append to
-  `/home/system/logs/mesh-init-console.log` for root supervisors, including
+  `/home/admin/logs/mesh-init-console.log` for root supervisors, including
   service startup panics; structured supervisor warnings/errors go to
-  `mesh-init.log` in the same directory. The system user owns these logs.
+  `mesh-init.log` in the same directory. The admin account owns these logs when present.
   See [ENV.md](ENV.md) for overrides and non-root defaults. No journal backend
   or systemd installation is required.
 

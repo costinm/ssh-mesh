@@ -69,9 +69,9 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig, ConfigError> {
         let canonical = std::fs::canonicalize(path)?;
         for ancestor in path.ancestors().chain(canonical.ancestors()) {
             let metadata = std::fs::metadata(ancestor)?;
-            if !matches!(metadata.uid(), 0 | 1000) || metadata.mode() & 0o022 != 0 {
+            if !mesh::auth::is_admin_or_root(metadata.uid()) || metadata.mode() & 0o022 != 0 {
                 return Err(ConfigError::Invalid(format!(
-                    "RootDirectory/BindPaths require operator-owned, non-group/world-writable config and ancestors: {}",
+                    "RootDirectory/BindPaths/BindReadOnlyPaths require root- or admin-owned, non-group/world-writable config and ancestors: {}",
                     ancestor.display()
                 )));
             }
@@ -237,7 +237,7 @@ fn is_trusted_dir_mode(mode: u32) -> bool {
 
 fn owner_matches_euid(uid: u32, euid: u32) -> bool {
     if euid == 0 {
-        mesh::auth::is_system_or_root(uid)
+        mesh::auth::is_admin_or_root(uid)
     } else {
         uid == 0 || uid == euid
     }
@@ -606,7 +606,7 @@ where
         PathBuf::from(dir)
     } else if uid == 0 {
         let (home_base, _) = home_opt_bases(&mut env);
-        home_base.join("system/etc/mesh-init")
+        home_base.join("admin/etc/mesh-init")
     } else {
         user_config_home(&mut env, current_dir).join("etc/mesh-init")
     };
@@ -641,6 +641,14 @@ where
         return vec![PathBuf::from(dir).join(service_name).join("init.toml")];
     }
     if uid == 0 {
+        // Host roles are defined only by core manifests. Their homes must
+        // never supply an implicit on-demand service to the root supervisor.
+        if matches!(
+            service_name,
+            "root" | "admin" | "system" | "shell" | "ssh-mesh"
+        ) {
+            return Vec::new();
+        }
         let (home_base, opt_base) = home_opt_bases(&mut env);
         vec![
             opt_base
@@ -754,14 +762,14 @@ pub fn resolve_or_create_app_identity(service_name: &str) -> Result<AppIdentity,
 fn uidmap_path() -> PathBuf {
     std::env::var_os("MESH_INIT_UIDMAP")
         .map(PathBuf::from)
-        .unwrap_or_else(|| mesh::paths::AppPaths::for_app("system").etc.join("uidmap"))
+        .unwrap_or_else(|| mesh::paths::AppPaths::for_app("admin").etc.join("uidmap"))
 }
 
 fn uid_range() -> Result<(u32, u32), ConfigError> {
     let min = std::env::var("MESH_INIT_UID_MIN")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(2000);
+        .unwrap_or(2001);
     let max = std::env::var("MESH_INIT_UID_MAX")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -774,7 +782,7 @@ fn uid_range() -> Result<(u32, u32), ConfigError> {
     Ok((min, max))
 }
 
-fn load_uidmap() -> Result<BTreeMap<String, AppIdentity>, ConfigError> {
+pub(crate) fn load_uidmap() -> Result<BTreeMap<String, AppIdentity>, ConfigError> {
     let path = uidmap_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
@@ -849,8 +857,18 @@ fn save_uidmap(entries: &BTreeMap<String, AppIdentity>) -> Result<(), ConfigErro
 fn allocate_app_identity(
     entries: &BTreeMap<String, AppIdentity>,
 ) -> Result<AppIdentity, ConfigError> {
-    let (min, max) = uid_range()?;
-    let mut used = HashSet::from([0]);
+    allocate_in_range(entries, uid_range()?)
+}
+
+fn allocate_in_range(
+    entries: &BTreeMap<String, AppIdentity>,
+    (min, max): (u32, u32),
+) -> Result<AppIdentity, ConfigError> {
+    let mut used = HashSet::from([0, mesh::auth::DEFAULT_SHELL_UID, u32::MAX]);
+    used.insert(mesh::auth::ADMIN_UID);
+    used.extend(mesh::auth::shell_uid());
+    used.extend(crate::compartment::extra_ui_uid());
+    used.extend(crate::daemon::privileged_uids());
     if let Some(uid) = mesh::auth::system_uid() {
         used.insert(uid);
     }
@@ -862,7 +880,7 @@ fn allocate_app_identity(
         used.insert(identity.gid);
     }
     for id in min..=max {
-        if !used.contains(&id) {
+        if !used.contains(&id) && !crate::compartment::IDS.contains(&id) {
             return Ok(AppIdentity { uid: id, gid: id });
         }
     }
@@ -881,7 +899,7 @@ fn ensure_run_user(identity: AppIdentity) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn run_user_base() -> PathBuf {
+pub(crate) fn run_user_base() -> PathBuf {
     std::env::var_os("MESH_RUN_USER_BASE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/run/user"))
@@ -917,11 +935,43 @@ mod tests {
     }
 
     #[test]
-    fn core_config_dirs_root_uses_system_home() {
+    #[ignore = "requires root and a trusted /run"]
+    fn privileged_mount_manifest_ownership() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let dir = tempfile::tempdir_in("/run").unwrap();
+        let units = dir.path().join("units");
+        std::fs::create_dir(&units).unwrap();
+        let path = units.join("mount.toml");
+        for field in ["RootDirectory", "BindPaths", "BindReadOnlyPaths"] {
+            std::fs::write(
+                &path,
+                format!("[Service]\nExecStart='/bin/true'\n{field}='/opt'\n"),
+            )
+            .unwrap();
+            for (parent, owner, allowed) in [
+                (0, 0, true),
+                (2900, 2900, true),
+                (2900, 1000, false),
+                (1000, 0, false),
+            ] {
+                chown_path(&units, parent, parent).unwrap();
+                chown_path(&path, owner, owner).unwrap();
+                let result = load_app_config(&path);
+                assert_eq!(
+                    result.is_ok(),
+                    allowed,
+                    "{field} {parent}:{owner}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_config_dirs_root_uses_admin_home() {
         let dirs = core_config_dirs_with_context(env_from(&[]), || None, 0, || None);
         assert_eq!(
             dirs,
-            vec![std::path::PathBuf::from("/home/system/etc/mesh-init")]
+            vec![std::path::PathBuf::from("/home/admin/etc/mesh-init")]
         );
     }
 
@@ -962,7 +1012,7 @@ mod tests {
                 dirs,
                 vec![
                     PathBuf::from("/readonly/units"),
-                    PathBuf::from("/home/system/etc/mesh-init"),
+                    PathBuf::from("/home/admin/etc/mesh-init"),
                 ]
             );
         }
@@ -988,7 +1038,7 @@ mod tests {
             0,
             || panic!("explicit empty override must skip packaged discovery"),
         );
-        assert_eq!(dirs, vec![PathBuf::from("/home/system/etc/mesh-init")]);
+        assert_eq!(dirs, vec![PathBuf::from("/home/admin/etc/mesh-init")]);
     }
 
     #[test]
@@ -1004,10 +1054,7 @@ mod tests {
             0,
             || packaged_fallback_for(&executable),
         );
-        assert_eq!(
-            dirs,
-            [packaged, PathBuf::from("/home/system/etc/mesh-init")]
-        );
+        assert_eq!(dirs, [packaged, PathBuf::from("/home/admin/etc/mesh-init")]);
         let dirs = core_config_dirs_with_context(
             env_from(&[("MESH_INIT_FALLBACK_DIR", "/explicit")]),
             || None,
@@ -1018,7 +1065,7 @@ mod tests {
             dirs,
             [
                 PathBuf::from("/explicit"),
-                PathBuf::from("/home/system/etc/mesh-init")
+                PathBuf::from("/home/admin/etc/mesh-init")
             ]
         );
     }
@@ -1111,6 +1158,12 @@ mod tests {
 
     #[test]
     fn on_demand_candidates_root_opt_then_home() {
+        for role in ["root", "admin", "system", "shell", "ssh-mesh"] {
+            assert!(
+                on_demand_config_candidates_with_context(role, env_from(&[]), || None, 0)
+                    .is_empty()
+            );
+        }
         let dirs = on_demand_config_candidates_with_context("demo", env_from(&[]), || None, 0);
         assert_eq!(
             dirs,
@@ -1152,6 +1205,16 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_allocation_skips_shell_and_compartments_even_with_custom_bounds() {
+        let entries = BTreeMap::new();
+        assert_eq!(allocate_in_range(&entries, (2000, 2001)).unwrap().uid, 2001);
+        assert!(allocate_in_range(&entries, (10000, 19999)).is_err());
+        assert!(allocate_in_range(&entries, (150, 150)).is_err());
+        assert!(allocate_in_range(&entries, (1000, 1000)).is_err());
+        assert!(allocate_in_range(&entries, (2900, 2900)).is_err());
+    }
+
+    #[test]
     fn uidmap_reuses_existing_identity() {
         if unsafe { libc::getuid() } != 0 {
             return;
@@ -1160,7 +1223,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home_base = tmp.path().join("home");
         let run_user_base = tmp.path().join("run/user");
-        let uidmap = home_base.join("system/etc/uidmap");
+        let uidmap = home_base.join("admin/etc/uidmap");
         std::fs::create_dir_all(uidmap.parent().unwrap()).unwrap();
         std::fs::write(&uidmap, "demo 4242 4242\n").unwrap();
         unsafe {
@@ -1365,25 +1428,30 @@ to = "*"
     }
 
     #[test]
-    fn managed_requires_single_accepted_unix_socket_without_restart() {
+    fn managed_requires_peer_without_listener_or_restart() {
         let unit = r#"
 [Service]
 ExecStart = "/bin/true"
 MeshActivationMode = "managed"
 Restart = "no"
-[Socket]
-Accept = true
-ListenStream = "/run/mesh/app.sock"
+[[Peer]]
+uid = 1000
 "#;
         assert_eq!(
             parse_service(unit, Some("app")).unwrap().activation_mode,
             ServiceActivationMode::Managed
         );
         for invalid in [
-            unit.replace("true\nListen", "false\nListen"),
+            format!("{unit}\n[Socket]\nAccept=true\nListenStream='/run/mesh/app.sock'"),
             unit.replace("\"no\"", "\"always\""),
-            unit.replace("/run/mesh/app.sock", "127.0.0.1:1234"),
-            unit.split("[Socket]").next().unwrap().to_owned(),
+            unit.replace("Restart", "Type = 'exec'\nRestart"),
+            unit.replace("Restart", "SendSIGKILL = false\nRestart"),
+            unit.replace("Restart", "KillMode = 'process'\nRestart"),
+            unit.replace("Restart", "ExecStartPre = '/bin/true'\nRestart"),
+            unit.replace("Restart", "ExecStartPost = '/bin/true'\nRestart"),
+            unit.replace("Restart", "ExecStop = '/bin/true'\nRestart"),
+            unit.replace("Restart", "ExecReload = '/bin/true'\nRestart"),
+            unit.split("[[Peer]]").next().unwrap().to_owned(),
         ] {
             assert!(parse_service(&invalid, Some("app")).is_err(), "{invalid}");
         }

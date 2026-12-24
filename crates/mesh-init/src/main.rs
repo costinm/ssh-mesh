@@ -7,7 +7,7 @@
 //! shuts down when that main child exits.
 //!
 //! Running as root will create /run/mesh/mesh-init/mesh.sock as control socket and
-//! default to /home/system/etc/mesh-init for configs.
+//! default to /home/admin/etc/mesh-init for configs.
 //!
 //! As a regular user it can't grant permissions or use `/run/mesh`, but will still
 //! start additional services, using `$HOME/etc/mesh-init` for configuration and
@@ -320,7 +320,7 @@ async fn run(
         daemon.start_background_tasks().await?;
 
         // Start job scheduler
-        let jobs_dir = mesh::paths::AppPaths::for_app("system")
+        let jobs_dir = mesh::paths::AppPaths::for_app("admin")
             .etc
             .join("mesh-init/jobs")
             .to_string_lossy()
@@ -479,7 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_paths_use_system_app_home() {
+    fn default_paths_use_admin_app_home() {
         assert_eq!(
             get_config_dirs(),
             mesh_init::config::core_config_dirs()

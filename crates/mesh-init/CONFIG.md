@@ -1,11 +1,20 @@
 # mesh-init Config
 
+Requires Linux 5.11 or newer for `close_range(CLOSE_RANGE_CLOEXEC)`.
+
 `mesh-init` loads services from `*.toml` files. Service names come from the
 filename stem: `worker.toml` defines service `worker`. Socket activation is
 declared in the same file with an optional `[Socket]` table.
 
 When started as root and `MESH_INIT_DIR` is unset, core config is loaded from
-`/home/system/etc/mesh-init`. `MESH_INIT_DIR` replaces that default directory.
+`/home/admin/etc/mesh-init`. `MESH_INIT_DIR` replaces that default directory.
+Treat this tree as privileged: admin-authored units can currently execute
+as root. Keep privileged binaries, environment files and symlink targets
+outside desktop control. Only root can pivot a root supervisor or change
+its configuration directories at runtime.
+For `RootDirectory`, `BindPaths` or `BindReadOnlyPaths`, the manifest and
+its ancestors must be owned by root or admin and must not be group- or
+world-writable. This applies to the resolved path as well.
 Non-root `mesh-init` defaults to `$HOME/etc/mesh-init`.
 
 Packages can install a read-only directory at `share/mesh-init/fallback`
@@ -64,7 +73,7 @@ For on-demand `start NAME` requests without a loaded core config, root mode
 looks for `/opt/NAME/etc/mesh-init/NAME.toml` and then
 `/home/NAME/etc/mesh-init/NAME.toml`; `/home` wins. If `/home/NAME` exists,
 its UID/GID become the service identity. If it does not exist, mesh-init
-allocates a UID/GID in `/home/system/etc/uidmap`, creates `/home/NAME`, and
+allocates a UID/GID in `/home/admin/etc/uidmap`, creates `/home/NAME`, and
 creates `/run/user/UID` mode `0700`. If `USER_INIT` is set, config lookup uses
 the legacy `<USER_INIT>/NAME/init.toml` path, but root-mode identity still
 comes from `/home/NAME` or the uidmap allocator.
@@ -269,12 +278,21 @@ watchdog ping, and `FDSTORE=1` as sockets to hand back on restart.
 
 mesh-init extension fields:
 
-- `MeshActivationMode = "managed"`: one `Accept=true` Unix stream and
-  `Restart="no"`. After peer checks, the client reads one admission byte
-  before sending its request: 0 proceed, 1 memory pressure or reservation
-  refused, 2 instance limit. EOF is a failure. After 0 the configured
-  executable handles the connection on stdio and confirms startup itself.
+- `MeshActivationMode = "managed"`: fixed `start_terminal` template.
+  Set a non-root `User`, `Restart="no"` and an explicit `[[Peer]]` with
+  `uid` for each permitted caller. Omit `[Socket]`, `Type` and `TTYPath`.
+  For numeric users without `Group`, root resolves the primary group or
+  uses the UID as GID. Root groups are refused. Leave `ProtectHome` off:
+  it masks or write-protects `/run/user`, including the app runtime.
+  Keep `SendSIGKILL=true` and `KillMode=control-group` or `mixed`.
+  Use only `ExecStart`. Set an absolute `HOME` or `WorkingDirectory`;
+  if both are omitted the UID must have a passwd home. Slot directories
+  are never created. Changing or removing the template stops its instances.
+  The caller passes a Unix stream for stdio. Admission is returned in the
+  RPC reply; the executable confirms application startup on the stream.
   Each invocation uses a tracked `NAME@N` service and its own cgroup.
+  If a wrapper exits first, the service stays active with no main PID
+  until the last descendant exits. Stop and eviction target the scope.
   Stopped slots are reusable. `MESH_INIT_MAX_ACTIVATION_CHILDREN` bounds
   slots per template (default 64). No per-instance notify socket is created.
 - Other `MeshActivationMode` values: `stdio` or `hybrid`. `stdio` passes accepted
@@ -420,3 +438,29 @@ Default mounts (inside the root):
 `WorkingDirectory` and executable paths resolve **inside** the root. `HOME` is `/home/APP`. The image must provide binaries, loaders, libraries, `/etc`, and shell.
 
 Example: `examples/app-root.toml`
+
+## Compartments
+
+Reserve UID **and** GID 10000–19999 exclusively for applications on the host.
+Root mesh-init accepts launches from system (1000), ssh-mesh (150) and
+shell (2000). Each can run arbitrary code in any profile, including existing
+profiles. Use the default build with `user-runtime-dir`. No passwd entries
+or application units are needed.
+
+Reserve 2000 for shell and 2900 for admin before deployment.
+See [UID settings](ENV.md#privileged-uids).
+
+The launcher sends [start_terminal](API.md#16-start_terminal--start-a-terminal-managed-template-or-compartment-with-seqpacket-descriptors)
+with a profile (1–100 ASCII letters, digits, `.`, `_`, `-`, starting with a
+letter or digit) and an argument vector. Every launch gets a separate cgroup.
+The profile shares one UID=GID, private HOME and `/run/user/UID`. Applications
+start without supplementary groups or capabilities, with `NoNewPrivileges`
+and umask `077`. The root control sockets reject application UIDs.
+Pre-start hooks see the proposed UID and HOME. The supervisor persists a new
+profile only after admission; a later executable or spawn failure keeps it.
+
+Keep `/var/lib/mesh-compartments/UID-PROFILE/home` on persistent storage
+(`MESH_INIT_COMPARTMENT_DIR` overrides the base). Keep the parent directories
+root-owned and non-writable by others. Preserve the whole tree and numeric
+owners across upgrades. Deleting a mapping can recycle an identity.
+Protect the UI home separately; normal Unix file permissions still apply.

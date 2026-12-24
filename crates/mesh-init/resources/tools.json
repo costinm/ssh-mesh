@@ -515,12 +515,22 @@
     ]
   },
   {
-    "description": "Start a terminal with descriptors attached to its CBOR seqpacket request",
+    "description": "Start a terminal, managed template or compartment with seqpacket descriptors",
     "inputSchema": {
       "properties": {
+        "argv": {
+          "type": "array",
+          "x-protobuf-index": 11,
+          "x-protobuf-type": "array"
+        },
         "command": {
           "type": "string",
           "x-protobuf-index": 8,
+          "x-protobuf-type": "string"
+        },
+        "compartment": {
+          "type": "string",
+          "x-protobuf-index": 10,
           "x-protobuf-type": "string"
         },
         "context": {
@@ -899,7 +909,7 @@
     ]
   },
   {
-    "description": "Write to `/proc/<pid>/clear_refs` (requires root or system UID)",
+    "description": "Write to `/proc/<pid>/clear_refs` (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "pid": {
@@ -937,7 +947,7 @@
     ]
   },
   {
-    "description": "Freeze or thaw a process's cgroup (requires root or system UID)",
+    "description": "Freeze or thaw a process's cgroup (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "freeze": {
@@ -975,7 +985,7 @@
     ]
   },
   {
-    "description": "Freeze or thaw a cgroup directory (requires root or system UID)",
+    "description": "Freeze or thaw a cgroup directory (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "freeze": {

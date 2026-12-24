@@ -405,7 +405,7 @@ pub enum ServiceActivationMode {
     /// Hybrid: service receives its JSONL listener first, then accepted FDs
     /// are sent to that socket with SCM_RIGHTS.
     Hybrid,
-    /// One admitted, tracked service instance per accepted local connection.
+    /// Fixed template instantiated by start_terminal with a passed stream.
     Managed,
 }
 
@@ -664,6 +664,18 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn autostarts(&self) -> bool {
+        self.name != "default"
+            && !self.tty_activate_on_input
+            && self.activation_mode != ServiceActivationMode::Managed
+            && self.service_type.as_deref().is_some_and(|kind| {
+                !kind.trim().is_empty()
+                    && (self.activation.is_empty()
+                        || (kind.trim().eq_ignore_ascii_case("exec")
+                            && self.activation.iter().any(|a| a.wait)))
+            })
+    }
+
     /// True if this config has schedule or constraints, i.e. it's a job.
     pub fn is_job(&self) -> bool {
         self.schedule.is_some() || self.constraints.is_some()
@@ -1254,14 +1266,27 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
     let umask = parse_umask(file.service.umask.as_deref())?;
     let activation = socket_to_activation_configs(file.socket.as_ref(), &name)?;
     if file.service.activation_mode == ServiceActivationMode::Managed
-        && (activation.len() != 1
-            || activation[0].socket.is_none()
-            || activation[0].wait
+        && (!file.service.exec_start_pre.is_empty()
+            || !file.service.exec_start_post.is_empty()
+            || !file.service.exec_stop.is_empty()
+            || !file.service.exec_reload.is_empty())
+    {
+        return Err(ConfigError::Invalid(
+            "managed templates support only ExecStart, without auxiliary commands".into(),
+        ));
+    }
+    if file.service.activation_mode == ServiceActivationMode::Managed
+        && (!activation.is_empty()
+            || file.service.service_type.is_some()
+            || file.service.tty_path.is_some()
+            || !file.peers.iter().any(|p| p.uid.is_some())
+            || !file.service.send_sigkill
+            || matches!(file.service.kill_mode, KillMode::None | KillMode::Process)
             || file.service.restart != RestartPolicy::No
             || name.len() > 230)
     {
         return Err(ConfigError::Invalid(
-            "managed activation requires one Accept=true Unix stream, Restart=no and a service name of at most 230 bytes".into(),
+            "managed templates require a Peer UID, no listener, Type or TTY, Restart=no, group kill with SendSIGKILL and a name of at most 230 bytes".into(),
         ));
     }
     let supplementary_groups = file

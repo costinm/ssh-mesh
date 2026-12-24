@@ -3,7 +3,7 @@
 # mesh-init runs as a foreground systemd service and supervises the ssh-mesh
 # service itself (ssh-mesh is a child of mesh-init, never a systemd unit).
 # Service configuration lives in mutable operator state under
-# /home/system/etc/mesh-init and is seeded on first start from the packaged
+# /home/admin/etc/mesh-init and is seeded on first start from the packaged
 # defaults in /opt/ssh-mesh/share/mesh-init/defaults; this module deliberately
 # does not render or replace files there.
 #
@@ -17,7 +17,7 @@
 #   };
 #
 # mesh-init without the ssh-mesh service is supported by removing
-# ssh-mesh.toml from /home/system/etc/mesh-init; the supervisor and control
+# ssh-mesh.toml from /home/admin/etc/mesh-init; the supervisor and control
 # socket keep running.
 
 {
@@ -69,17 +69,20 @@ in
   };
 
   config = mkIf cfg.enable {
-    # Identities expected by mesh-init and ssh-mesh. /home/system is mutable
+    # Identities expected by mesh-init and ssh-mesh. /home/admin is mutable
     # operator state and is not treated as NixOS configuration data.
     users.users.system = {
       isNormalUser = true;
       uid = 1000;
       group = "system";
-      extraGroups = [ "wheel" ];
       home = "/home/system";
       createHome = true;
     };
     users.groups.system = { gid = 1000; };
+    users.groups.admin.gid = 2900;
+    users.groups.shell.gid = 2000;
+    users.users.admin = { isNormalUser = true; uid = 2900; group = "admin"; };
+    users.users.shell = { isNormalUser = true; uid = 2000; group = "shell"; };
 
     # sshd service user (mesh-init expects UID 103)
     users.users.sshd = {
@@ -100,7 +103,7 @@ in
     users.groups.ssh-mesh = { gid = 150; };
 
     # Stable /opt/ssh-mesh symlink plus the directory skeletons the services
-    # need. Files under /home/system/etc/mesh-init are created by mesh-init
+    # need. Files under /home/admin/etc/mesh-init are created by mesh-init
     # from the packaged defaults, never by activation scripts.
     system.activationScripts.mesh-init = {
       text = ''
@@ -132,7 +135,7 @@ in
       after = [ "local-fs.target" ];
       wantedBy = [ "multi-user.target" ];
       environment = {
-        HOME = "/home/system";
+        HOME = "/home/admin";
         RUST_LOG = "info";
         PATH = mkForce meshPath;
         MESH_RUN_BASE = "/run/mesh";
@@ -140,7 +143,7 @@ in
       };
       serviceConfig = {
         ExecStart = "/opt/ssh-mesh/bin/mesh-init";
-        WorkingDirectory = "/home/system";
+        WorkingDirectory = "/home/admin";
         Slice = "mesh.slice";
         Type = "simple";
         Restart = "on-failure";

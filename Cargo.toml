@@ -18,7 +18,8 @@ micro-cel = { git = "https://github.com/costinm/fval", default-features = false 
 lto = true
 codegen-units = 1
 overflow-checks = false
-debug = true 
+debug = false
+strip = "debuginfo"
 
 [profile.size]
 inherits = "release"

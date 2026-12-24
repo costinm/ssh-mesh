@@ -757,6 +757,8 @@ unsafe fn apply_sandbox_before_identity(plan: &SandboxPlan) -> std::io::Result<(
 /// A process managed by the daemon.
 #[derive(Debug)]
 pub struct ManagedProcess {
+    /// Delegation covers lifecycle control of this instance only.
+    pub(crate) compartment_owner: Option<u32>,
     /// The service configuration.
     pub config: AppConfig,
     /// Current lifecycle state, frozen reason and epoch included.
@@ -837,6 +839,7 @@ impl ManagedProcess {
     /// Create a new managed process from config.
     pub fn new(config: AppConfig) -> Self {
         Self {
+            compartment_owner: None,
             config,
             state: states::ServiceState::Stopped,
             target_state: states::ServiceState::Stopped,
@@ -874,6 +877,12 @@ impl ManagedProcess {
         <crate::protocol::ServiceState>::from(self.state)
     }
 
+    pub(crate) fn has_managed_scope(&self) -> bool {
+        self.config.activation_mode == crate::config::ServiceActivationMode::Managed
+            && self.state.is_alive()
+            && self.cgroup_path.is_some()
+    }
+
     /// When the service became frozen, if it is frozen now.
     pub fn frozen_since(&self) -> Option<Instant> {
         match self.state {
@@ -896,8 +905,9 @@ impl ManagedProcess {
 
     /// Whether a stop is overdue and must escalate.
     pub fn stop_escalation_due(&self, now: Instant, grace: std::time::Duration) -> bool {
-        self.stop_escalation_at(grace)
-            .is_some_and(|deadline| now >= deadline && self.pid.is_some())
+        self.stop_escalation_at(grace).is_some_and(|deadline| {
+            now >= deadline && (self.pid.is_some() || self.has_managed_scope())
+        })
     }
 
     /// When a stopping service should next be checked for escalation.
@@ -916,6 +926,7 @@ impl ManagedProcess {
         crate::protocol::ServiceStatus {
             name: self.config.name.clone(),
             state: self.protocol_state(),
+            autostart: self.config.autostarts(),
             pid: self.pid,
             network_pid: self.network_pid,
             netns_registered: self.netns_fd.is_some(),
@@ -1107,10 +1118,14 @@ fn apply_standard_io(
     Ok(())
 }
 
-fn apply_config_environment(cmd: &mut std::process::Command, config: &AppConfig) {
+fn apply_config_environment(
+    cmd: &mut std::process::Command,
+    config: &AppConfig,
+) -> Result<(), ProcessError> {
     cmd.envs(&config.env);
     #[cfg(all(target_os = "linux", feature = "user-runtime-dir"))]
-    user_runtime::configure(cmd, config);
+    user_runtime::configure(cmd, config)?;
+    Ok(())
 }
 
 /// Spawn a new process for a service.
@@ -1121,6 +1136,23 @@ pub fn spawn_process(
     config: &AppConfig,
     cgroup_path: &str,
     passed_fd: Option<ActivationFd>,
+) -> Result<(u32, Option<std::process::ChildStderr>), ProcessError> {
+    spawn_inner(config, cgroup_path, passed_fd, false)
+}
+
+pub(super) fn spawn_terminal(
+    config: &AppConfig,
+    cgroup_path: &str,
+    fd: ActivationFd,
+) -> Result<u32, ProcessError> {
+    spawn_inner(config, cgroup_path, Some(fd), true).map(|(pid, _)| pid)
+}
+
+fn spawn_inner(
+    config: &AppConfig,
+    cgroup_path: &str,
+    passed_fd: Option<ActivationFd>,
+    terminal: bool,
 ) -> Result<(u32, Option<std::process::ChildStderr>), ProcessError> {
     let prepared_tty = crate::console_tty::prepare_spawn(config, passed_fd.is_some())?;
     let has_tty = prepared_tty.is_some();
@@ -1140,10 +1172,10 @@ pub fn spawn_process(
     }
     // A transient instance uses the configured user's existing home. Never
     // create/chown /home/NAME@N or an IPC directory for a reusable slot.
-    if !managed {
+    if !managed && !terminal {
         prepare_service_directories(config)?;
     }
-    let require_scope = managed && unsafe { libc::geteuid() } == 0;
+    let require_scope = (managed || terminal) && unsafe { libc::geteuid() } == 0;
     let scope = if require_scope {
         if cgroup_path == "/sys/fs/cgroup" {
             return Err(ProcessError::SpawnFailed("missing managed cgroup".into()));
@@ -1176,7 +1208,7 @@ pub fn spawn_process(
             cmd.env("XDG_RUNTIME_DIR", runtime);
         }
     }
-    apply_config_environment(&mut cmd, config);
+    apply_config_environment(&mut cmd, config)?;
     // Every service receives its own mutable home by default. A config may
     // deliberately override HOME in [Environment] for an exceptional layout.
     if !config.env.contains_key("HOME") {
@@ -1247,6 +1279,19 @@ pub fn spawn_process(
                 if managed && libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Only the activation stream may survive exec. CLOEXEC keeps
+                // Rust's spawn error pipe usable until then.
+                if managed
+                    && require_scope
+                    && libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 // Command has already wired fd 0/1/2 to the TTY. Acquire it
                 // before entering the sandbox or dropping user/group IDs.
                 if let Some(claim) = tty_claim {
@@ -1262,7 +1307,7 @@ pub fn spawn_process(
                     if ret < 0 {
                         let err = std::io::Error::last_os_error();
                         // EPERM is expected if we're already non-root.
-                        if err.raw_os_error() != Some(libc::EPERM) {
+                        if require_scope || err.raw_os_error() != Some(libc::EPERM) {
                             return Err(err);
                         }
                     }
@@ -1443,7 +1488,10 @@ pub fn spawn_process(
     info!(service = %config.name, pid, "service_spawned");
 
     // Move into cgroup
-    if !require_scope && let Err(e) = crate::cgroup::move_to_cgroup(pid, cgroup_path) {
+    if !require_scope
+        && cgroup_path != "/sys/fs/cgroup"
+        && let Err(e) = crate::cgroup::move_to_cgroup(pid, cgroup_path)
+    {
         warn!(pid, cgroup = %cgroup_path, error = %e, "move_to_cgroup_failed");
     }
 
@@ -1509,7 +1557,7 @@ pub fn run_service_command(
     prepare_service_directories(config)?;
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(command);
-    apply_config_environment(&mut cmd, config);
+    apply_config_environment(&mut cmd, config)?;
     let home = service_home(config);
     cmd.env("HOME", &home);
     cmd.env(
@@ -1564,8 +1612,7 @@ pub fn run_service_command(
 ///
 /// `pidfd_open(2)` returns a pollable fd that is invalidated when the
 /// process exits, making it safe to use with `pidfd_send_signal(2)`
-/// without PID-recycle risk. Requires Linux 5.3+; the daemon startup
-/// check in `daemon::new` enforces this.
+/// without PID-recycle risk.
 pub fn open_pidfd(pid: u32) -> Result<std::os::fd::OwnedFd, ProcessError> {
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0u32) };
     if raw < 0 {
@@ -1755,16 +1802,15 @@ pub fn start_child_reaper(
     let reap_all = is_reap_all();
     let tracked = tracked_pids.clone();
 
+    // Install the listener before a caller can spawn its first child.
+    let mut sigchld = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "register_sigchld_failed");
+            return tracked_pids;
+        }
+    };
     tokio::spawn(async move {
-        let mut sigchld = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
-        {
-            Ok(s) => s,
-            Err(e) => {
-                error!(error = %e, "register_sigchld_failed");
-                return;
-            }
-        };
-
         loop {
             sigchld.recv().await;
 

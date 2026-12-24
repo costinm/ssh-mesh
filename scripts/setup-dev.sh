@@ -13,6 +13,7 @@ export RUST_SDK_ROOT="${RUST_SDK_ROOT:-$DEV_ROOT/rust}"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 flake="${SSH_MESH_FLAKE:-github:costinm/ssh-mesh}"
 mkdir -p "$SSH_MESH_DEV"/{bin,cargo,nix} "$HOME/var/schemas" "$RUST_SDK_ROOT/rustup/toolchains" "$REPO/target"
+ln -sfn "$REPO/scripts/mesh-dev" "$SSH_MESH_DEV/bin/mesh-dev"
 # rust-sdk is a plain Rust distribution (bin/, lib/), NOT a rustup home.
 # Keep the SDK root writable for the optional ESP toolchain link.
 nix build "$flake#rust-sdk" --out-link "$SSH_MESH_DEV/nix/rust-sdk"
@@ -36,6 +37,13 @@ if [ -n "$fval_gen_bin" ]; then
     ln -sfn fval-gen "$SSH_MESH_DEV/bin/mesh-api-gen"
 else
     echo "Note: fval-gen moved to costinm/fval (/ws/fval); build it with 'cargo build --release -p fval-gen' there and link into $SSH_MESH_DEV/bin/fval-gen" >&2
+fi
+if [ -d "$DEV_ROOT/cfs/bin" ]; then
+    for tool in nix-cfs cfs-sync cfs-oci; do
+        if [ -x "$DEV_ROOT/cfs/bin/$tool" ]; then
+            ln -sfn "$DEV_ROOT/cfs/bin/$tool" "$SSH_MESH_DEV/bin/$tool"
+        fi
+    done
 fi
 esp="${XIP_ESP_ROOT:-$DEV_ROOT/esp-idf}/rustup/toolchains/esp"
 if [[ -d "$esp" && ! -e "$RUST_SDK_ROOT/rustup/toolchains/esp" ]]; then

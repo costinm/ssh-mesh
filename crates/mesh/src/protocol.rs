@@ -124,9 +124,15 @@ pub enum Request {
     /// `uid`/`gid` when possible.
     #[serde(rename = "start_terminal")]
     StartTerminal {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         name: String,
-        home: String,
-        uid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compartment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv: Option<Vec<String>>,
+        /// Omit both home and uid for an explicitly authorized, fixed template.
+        home: Option<String>,
+        uid: Option<u32>,
         gid: Option<u32>,
         /// Treat the passed file descriptor as a PTY slave and make it the
         /// child process's controlling terminal.
@@ -484,6 +490,9 @@ impl std::fmt::Display for ServiceState {
 pub struct ServiceStatus {
     pub name: String,
     pub state: ServiceState,
+    /// Started automatically when the supervisor starts.
+    #[serde(default)]
+    pub autostart: bool,
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_pid: Option<u32>,

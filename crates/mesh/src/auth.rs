@@ -6,24 +6,8 @@
 //!
 //! # Privileged UIDs
 //!
-//! Two non-root service UIDs have hardcoded defaults that mesh-init treats as
-//! root-equivalent for the purpose of spawning and controlling services:
-//!
-//! | UID  | Constant                | Env var                  | Purpose                |
-//! |------|-------------------------|--------------------------|------------------------|
-//! | 0    | (root)                  | —                        | Unrestricted           |
-//! | 1000 | [`DEFAULT_SYSTEM_UID`]  | `MESH_SYSTEM_UID`        | "system" service acct  |
-//! | 150  | [`DEFAULT_SSH_MESH_UID`]     | `MESH_SSH_MESH_UID`     | ssh-mesh service acct  |
-//!
-//! **UID 1000 (system) is trusted and equivalent to root for all permissions.**
-//! It can start/stop/freeze services running as any UID, spawn terminals as
-//! any user, and access the process-observer control methods. Operators who
-//! do not want this must set `MESH_SYSTEM_UID` to a different value or `none`.
-//!
-//! The ssh-mesh UID (default 150) is trusted for terminal/start operations and
-//! impersonation, but **not** for system-wide observer methods
-//! (`freeze_process`, `move_process`, `cgroup_high`, etc.) which require
-//! root (0) or system (1000) — see [`is_system_or_root`].
+//! Admin manages host configuration. ssh-mesh brokers authenticated sessions.
+//! System and shell have separate application launch permissions in mesh-init.
 //!
 //! # Delegation
 //!
@@ -35,16 +19,20 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Hardcoded UID for the `system` service account.
-///
-/// UID 1000 is the conventional "system" user on mesh-init-managed hosts.
-/// It is **trusted and equivalent to root** for all mesh-init permissions:
-/// it may start/stop/freeze services running as any UID, spawn terminals as
-/// any user, and invoke system-wide observer methods.
-///
-/// Operators who do not want UID 1000 to be privileged must set
-/// `MESH_SYSTEM_UID` to a different value or `none` to disable it.
+/// InitOS host configuration administrator, from Android's OEM range.
+pub const ADMIN_UID: u32 = 2900;
+
+/// AID_SYSTEM owns the desktop and application launcher.
 pub const DEFAULT_SYSTEM_UID: u32 = 1000;
+
+/// AID_SHELL may launch application compartments. This role grants no
+/// impersonation, system-wide observer or supervisor administration rights.
+pub const DEFAULT_SHELL_UID: u32 = 2000;
+
+/// Set MESH_SHELL_UID=none to disable shell delegation on a shared host.
+pub fn shell_uid() -> Option<u32> {
+    resolve_privileged_uid("MESH_SHELL_UID", DEFAULT_SHELL_UID)
+}
 
 /// Hardcoded UID for the `ssh-mesh` service account.
 ///
@@ -52,8 +40,7 @@ pub const DEFAULT_SYSTEM_UID: u32 = 1000;
 /// It is trusted for terminal/start operations and impersonation (it can
 /// spawn shells as any UID), but **not** for system-wide observer methods
 /// (`freeze_process`, `move_process`, `cgroup_high`, `clear_refs`,
-/// `freeze_cgroup`) which require root or the system UID — see
-/// [`is_system_or_root`].
+/// `freeze_cgroup`) which require root or admin.
 ///
 /// Override with the `MESH_SSH_MESH_UID` environment variable.
 pub const DEFAULT_SSH_MESH_UID: u32 = 150;
@@ -108,13 +95,13 @@ fn resolve_privileged_uid(env_var: &str, default: u32) -> Option<u32> {
     }
 }
 
-/// Check whether `uid` is root (0) or the configured system UID.
+/// Check whether `uid` is root or the InitOS administrator.
 ///
 /// System-wide observer methods (`freeze_process`, `move_process`,
 /// `cgroup_high`, `clear_refs`, `freeze_cgroup`) require this privilege
 /// level. The ssh-mesh UID is **not** sufficient for these operations.
-pub fn is_system_or_root(uid: u32) -> bool {
-    uid == 0 || system_uid().is_some_and(|sys| uid == sys)
+pub fn is_admin_or_root(uid: u32) -> bool {
+    matches!(uid, 0 | ADMIN_UID)
 }
 
 // ============================================================================
@@ -197,14 +184,10 @@ pub struct DelegationEnvelope {
 impl AuthConfig {
     /// Check the built-in local UDS peer allowlist.
     ///
-    /// Root (UID 0), the daemon's own UID (`current_uid`), the system UID
-    /// (default 1000, see [`system_uid`]), and the ssh-mesh UID (default 150,
-    /// see [`ssh_mesh_uid`]) are always authorized. Each can be disabled by
-    /// setting its env var to `none`/`off`.
+    /// Root, admin, the daemon itself and the configured SSH broker.
     pub fn is_builtin_uid_authorized(uid: u32, current_uid: u32) -> bool {
-        uid == 0
+        is_admin_or_root(uid)
             || uid == current_uid
-            || system_uid().is_some_and(|sys| uid == sys)
             || ssh_mesh_uid().is_some_and(|mesh| uid == mesh)
     }
 
@@ -477,9 +460,10 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_default_system_uid_always_authorized() {
+    fn test_auth_admin_and_desktop_are_distinct() {
         let config = AuthConfig::default();
-        assert!(config.is_uid_authorized(DEFAULT_SYSTEM_UID, 5000));
+        assert!(config.is_uid_authorized(ADMIN_UID, 5000));
+        assert!(!config.is_uid_authorized(DEFAULT_SYSTEM_UID, 5000));
     }
 
     #[test]
@@ -489,11 +473,12 @@ mod tests {
     }
 
     #[test]
-    fn test_is_system_or_root() {
-        assert!(is_system_or_root(0));
-        assert!(is_system_or_root(DEFAULT_SYSTEM_UID));
-        assert!(!is_system_or_root(DEFAULT_SSH_MESH_UID));
-        assert!(!is_system_or_root(9999));
+    fn test_is_admin_or_root() {
+        assert!(is_admin_or_root(0));
+        assert!(is_admin_or_root(ADMIN_UID));
+        assert!(!is_admin_or_root(DEFAULT_SYSTEM_UID));
+        assert!(!is_admin_or_root(DEFAULT_SSH_MESH_UID));
+        assert!(!is_admin_or_root(DEFAULT_SHELL_UID));
     }
 
     #[test]

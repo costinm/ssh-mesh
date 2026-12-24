@@ -3,7 +3,7 @@
 //! The ssh-mesh package ships a canonical default set under
 //! `share/mesh-init/defaults` (next to the installed binaries). On first start
 //! mesh-init copies that set into the mutable configuration directory
-//! (`/home/system/etc/mesh-init` when running as root), with these semantics:
+//! (`/home/admin/etc/mesh-init` when running as root), with these semantics:
 //!
 //! - missing directories are created;
 //! - every default file is copied only when it does not already exist, so
@@ -331,7 +331,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         write_defaults(root.path());
         let fallback = root.path().join("share/mesh-init/defaults");
-        let operator = root.path().join("missing/home/system/etc/mesh-init");
+        let operator = root.path().join("missing/home/admin/etc/mesh-init");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",

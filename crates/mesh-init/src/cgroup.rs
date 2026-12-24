@@ -61,6 +61,15 @@ pub fn cgroup_path_for(name: &str) -> Result<String, CgroupError> {
 /// Creates the `mesh.slice` parent if it doesn't exist, enables controllers,
 /// then creates the `{name}.scope` child cgroup.
 pub fn create_cgroup(name: &str) -> Result<String, CgroupError> {
+    create_scope(name, false)
+}
+
+/// Never adopt or thaw another instance's scope.
+pub fn create_exclusive_scope(name: &str) -> Result<String, CgroupError> {
+    create_scope(name, true)
+}
+
+fn create_scope(name: &str, exclusive: bool) -> Result<String, CgroupError> {
     let cgroup_root = "/sys/fs/cgroup";
 
     // Ensure mesh.slice exists
@@ -76,7 +85,9 @@ pub fn create_cgroup(name: &str) -> Result<String, CgroupError> {
 
     // Create the scope
     let scope_path = cgroup_path_for(name)?;
-    if !Path::new(&scope_path).exists() {
+    if exclusive {
+        fs::create_dir(&scope_path)?;
+    } else if !Path::new(&scope_path).exists() {
         fs::create_dir_all(&scope_path)?;
         info!(path = %scope_path, "cgroup_created");
     } else if let Err(error) = freeze_cgroup(&scope_path, false) {
@@ -134,13 +145,32 @@ pub fn terminate_stale_service_scope(name: &str) -> Result<(), CgroupError> {
     Ok(())
 }
 
-fn service_scope_populated(scope_path: &str) -> Result<bool, CgroupError> {
+pub(crate) fn service_scope_populated(scope_path: &str) -> Result<bool, CgroupError> {
     let events_path = format!("{scope_path}/cgroup.events");
     let events = fs::read_to_string(events_path)?;
     Ok(events
         .lines()
         .find_map(|line| line.strip_prefix("populated "))
         .is_some_and(|value| value.trim() == "1"))
+}
+
+/// The last descendant need not be our child. Register before reading and
+/// re-read the same descriptor on POLLPRI so short-lived descendants are safe.
+pub(crate) async fn wait_empty(path: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    use tokio::io::{Interest, unix::AsyncFd};
+
+    let file = fs::File::open(format!("{path}/cgroup.events"))?;
+    let events = AsyncFd::with_interest(file, Interest::PRIORITY)?;
+    let mut buf = [0; 512];
+    loop {
+        let n = events.get_ref().read_at(&mut buf, 0)?;
+        let data = std::str::from_utf8(&buf[..n]).map_err(std::io::Error::other)?;
+        if data.lines().any(|line| line == "populated 0") {
+            return Ok(());
+        }
+        events.ready(Interest::PRIORITY).await?.clear_ready();
+    }
 }
 
 /// Return whether a service scope is currently frozen.

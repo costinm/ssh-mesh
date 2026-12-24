@@ -46,9 +46,9 @@ Then enable the service in `configuration.nix`:
 
 - systemd starts `mesh-init.service`.
 - `mesh-init` runs as root and uses the default runtime paths:
-  `/home/system/etc/mesh-init` for service files and
+  `/home/admin/etc/mesh-init` for service files and
   `/run/mesh/mesh-init/mesh.sock` for its local mesh endpoint.
-- `/home/system/etc/mesh-init/ssh-mesh.toml` defines named activation sockets:
+- `/home/admin/etc/mesh-init/ssh-mesh.toml` defines named activation sockets:
   `ssh` on TCP `15022`, `http` on TCP `8080`, and the mesh endpoint on
   `/run/mesh/ssh-mesh/mesh.sock` for local app IPC.
 - Public local app IPC uses `/run/mesh/<app>/mesh.sock`. The socket name is

@@ -1,7 +1,7 @@
 # ssh-mesh default service configuration.
 #
 # This file is shipped in /opt/ssh-mesh/share/mesh-init/defaults and copied by
-# mesh-init into /home/system/etc/mesh-init on first start. First-start seeding
+# mesh-init into /home/admin/etc/mesh-init on first start. First-start seeding
 # never overwrites, deletes, or relinks an existing file; later package
 # upgrades do not merge changes automatically. Operators can preview or copy
 # newly shipped defaults explicitly with `mesh-init seed`.

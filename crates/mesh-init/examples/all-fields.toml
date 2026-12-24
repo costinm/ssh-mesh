@@ -277,8 +277,8 @@ AmbientCapabilities = ["CAP_NET_BIND_SERVICE"]
 
 # Applies to: Accept=true socket activation.
 # stdio passes accepted sockets as stdin/stdout/stderr; hybrid forwards accepted
-# fds to the service JSONL socket with SCM_RIGHTS. managed admits and tracks
-# each instance separately (one Unix stream, Restart=no, admission byte).
+# fds to the service JSONL socket with SCM_RIGHTS. For a managed start_terminal
+# template omit the listener, set Restart=no and specify an explicit Peer UID.
 MeshActivationMode = "hybrid"
 
 # Applies to: Accept=true hybrid socket activation.

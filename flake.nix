@@ -241,11 +241,11 @@
         # Baked-in configuration for users who prefer a pre-seeded image. It
         # reuses the canonical packaged defaults so the image cannot diverge
         # from first-start seeding; the image itself ships only the defaults
-        # and lets mesh-init seed /home/system/etc/mesh-init at first start.
+        # and lets mesh-init seed /home/admin/etc/mesh-init at first start.
         sshm-config = pkgs.runCommand "sshm-config" {} ''
-          mkdir -p $out/home/system/etc/mesh-init
+          mkdir -p $out/home/admin/etc/mesh-init
           cp ${ssh-mesh}/share/mesh-init/defaults/ssh-mesh.toml \
-            $out/home/system/etc/mesh-init/ssh-mesh.toml
+            $out/home/admin/etc/mesh-init/ssh-mesh.toml
         '';
 
         sshm = pkgs.dockerTools.buildLayeredImage {
@@ -258,9 +258,9 @@
             pkgs.cacert
           ];
           extraCommands = ''
-            mkdir -p tmp var/tmp var/run run root home/ssh-mesh/.ssh home/system/etc/mesh-init
+            mkdir -p tmp var/tmp var/run run root home/ssh-mesh/.ssh home/admin/etc/mesh-init
             chmod 1777 tmp var/tmp
-            chmod 0755 home/ssh-mesh root home/system/etc/mesh-init
+            chmod 0755 home/ssh-mesh root home/admin/etc/mesh-init
             chmod 0700 home/ssh-mesh/.ssh
             chown -R 1001:1001 home/ssh-mesh 2>/dev/null || true
           '';

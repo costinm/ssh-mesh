@@ -1202,9 +1202,8 @@ mod tests {
     fn jsonl_peer_auth_enforces_builtin_uids() {
         assert!(is_jsonl_peer_authorized(0, 2000));
         assert!(is_jsonl_peer_authorized(2000, 2000));
-        if let Some(sys_uid) = mesh::auth::system_uid() {
-            assert!(is_jsonl_peer_authorized(sys_uid, 2000));
-        }
+        assert!(is_jsonl_peer_authorized(mesh::auth::ADMIN_UID, 2000));
+        assert!(!is_jsonl_peer_authorized(1000, 2000));
         if let Some(ssh_uid) = mesh::auth::ssh_mesh_uid() {
             assert!(is_jsonl_peer_authorized(ssh_uid, 2000));
         }

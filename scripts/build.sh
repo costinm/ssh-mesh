@@ -11,6 +11,8 @@ cd "${REPO_ROOT}"
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/env.sh"
 export CARGO_TARGET_DIR="${SSH_MESH_CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+MESH_BUILD_TARGET="${MESH_BUILD_TARGET:-x86_64-unknown-linux-musl}"
+RELEASE_DIR="$CARGO_TARGET_DIR/$MESH_BUILD_TARGET/release"
 export CARGO_NET_OFFLINE=true
 export RUSTUP_AUTO_INSTALL=0
 
@@ -20,8 +22,6 @@ export DEST=${DEST:-/opt/ssh-mesh}
 
 CRATES="mesh-init ssh-mesh mesh mesh-cli mesh9p sftp-server ssh-config"
 BIN_TARGETS="h2t meshkeys mesh-init ssh-mesh mesh mesh9p sftp-server ssh-config"
-INSTALL_BIN_TARGETS="$BIN_TARGETS"
-EXAMPLE_BIN_TARGETS="mesh-init ssh-mesh mesh mesh9p sftp-server h2t meshkeys"
 
 help() {
     cat <<'EOF'
@@ -44,6 +44,7 @@ Common commands:
   stage_examples       Compatibility alias for staging target/dist/opt.
   stage_example_tree   Refresh checked-in example files under target/examples.
   dist [path]          Build release binaries into an install-like tree.
+  cfs                  Build and import dev-ssh-mesh into the shared ComposeFS store.
   install [path]       Install runtime binaries and scripts. Default: /opt/ssh-mesh.
 
 Note: VM builds (EROFS rootfs, kernel profile, vm-tools) and VM tests are now
@@ -51,7 +52,8 @@ Note: VM builds (EROFS rootfs, kernel profile, vm-tools) and VM tests are now
       Use 'nix build ./vm#default' there for VM artifacts.
 
 Environment:
-  MESH_BUILD_TARGET        Rust target for `rust`; defaults to x86_64-unknown-linux-musl.
+  MESH_BUILD_TARGET        Release target; defaults to x86_64-unknown-linux-musl.
+  SSH_MESH_CARGO_TARGET_DIR  Cargo output directory. Default: target.
   SSH_MESH_BUSYBOX         Busybox path used for staged target/dist/opt/busybox.
   NIX_PROFILE              Nix profile used by examples. Default: target/nix/profile.
 EOF
@@ -61,21 +63,11 @@ copy_runtime_bins() {
     local src="$1"
     local dest="$2"
     shift 2
-    local bins="$*"
-    local missing=0
-
+    local bin
     mkdir -p "$dest"
-    for bin in $bins; do
-        if [ -f "$src/$bin" ]; then
-            cp -f "$src/$bin" "$dest/"
-            chmod +x "$dest/$bin"
-        else
-            echo "Missing runtime binary: $src/$bin" >&2
-            missing=1
-        fi
+    for bin in "$@"; do
+        command install -m755 "$src/$bin" "$dest/"
     done
-
-    return "$missing"
 }
 
 find_busybox() {
@@ -239,14 +231,16 @@ stage_opt_tree() {
     local src="$1"
     local opt="$2"
     local busybox="$3"
+    local package="$opt/ssh-mesh"
+    local name
 
-    rm -rf "$opt/ssh-mesh" "$opt/busybox"
-    mkdir -p "$opt/ssh-mesh/bin"
-
-    copy_runtime_bins "$src" "$opt/ssh-mesh/bin" $EXAMPLE_BIN_TARGETS
-    cp -f bin/run_bwrap.sh "$opt/ssh-mesh/bin/run_bwrap.sh"
-    cp -f bin/run_podman.sh "$opt/ssh-mesh/bin/run_podman.sh"
-    chmod +x "$opt/ssh-mesh/bin/"*
+    rm -rf "$package" "$opt/busybox"
+    copy_runtime_bins "$src" "$package/bin" $BIN_TARGETS mesh-schema
+    command install -m755 scripts/mesh-dev bin/run_bwrap.sh bin/run_podman.sh "$package/bin/"
+    for name in mesh-init ssh-mesh; do
+        command install -Dm644 -t "$package/share/mesh/schemas/$name/1" \
+            crates/"$name"/resources/schema.json crates/"$name"/resources/tools.json
+    done
 
     install_busybox_tree "$busybox" "$opt/busybox"
 }
@@ -310,7 +304,11 @@ stage_example_tree() {
 }
 
 rust() {
-    local target="${MESH_BUILD_TARGET:-x86_64-unknown-linux-musl}"
+    local target="$MESH_BUILD_TARGET"
+    local locked=(--locked)
+    if grep -qs '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml; then
+        locked=()
+    fi
     if [ "$#" -gt 1 ]; then
         echo "Usage: scripts/build.sh rust [PACKAGE]" >&2
         return 2
@@ -322,10 +320,10 @@ rust() {
     setup
     if [ "$#" -eq 1 ]; then
         echo "Building release package $1 with musl..."
-        cargo zigbuild --target "$target" --release -p "$1"
+        cargo zigbuild "${locked[@]}" --target "$target" --release -p "$1"
     else
         echo "Building release binaries with musl..."
-        cargo zigbuild --target "$target" --release --workspace --bins
+        cargo zigbuild "${locked[@]}" --target "$target" --release --workspace --bins
     fi
 }
 
@@ -338,8 +336,8 @@ deploy_examples() {
 }
 
 default() {
-    MESH_BUILD_TARGET=x86_64-unknown-linux-musl rust
-    dist "$PWD/target/dist" "target/x86_64-unknown-linux-musl/release"
+    rust
+    dist
     stage_example_tree "$PWD/target/examples" "$PWD/target/dist/opt"
 }
 
@@ -385,14 +383,27 @@ push() {
     scp target/x86_64-unknown-linux-musl/release/{mesh-init,ssh-mesh} a1:/data/INITOS/bin
 }
 
+cfs() {
+    default
+    nix-cfs import --normalize --no-sign --image dev-ssh-mesh target/dist/opt/ssh-mesh
+}
+
 dist() {
     local dest="${1:-$PWD/target/dist}"
-    local release_dir="${2:-target/x86_64-unknown-linux-musl/release}"
-    local busybox
+    local release_dir="${2:-$RELEASE_DIR}"
+    local busybox bin headers
 
     if [ ! -x "$release_dir/ssh-mesh" ]; then
         rust
     fi
+
+    for bin in $BIN_TARGETS mesh-schema; do
+        headers=$(readelf -lWd "$release_dir/$bin")
+        if [[ $headers == *INTERP* || $headers == *NEEDED* ]]; then
+            echo "Dynamic dependency in $release_dir/$bin" >&2
+            return 1
+        fi
+    done
 
     busybox="$(find_busybox "${SSH_MESH_BUSYBOX:-}")" || {
         echo "Missing required busybox; set SSH_MESH_BUSYBOX=/path/to/busybox" >&2
@@ -458,7 +469,7 @@ build() {
     rust
 
     echo "=== 2. Creating dist artifacts ==="
-    dist "$PWD/target/dist" "target/x86_64-unknown-linux-musl/release"
+    dist
 
     echo "=== 3. Refreshing example tree ==="
     stage_example_tree "$PWD/target/examples" "$PWD/target/dist/opt"
@@ -523,7 +534,7 @@ main() {
         -h|--help|help)
             help
             ;;
-        default|rust|deps|deploy_examples|stage_examples|stage_example_tree|setup|debug|release|arm|unpfs|push|dist|install|arm_release|build)
+        default|rust|deps|deploy_examples|stage_examples|stage_example_tree|setup|debug|release|arm|unpfs|push|dist|cfs|install|arm_release|build)
             "$cmd" "$@"
             ;;
         test)

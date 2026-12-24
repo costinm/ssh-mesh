@@ -319,6 +319,69 @@ fn exec_with_stop_services_false_keeps_managed_service_running() {
 }
 
 #[test]
+fn pivot_restarts_services_and_rebinds_activation_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let units = base.join("etc");
+    let sock = base.join("mesh.sock");
+    let listener = base.join("service.sock");
+    std::fs::create_dir_all(&units).unwrap();
+    let sleep = if Path::new("/bin/sleep").exists() { "/bin/sleep" } else { "/usr/bin/sleep" };
+    std::fs::write(units.join("listener.toml"), format!(r#"
+[Service]
+Type = "exec"
+ExecStart = "{sleep} 60"
+Restart = "always"
+RestartSec = "0s"
+WorkingDirectory = "{base}"
+[Socket]
+Accept = false
+ListenStream = "{listener}"
+"#, base = base.display(), listener = listener.display())).unwrap();
+    let mut child = spawn_daemon(&mesh_init_bin(), base, &sock, &units, &base.join("logs"), &[]);
+    let supervisor = child.id();
+    wait_for_control_ready(&sock, &mut child);
+    let mut previous = None;
+    for cycle in 0..=2 {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let pid = loop {
+            assert!(Instant::now() < deadline, "listener did not start after pivot {cycle}");
+            if child.child_mut().try_wait().unwrap().is_some() {
+                panic!("supervisor exited during pivot {cycle}");
+            }
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let query = json!({"jsonrpc":"2.0","id":1,"method":"mesh-init.status","params":{"name":"listener"}});
+                let mut line = String::new();
+                if writeln!(stream, "{query}").is_ok()
+                    && BufReader::new(stream).read_line(&mut line).is_ok()
+                    && let Ok(status) = serde_json::from_str::<Value>(&line)
+                    && let Some(pid) = status.pointer("/result/pid").and_then(Value::as_u64)
+                    && Some(pid) != previous
+                    && UnixStream::connect(&listener).is_ok()
+                {
+                    break pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        if let Some(old) = previous {
+            assert!(!Path::new(&format!("/proc/{old}")).exists());
+        }
+        previous = Some(pid);
+        if cycle < 2 {
+            let reply = rpc_call(&sock, &json!({"jsonrpc":"2.0","id":2,"method":"mesh-init.pivot",
+                "params":{"command":mesh_init_bin(),"stop_services":true}}));
+            assert_eq!(reply.pointer("/result/pid"), Some(&json!(supervisor)), "{reply}");
+        }
+    }
+    rpc_call(&sock, &json!({"jsonrpc":"2.0","id":3,"method":"mesh-init.shutdown","params":{}}));
+    let (status, _, stderr) = wait_child_output(child, Duration::from_secs(10));
+    assert!(status.success(), "{stderr}");
+    assert!(!listener.exists());
+}
+
+#[test]
 fn exec_without_command_reexecs_via_upgraded_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();

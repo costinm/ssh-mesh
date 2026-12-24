@@ -283,9 +283,19 @@
     },
     {
       "properties": {
+        "argv": {
+          "type": "array",
+          "x-protobuf-index": 11,
+          "x-protobuf-type": "array"
+        },
         "command": {
           "type": "string",
           "x-protobuf-index": 8,
+          "x-protobuf-type": "string"
+        },
+        "compartment": {
+          "type": "string",
+          "x-protobuf-index": 10,
           "x-protobuf-type": "string"
         },
         "context": {

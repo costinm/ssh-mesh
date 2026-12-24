@@ -192,7 +192,7 @@ pub struct MeshInitMoveProcessRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitMoveProcessResponse;
 
-/// Start a terminal with descriptors attached to its CBOR seqpacket request
+/// Start a terminal, managed template or compartment with seqpacket descriptors
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalRequest {
     /// API field `name`.
@@ -222,9 +222,15 @@ pub struct MeshInitStartTerminalRequest {
     /// API field `fd_count`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd_count: Option<u32>,
+    /// API field `compartment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compartment: Option<String>,
+    /// API field `argv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<serde_json::Value>>,
 }
 
-/// Start a terminal with descriptors attached to its CBOR seqpacket request
+/// Start a terminal, managed template or compartment with seqpacket descriptors
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalResponse;
 
@@ -360,7 +366,7 @@ pub struct MeshInitCgroupProcsRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupProcsResponse;
 
-/// Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+/// Write to `/proc/<pid>/clear_refs` (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitClearRefsRequest {
     /// API field `pid`.
@@ -371,11 +377,11 @@ pub struct MeshInitClearRefsRequest {
     pub value: Option<String>,
 }
 
-/// Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+/// Write to `/proc/<pid>/clear_refs` (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitClearRefsResponse;
 
-/// Freeze or thaw a process's cgroup (requires root or system UID)
+/// Freeze or thaw a process's cgroup (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeProcessRequest {
     /// API field `pid`.
@@ -386,11 +392,11 @@ pub struct MeshInitFreezeProcessRequest {
     pub freeze: Option<bool>,
 }
 
-/// Freeze or thaw a process's cgroup (requires root or system UID)
+/// Freeze or thaw a process's cgroup (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeProcessResponse;
 
-/// Freeze or thaw a cgroup directory (requires root or system UID)
+/// Freeze or thaw a cgroup directory (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeCgroupRequest {
     /// API field `path`.
@@ -401,7 +407,7 @@ pub struct MeshInitFreezeCgroupRequest {
     pub freeze: Option<bool>,
 }
 
-/// Freeze or thaw a cgroup directory (requires root or system UID)
+/// Freeze or thaw a cgroup directory (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeCgroupResponse;
 

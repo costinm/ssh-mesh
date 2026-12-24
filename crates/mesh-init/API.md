@@ -7,14 +7,14 @@ exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
 endpoint at `/run/mesh/mesh-init/mesh.sock`. Common `mesh.*` (component `2000`)
 and `trace.*` (component `2001`) methods from `mesh::registry::ServiceRegistry`
 are also served on both sockets, with mutating methods (`trace.set_level`,
-`mesh.lifecycle`) requiring root/system UID (or the daemon's own UID when
+`mesh.lifecycle`) requiring root/admin UID (or the daemon's own UID when
 unprivileged).
 
 Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`) are
 owner-scoped: a peer may operate a service only when its UID matches the
 service's effective UID — the `[Service] User` UID when set, otherwise the
 daemon's own UID, since services without a `User` run as the daemon (root on a
-root-run daemon). Root and the system UID may operate any service.
+root-run daemon). Root and the SSH broker may operate any service.
 
 Field tags are stable wire identities. The generated public catalog is
 `resources/tools.json`; regenerate it and `src/api.rs` after changing this
@@ -39,6 +39,7 @@ with the idle-freeze and pressure work:
 - `activity` — the last reported counts: `connections`, `requests`, `holds`.
 - `idle` — whether the last activity report was all-zero.
 - `memory_bytes` — current `memory.current` of the service cgroup.
+- `autostart` — whether the supervisor starts the unit automatically at startup.
 
 ## 2. `start` — Start a configured service by name
 
@@ -83,6 +84,8 @@ SIGSTOP fallback.
 
 ## 6. `reload` — Reload configuration and activation sockets without restarting
 
+Requires root or admin on a root supervisor, or root or the daemon UID otherwise.
+
 Rescan the core config directories. Added, removed, renamed and reordered
 TCP/UDP, Unix and VSOCK listeners take effect without restarting mesh-init,
 including when it is PID 1. Unchanged bound sockets and their queued connections
@@ -121,6 +124,9 @@ normal service lifecycle and listener diagnostics are traced.
 | 3 | `failed` | `u64` | |
 
 ## 15. `shutdown` — Gracefully stop all services and shut down mesh-init
+
+Requires root or admin on a root supervisor, or root or the daemon UID
+on an unprivileged supervisor. Policy hooks may further restrict shutdown.
 
 ## 7. `processes` — List observed processes from the process observer
 
@@ -173,14 +179,31 @@ through `status` on individual services; `pressure` answers for the host.
 | 1 | `pid` | `u32` | |
 | 2 | `cgroup_name` | `string` | |
 
-## 16. `start_terminal` — Start a terminal with descriptors attached to its CBOR seqpacket request
+## 16. `start_terminal` — Start a terminal, managed template or compartment with seqpacket descriptors
 
-The caller supplies an already-authorized target identity and its home. For a
+**Terminal:** supply `uid` and `home` together. For a
 user command this is the authenticated user's UID/GID/home. When a gateway has
 resolved a registered service and authorized the caller for it, the target is
 that service's configured identity and service home. mesh-init verifies that
 the supplied home belongs to the requested UID before spawning; it does not
-silently substitute the control client's home.
+silently substitute the control client's home. Pass one PTY slave, one shared
+stdio FD or three stdio FDs. Success returns `pid` and `terminal_id`.
+Root supervisors place each terminal in its own `term-N.scope` before exec.
+
+**Fixed template:** send only `name` and `fd_count=1` with a connected Unix
+stream from the caller. The template must use `MeshActivationMode="managed"`
+and explicitly list the caller's UID in `[[Peer]]`. Identity, environment
+and command come from the template. Success returns `pid` and `instance`
+(`NAME@N`). Admission failures use `data.reason` (`memory_pressure` or
+`instance_limit`). Exchange application messages on the stream after success.
+
+**Compartment:** send `compartment`, `argv` and `fd_count=1` with the same
+connected Unix stream. `argv[0]` is an absolute executable. Remaining strings
+are literal arguments. Omit `name`, credentials, PTY, environment, context
+and `command`. Default callers are system (1000), ssh-mesh (150) and shell
+(2000). Success returns `pid`, `uid` and `instance` (`compartment-PROFILE@N`).
+The launcher may `stop`, `freeze` or `unfreeze` that instance. Admission errors match fixed
+templates. See [configuration](CONFIG.md#compartments).
 
 ### Request
 
@@ -195,6 +218,8 @@ silently substitute the control client's home.
 | 7 | `context` | `object` | |
 | 8 | `command` | `string` | |
 | 9 | `fd_count` | `u32` | |
+| 10 | `compartment` | `string` | Persistent profile name. |
+| 11 | `argv` | `array` | Absolute executable and arguments. |
 
 ## 17. `register_namespace` — Register a namespace descriptor attached to its CBOR seqpacket request
 
@@ -217,8 +242,7 @@ When `root` is set, `command` must be an absolute path inside the new root
 initrd `switch_root` (`MS_MOVE` + safe initramfs cleanup) or post-initrd
 `pivot_root` unless overridden by `root_mode`.
 
-When `mesh-init` runs as root, `pivot` requires root (`0`) or the configured
-system UID (`MESH_SYSTEM_UID`, default `1000`); when unprivileged, it allows
+When `mesh-init` runs as root, `pivot` requires root (`0`); when unprivileged, it allows
 the daemon's own UID or root. `stop_services` defaults to `true`.
 
 ### Request
@@ -287,7 +311,7 @@ When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
 |---:|---|---|---|
 | 1 | `path` | `string` | Relative cgroup path under `/sys/fs/cgroup`. |
 
-## 24. `clear_refs` — Write to `/proc/<pid>/clear_refs` (requires root or system UID)
+## 24. `clear_refs` — Write to `/proc/<pid>/clear_refs` (requires root or admin UID)
 
 ### Request
 
@@ -296,7 +320,7 @@ When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
 | 1 | `pid` | `u32` | Target PID. |
 | 2 | `value` | `string` | Value written to `clear_refs` (for example `"1"`). |
 
-## 25. `freeze_process` — Freeze or thaw a process's cgroup (requires root or system UID)
+## 25. `freeze_process` — Freeze or thaw a process's cgroup (requires root or admin UID)
 
 ### Request
 
@@ -305,7 +329,7 @@ When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
 | 1 | `pid` | `u32` | Target PID. |
 | 2 | `freeze` | `bool` | `true` to freeze, `false` to thaw. |
 
-## 26. `freeze_cgroup` — Freeze or thaw a cgroup directory (requires root or system UID)
+## 26. `freeze_cgroup` — Freeze or thaw a cgroup directory (requires root or admin UID)
 
 ### Request
 
@@ -317,8 +341,7 @@ When `root` is provided, also includes `root`, `root_mode` (`switch_root` or
 ## 27. `config_dir` — Add, remove, or list runtime configuration directories
 
 `action` selects `"add"`, `"remove"`, or `"list"` (defaulting to `"list"` when
-omitted). `"list"` is read-only; `"add"` and `"remove"` require root (`0`) or
-`system` UID (`MESH_SYSTEM_UID`, default `1000`) when `mesh-init` runs as root,
+omitted). `"list"` is read-only; `"add"` and `"remove"` require root (`0`) when `mesh-init` runs as root,
 or root / the daemon's own UID when unprivileged.
 
 When `uid` is set on a directory entry, every workload loaded from `dir` runs
@@ -333,7 +356,8 @@ plus `chroot`). When `workdir` is set, it supplies the default
 `root_dir` is set).
 
 `"remove"` stops all active (running, frozen, or stopping) services defined in
-`dir`, waits for exit via `pidfd`, drains removed cgroup scopes where
+`dir`, including `NAME@N` instances of its managed templates. It waits for
+exit via `pidfd`, drains removed cgroup scopes where
 applicable, releases activation listeners and notify sockets, and removes the
 directory from active tracking so later `reload` calls do not re-enable it and
 encrypted homes/mounts can be locked or unmounted safely.
@@ -361,7 +385,7 @@ encrypted homes/mounts can be locked or unmounted safely.
 
 ## 28. `event` — Inject a system or custom event into `mesh-init`'s event and trigger processor
 
-Requires root (`0`) or `system` UID (`MESH_SYSTEM_UID`, default `1000`) when
+Requires root (`0`) or `admin` UID (2900) when
 `mesh-init` runs as root, or root / the daemon's own UID when unprivileged.
 
 When `name` is `"device.event"` or `"uevent"`, `data` is parsed as a structured
@@ -394,7 +418,7 @@ Returns `name`, `source`, `verdict` (`"continue"`, `"accept"`, or `"deny"`),
 
 Registers or removes event-driven reactions to `mesh-init`'s `net.event`
 (`NETLINK_ROUTE`), `device.event` (`NETLINK_KOBJECT_UEVENT`), `service.exit`,
-and custom `event` notifications. Root (`0`) and `system` (`1000`) may manage
+and custom `event` notifications. Root (`0`) and ssh-mesh (`150`) may manage
 handlers for any service; non-privileged peers may register, unregister, and
 list only handlers targeting services owned by their UID.
 

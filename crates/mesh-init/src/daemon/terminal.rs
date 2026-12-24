@@ -13,11 +13,20 @@ use crate::protocol::{ActivationContext, Response};
 
 pub(super) struct TerminalSession {
     name: String,
+    owner: u32,
+    scope: Option<String>,
     pid: u32,
     pty_fd: Option<OwnedFd>,
     /// pidfd for the terminal process. Used by `pidfd_send_signal(2)` to
     /// signal without PID-recycle risk. See `process::open_pidfd`.
     pidfd: Option<OwnedFd>,
+}
+
+impl TerminalSession {
+    fn can_control(&self, peer_uid: u32) -> bool {
+        peer_uid == self.owner
+            || super::require_daemon_admin_authorized(peer_uid, "terminal").is_ok()
+    }
 }
 
 fn preferred_shell() -> &'static str {
@@ -47,7 +56,7 @@ impl Daemon {
             return Response::err(format!("invalid service name: {reason}"));
         }
         // Authorization: a non-privileged peer may only spawn processes as
-        // itself. Privileged UIDs (root, system, sshd — see `privileged_uids`)
+        // itself. Privileged UIDs (root, sshd — see `privileged_uids`)
         // may target any UID. This prevents privilege escalation where an
         // authorized non-privileged peer requests uid=0.
         if let Err(resp) = check_impersonation(peer_uid, peer_gid, uid, gid, name) {
@@ -108,6 +117,9 @@ impl Daemon {
             }
         });
 
+        if config.activation_mode == crate::config::ServiceActivationMode::Managed {
+            return Response::err("managed templates do not accept identity or command overrides");
+        }
         if config.uid.is_none() {
             config.uid = Some(if unsafe { libc::getuid() } == 0 {
                 uid
@@ -161,8 +173,6 @@ impl Daemon {
             return resp;
         }
 
-        let cg =
-            crate::cgroup::create_cgroup(name).unwrap_or_else(|_| "/sys/fs/cgroup".to_string());
         let (retained_pty, activation_fd) = if pty {
             if fds.len() != 1 {
                 return Response::err(format!("pty terminal expected 1 fd, got {}", fds.len()));
@@ -197,35 +207,91 @@ impl Daemon {
             ));
         };
 
-        match process::spawn_process(&config, &cg, Some(activation_fd)) {
-            Ok((pid, _)) => {
-                if let Some(ref tracked) = *self.tracked_child_pids.lock() {
-                    tracked.lock().insert(pid);
+        let (terminal_id, scope) = loop {
+            let id = format!(
+                "term-{}",
+                self.next_terminal_id.fetch_add(1, Ordering::Relaxed)
+            );
+            if self.configs.lock().contains_key(&id) {
+                continue;
+            }
+            match crate::cgroup::create_exclusive_scope(&id) {
+                Ok(path) => {
+                    if let Err(error) = crate::cgroup::set_limits(&path, &config.resources) {
+                        let _ = crate::cgroup::remove_cgroup(&path);
+                        return Response::err(error.to_string());
+                    }
+                    break (id, Some(path));
                 }
-                let terminal_id = format!(
-                    "term-{}",
-                    self.next_terminal_id.fetch_add(1, Ordering::Relaxed)
-                );
+                Err(crate::cgroup::CgroupError::Io(e))
+                    if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    continue;
+                }
+                Err(_) if unsafe { libc::geteuid() } != 0 => break (id, None),
+                Err(error) => return Response::err(format!("terminal cgroup: {error}")),
+            }
+        };
+        let cg = scope.as_deref().unwrap_or("/sys/fs/cgroup");
+        match process::spawn_terminal(&config, cg, activation_fd) {
+            Ok(pid) => {
                 self.terminal_sessions.lock().insert(
                     terminal_id.clone(),
                     TerminalSession {
                         name: name.to_string(),
+                        owner: peer_uid,
+                        scope,
                         pid,
                         pty_fd: retained_pty,
                         pidfd: process::open_pidfd(pid).ok(),
                     },
                 );
+                self.track_terminal(pid);
                 Response::ok_with_data(serde_json::json!({
                     "pid": pid,
                     "terminal_id": terminal_id
                 }))
             }
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => {
+                if let Some(path) = scope {
+                    let _ = crate::cgroup::remove_cgroup(&path);
+                }
+                Response::err(e.to_string())
+            }
+        }
+    }
+
+    fn track_terminal(&self, pid: u32) {
+        let Some(tracked) = self.tracked_child_pids.lock().clone() else {
+            return;
+        };
+        if !process::is_reap_all() {
+            tracked.lock().insert(pid);
+        }
+        // SIGCHLD can precede registration. PID 1 may even have reaped
+        // and dispatched this exit before the session was inserted.
+        loop {
+            let mut status = 0;
+            let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+            if ret == 0 {
+                return;
+            }
+            if ret < 0 {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ECHILD) => {}
+                    _ => return,
+                }
+            }
+            tracked.lock().remove(&pid);
+            self.reap_terminal_sessions(pid);
+            return;
         }
     }
 
     pub(super) fn handle_terminal_resize(
         &self,
+        peer_uid: u32,
         terminal_id: &str,
         col_width: u32,
         row_height: u32,
@@ -236,6 +302,9 @@ impl Daemon {
         let Some(session) = terminals.get(terminal_id) else {
             return Response::err(format!("terminal session '{}' not found", terminal_id));
         };
+        if !session.can_control(peer_uid) {
+            return Response::err("terminal belongs to another caller");
+        }
         let Some(fd) = session.pty_fd.as_ref() else {
             return Response::err(format!("terminal session '{}' has no PTY", terminal_id));
         };
@@ -260,6 +329,7 @@ impl Daemon {
 
     pub(super) fn handle_terminal_command(
         &self,
+        peer_uid: u32,
         terminal_id: &str,
         command: &str,
         data: serde_json::Value,
@@ -285,15 +355,15 @@ impl Daemon {
             ));
         };
 
-        let (pid, pidfd) = {
-            let mut terminals = self.terminal_sessions.lock();
-            let Some(session) = terminals.get_mut(terminal_id) else {
-                return Response::err(format!("terminal session '{}' not found", terminal_id));
-            };
-            (session.pid, session.pidfd.take())
+        let terminals = self.terminal_sessions.lock();
+        let Some(session) = terminals.get(terminal_id) else {
+            return Response::err(format!("terminal session '{}' not found", terminal_id));
         };
-
-        match process::send_signal_pidfd(pidfd.as_ref(), pid, signal) {
+        if !session.can_control(peer_uid) {
+            return Response::err("terminal belongs to another caller");
+        }
+        let pid = session.pid;
+        match process::send_signal_pidfd(session.pidfd.as_ref(), pid, signal) {
             Ok(()) => Response::ok_with_data(serde_json::json!({
                 "terminal_id": terminal_id,
                 "pid": pid,
@@ -318,6 +388,9 @@ impl Daemon {
                 .collect();
             for id in &ids {
                 if let Some(session) = terminals.remove(id) {
+                    if let Some(path) = session.scope {
+                        let _ = crate::cgroup::remove_cgroup(&path);
+                    }
                     debug!(
                         session_id = %id,
                         service = %session.name,
@@ -349,6 +422,174 @@ mod tests {
     use crate::protocol::Request;
 
     #[tokio::test]
+    async fn terminal_exit_before_registration_releases_session() {
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        let tracked = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        *daemon.tracked_child_pids.lock() = Some(tracked.clone());
+        for already_reaped in [false, true] {
+            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = child.id();
+            if already_reaped {
+                child.wait().unwrap();
+            } else {
+                // Leave a zombie as if SIGCHLD was consumed before registration.
+                let mut info = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe {
+                        libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+                    },
+                    0
+                );
+            }
+            daemon.terminal_sessions.lock().insert(
+                "probe".into(),
+                TerminalSession {
+                    name: "probe".into(),
+                    owner: 12345,
+                    pid,
+                    scope: None,
+                    pty_fd: None,
+                    pidfd: None,
+                },
+            );
+            daemon.track_terminal(pid);
+            assert!(daemon.terminal_sessions.lock().is_empty());
+            assert!(tracked.lock().is_empty());
+            assert_eq!(
+                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_control_follows_daemon_admin_policy() {
+        let session = TerminalSession {
+            name: "probe".into(),
+            owner: 12345,
+            pid: 123,
+            scope: None,
+            pty_fd: None,
+            pidfd: None,
+        };
+        assert!(session.can_control(12345));
+        assert!(session.can_control(0));
+        let uid = unsafe { libc::getuid() };
+        assert!(session.can_control(uid));
+        if uid != 1000 {
+            assert!(!session.can_control(1000));
+        }
+    }
+
+    #[tokio::test]
+    async fn compartment_mode_rejects_mixed_requests_before_allocation() {
+        let daemon = Daemon::new(super::super::DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        for (key, value) in [
+            ("name", serde_json::json!("worker")),
+            ("uid", serde_json::json!(0)),
+            ("gid", serde_json::json!(0)),
+            ("home", serde_json::json!("/")),
+            ("env", serde_json::json!({"HOME":"/"})),
+            ("command", serde_json::json!("true")),
+            ("pty", serde_json::json!(true)),
+            ("compartment", serde_json::Value::Null),
+            ("argv", serde_json::Value::Null),
+        ] {
+            let mut req = serde_json::json!({"method":"start_terminal","compartment":"test","argv":["/bin/true"]});
+            req[key] = value;
+            let (fd, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let reply = daemon
+                .handle_request_with_fd(serde_json::from_value(req).unwrap(), fd.into(), 1101, 1101)
+                .await;
+            assert!(reply.error.unwrap().starts_with("compartment "), "{key}");
+        }
+        assert!(daemon.services.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn template_rejects_unlisted_peers_overrides_and_invalid_descriptors() {
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![],
+            socket_path: "unused".into(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let config = crate::config::parse_service(
+            &format!(
+                r#"
+[Service]
+ExecStart = "/bin/true"
+MeshActivationMode = "managed"
+User = "65534"
+[[Peer]]
+uid = {uid}
+"#
+            ),
+            Some("worker"),
+        )
+        .unwrap();
+        daemon.configs.lock().insert("worker".into(), config);
+        let request = || Request::StartTerminal {
+            compartment: None,
+            argv: None,
+            name: "worker".into(),
+            home: None,
+            uid: None,
+            gid: None,
+            pty: false,
+            env: HashMap::new(),
+            command: None,
+            context: None,
+            fd_count: Some(1),
+        };
+        let (stream, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let run = |req, peer| {
+            daemon.handle_request_with_fd(req, stream.try_clone().unwrap().into(), peer, 0)
+        };
+        let denied = run(request(), uid + 1).await;
+        assert!(denied.error.unwrap().contains("peer not authorized"));
+        for key in ["command", "env", "home", "uid", "gid", "pty", "fd_count"] {
+            let mut req = request();
+            if let Request::StartTerminal {
+                command,
+                env,
+                home,
+                uid,
+                gid,
+                pty,
+                fd_count,
+                ..
+            } = &mut req
+            {
+                match key {
+                    "command" => *command = Some("true".into()),
+                    "env" => {
+                        env.insert("PATH".into(), "/tmp".into());
+                    }
+                    "home" => *home = Some("/".into()),
+                    "uid" => *uid = Some(0),
+                    "gid" => *gid = Some(0),
+                    "pty" => *pty = true,
+                    "fd_count" => *fd_count = Some(3),
+                    _ => unreachable!(),
+                }
+            }
+            assert!(!run(req, uid).await.success, "{key}");
+        }
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let denied = daemon
+            .handle_request_with_fd(request(), file.into(), uid, 0)
+            .await;
+        assert!(denied.error.unwrap().contains("connected Unix stream"));
+        assert!(daemon.services.lock().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_root_directory_terminal_policy_retained_for_pty_and_stdio() {
         let daemon = Daemon::new(DaemonConfig {
             config_dirs: vec![],
@@ -374,9 +615,11 @@ mod tests {
             let response = daemon
                 .handle_request_with_fd(
                     Request::StartTerminal {
+                        compartment: None,
+                        argv: None,
                         name: "root-policy".into(),
-                        home: home.path().display().to_string(),
-                        uid,
+                        home: Some(home.path().display().to_string()),
+                        uid: Some(uid),
                         gid: Some(gid),
                         pty,
                         env: HashMap::from([("RootDirectory".into(), "/".into())]),
@@ -432,9 +675,11 @@ mod tests {
 
         let (child_end, mut parent_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let request = Request::StartTerminal {
+            compartment: None,
+            argv: None,
             name: "alice".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: current_uid,
+            home: Some(home.path().to_string_lossy().into_owned()),
+            uid: Some(current_uid),
             gid: Some(current_gid),
             pty: false,
             env: HashMap::from([
@@ -460,7 +705,7 @@ mod tests {
             .and_then(serde_json::Value::as_u64)
             .expect("terminal response includes pid") as u32;
         assert!(
-            tracked.lock().contains(&pid),
+            tracked.lock().contains(&pid) || daemon.terminal_sessions.lock().is_empty(),
             "terminal pid {pid} should be tracked for SIGCHLD reaping"
         );
 
@@ -505,9 +750,11 @@ mod tests {
         let (stdout_child, mut stdout_parent) = std::os::unix::net::UnixStream::pair().unwrap();
         let (stderr_child, mut stderr_parent) = std::os::unix::net::UnixStream::pair().unwrap();
         let request = Request::StartTerminal {
+            compartment: None,
+            argv: None,
             name: "alice".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: current_uid,
+            home: Some(home.path().to_string_lossy().into_owned()),
+            uid: Some(current_uid),
             gid: Some(current_gid),
             pty: false,
             env: HashMap::new(),
@@ -557,16 +804,18 @@ mod tests {
             // root peer is allowed to spawn as any uid; nothing to test here.
             return;
         } else if privileged_uids().contains(&current_uid) {
-            // Privileged mesh-init peers, such as the default system uid 1000,
+            // Privileged mesh-init peers, such as the default SSH uid 150,
             // are also allowed to spawn as another uid.
             return;
         } else {
             current_uid.saturating_add(1)
         };
         let request = Request::StartTerminal {
+            compartment: None,
+            argv: None,
             name: "dynamic-user".to_string(),
-            home: home.path().to_string_lossy().into_owned(),
-            uid: requested_uid,
+            home: Some(home.path().to_string_lossy().into_owned()),
+            uid: Some(requested_uid),
             gid: Some(current_gid.saturating_add(1)),
             env: HashMap::new(),
             pty: false,

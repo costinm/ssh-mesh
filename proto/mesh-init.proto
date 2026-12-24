@@ -67,6 +67,10 @@ message MeshInitStartTerminalRequest {
   bytes context = 7 [(fval.type) = "object"];
   string command = 8;
   uint32 fd_count = 9;
+  // Persistent profile name.
+  string compartment = 10;
+  // Absolute executable and arguments.
+  bytes argv = 11 [(fval.type) = "array"];
 }
 
 message MeshInitRegisterNamespaceRequest {
@@ -324,13 +328,8 @@ service MeshInit {
     option (fval.method) = "move_process";
     option (fval.method_id) = 13;
   }
-  // Start a terminal with descriptors attached to its CBOR seqpacket request
-  // The caller supplies an already-authorized target identity and its home. For a
-  // user command this is the authenticated user's UID/GID/home. When a gateway has
-  // resolved a registered service and authorized the caller for it, the target is
-  // that service's configured identity and service home. mesh-init verifies that
-  // the supplied home belongs to the requested UID before spawning; it does not
-  // silently substitute the control client's home.
+  // Start an authenticated terminal (name, home, uid), fixed template (name)
+  // or delegated application (compartment, argv) with seqpacket descriptors.
   rpc StartTerminal(MeshInitStartTerminalRequest) returns (Empty) {
     option (fval.method) = "start_terminal";
     option (fval.method_id) = 16;
