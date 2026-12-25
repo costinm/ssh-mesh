@@ -7,9 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-# Keep Cargo, Rustup, HOME, and target selection repository-local.
-# shellcheck disable=SC1091
-source "${REPO_ROOT}/env.sh"
+# Expects an activated rust-dev environment (. ~/opt/rust-dev/bin/activate).
 export CARGO_TARGET_DIR="${SSH_MESH_CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 MESH_BUILD_TARGET="${MESH_BUILD_TARGET:-x86_64-unknown-linux-musl}"
 RELEASE_DIR="$CARGO_TARGET_DIR/$MESH_BUILD_TARGET/release"
@@ -39,12 +37,11 @@ Common commands:
   help                 Show this help.
   rust [PACKAGE]       Build all x86_64 musl release crates, or one package.
   test NAME            Build and run a focused test from tests/test_NAME.sh.
-  deps [path]          Add missing build dependencies to the Nix profile.
   deploy_examples      Compatibility alias for dist.
   stage_examples       Compatibility alias for staging target/dist/opt.
   stage_example_tree   Refresh checked-in example files under target/examples.
   dist [path]          Build release binaries into an install-like tree.
-  cfs                  Build and import dev-ssh-mesh into the shared ComposeFS store.
+  cfs                  Build and import ssh-mesh into the shared ComposeFS store.
   install [path]       Install runtime binaries and scripts. Default: /opt/ssh-mesh.
 
 Note: VM builds (EROFS rootfs, kernel profile, vm-tools) and VM tests are now
@@ -55,7 +52,6 @@ Environment:
   MESH_BUILD_TARGET        Release target; defaults to x86_64-unknown-linux-musl.
   SSH_MESH_CARGO_TARGET_DIR  Cargo output directory. Default: target.
   SSH_MESH_BUSYBOX         Busybox path used for staged target/dist/opt/busybox.
-  NIX_PROFILE              Nix profile used by examples. Default: target/nix/profile.
 EOF
 }
 
@@ -77,12 +73,12 @@ find_busybox() {
         printf '%s\n' "$busybox"
         return 0
     fi
-    if [ -n "${NIX_PROFILE:-}" ] && [ -x "${NIX_PROFILE}/opt/busybox/bin/busybox" ]; then
-        printf '%s\n' "${NIX_PROFILE}/opt/busybox/bin/busybox"
+    if [ -x "/opt/busybox/bin/busybox" ]; then
+        printf '%s\n' "/opt/busybox/bin/busybox"
         return 0
     fi
-    if [ -x "$PWD/target/nix/profile/opt/busybox/bin/busybox" ]; then
-        printf '%s\n' "$PWD/target/nix/profile/opt/busybox/bin/busybox"
+    if [ -x "${HOME:-}/opt/ssh-mesh-dev/nix/runtime-deps/opt/busybox/bin/busybox" ]; then
+        printf '%s\n' "${HOME}/opt/ssh-mesh-dev/nix/runtime-deps/opt/busybox/bin/busybox"
         return 0
     fi
     if command -v busybox >/dev/null 2>&1; then
@@ -95,118 +91,6 @@ find_busybox() {
     fi
 
     return 1
-}
-
-default_nix_profile() {
-    printf '%s\n' "$PWD/target/nix/profile"
-}
-
-resolve_nix_profile() {
-    local profile_path="${1:-$(default_nix_profile)}"
-
-    if [ -d "$profile_path" ] && [ ! -d "$profile_path/bin" ] && [ -e "$profile_path/profile" ]; then
-        profile_path="$profile_path/profile"
-    fi
-
-    printf '%s\n' "$profile_path"
-}
-
-prepend_nix_profile_path() {
-    local profile_path
-
-    profile_path="$(resolve_nix_profile "${1:-$(default_nix_profile)}")"
-
-    if [ -d "$profile_path/bin" ]; then
-        case ":${PATH:-}:" in
-            *":$profile_path/bin:"*) ;;
-            *) export PATH="$profile_path/bin:${PATH:-}" ;;
-        esac
-    fi
-}
-
-prepare_nix_profile_path() {
-    local target_profile="$1"
-
-    if [ -d "${target_profile}" ] && [ ! -L "${target_profile}" ]; then
-        echo "Removing non-symlink directory at ${target_profile} so Nix can manage the profile..."
-        rm -rf "${target_profile}"
-    fi
-}
-
-configure_musl_toolchain() {
-    local profile_path
-    local linker
-    local ar
-
-    profile_path="$(resolve_nix_profile "${1:-$(default_nix_profile)}")"
-    prepend_nix_profile_path "$profile_path"
-
-    linker="$(command -v x86_64-unknown-linux-musl-gcc || true)"
-    if [ -z "$linker" ]; then
-        linker="$(command -v x86_64-linux-musl-gcc || true)"
-    fi
-    if [ -z "$linker" ]; then
-        echo "Missing x86_64 musl gcc in PATH; run scripts/build.sh deps" >&2
-        return 1
-    fi
-
-    export CC_x86_64_unknown_linux_musl="$linker"
-    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$linker"
-
-    ar="$(command -v x86_64-unknown-linux-musl-ar || true)"
-    if [ -n "$ar" ]; then
-        export AR_x86_64_unknown_linux_musl="$ar"
-    fi
-}
-
-add_nix_profile_deps() {
-    local target_profile="${1:-${NIX_PROFILE:-$(default_nix_profile)}}"
-    shift || true
-    local deps="${*:-build-deps runtime-deps}"
-    local dep
-
-    target_profile="$(resolve_nix_profile "$target_profile")"
-    prepare_nix_profile_path "$target_profile"
-
-    echo "Adding missing Nix profile dependencies to: ${target_profile}"
-    for dep in $deps; do
-        if nix profile list --profile "${target_profile}" 2>/dev/null | grep -q "$dep"; then
-            echo "  ${dep}: already present"
-        else
-            echo "  ${dep}: nix profile add .#${dep}"
-            nix profile add ".#${dep}" --profile "${target_profile}" || return $?
-        fi
-    done
-
-    prepend_nix_profile_path "$target_profile"
-}
-
-deps() {
-    add_nix_profile_deps "$@"
-}
-
-add_nix_profile_package() {
-    local target_profile="$1"
-    local dep="$2"
-    local priority="${3:-5}"
-
-    target_profile="$(resolve_nix_profile "$target_profile")"
-    prepare_nix_profile_path "$target_profile"
-
-    if nix profile list --profile "${target_profile}" 2>/dev/null | grep -q "$dep"; then
-        echo "  ${dep}: already present"
-    else
-        echo "  ${dep}: nix profile add .#${dep} --priority ${priority}"
-        nix profile add ".#${dep}" --profile "${target_profile}" --priority "${priority}" || return $?
-    fi
-}
-
-ensure_musl_toolchain_profile() {
-    local target_profile="${1:-${NIX_PROFILE:-$(default_nix_profile)}}"
-
-    target_profile="$(resolve_nix_profile "$target_profile")"
-    prepend_nix_profile_path "$target_profile"
-    configure_musl_toolchain "$target_profile"
 }
 
 install_busybox_tree() {
@@ -343,7 +227,7 @@ default() {
 
 setup() {
     if ! command -v zig >/dev/null || ! command -v cargo-zigbuild >/dev/null; then
-        echo "Missing Zig or cargo-zigbuild; refresh build-deps with scripts/setup-dev.sh" >&2
+        echo "Missing zig or cargo-zigbuild; activate rust-dev (. ~/opt/rust-dev/bin/activate)" >&2
         return 1
     fi
 }
@@ -371,12 +255,6 @@ _all() {
     done
 }
 
-# upstream unpfs
-unpfs() {
-    ensure_musl_toolchain_profile "${NIX_PROFILE:-$(default_nix_profile)}"
-    cargo install --target x86_64-unknown-linux-musl unpfs
-}
-
 push() {
     # Can't push debug builds - the embeded files are loaded from disk.
     release
@@ -385,7 +263,7 @@ push() {
 
 cfs() {
     default
-    nix-cfs import --normalize --no-sign --image dev-ssh-mesh target/dist/opt/ssh-mesh
+    command cfs import --normalize --image ssh-mesh target/dist/opt/ssh-mesh
 }
 
 dist() {
@@ -462,9 +340,6 @@ arm_release() {
 # Use 'nix build ./vm#vm-scripts' for vrun and initos-init-vm.
 
 build() {
-    # Default NIX_PROFILE target path
-    local target_profile="${1:-${NIX_PROFILE:-$(default_nix_profile)}}"
-    
     echo "=== 1. Building release binaries with musl ==="
     rust
 
@@ -534,7 +409,7 @@ main() {
         -h|--help|help)
             help
             ;;
-        default|rust|deps|deploy_examples|stage_examples|stage_example_tree|setup|debug|release|arm|unpfs|push|dist|cfs|install|arm_release|build)
+        default|rust|deploy_examples|stage_examples|stage_example_tree|setup|debug|release|arm|push|dist|cfs|install|arm_release|build)
             "$cmd" "$@"
             ;;
         test)

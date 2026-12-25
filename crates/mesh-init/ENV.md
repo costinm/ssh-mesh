@@ -139,6 +139,7 @@ Specialized:
 Config and identity:
 
 | `MESH_INIT_DIR` | root: `/home/admin/etc/mesh-init`; non-root: `$HOME/etc/mesh-init` | Full replacement directory for core service configs. |
+| `MESH_INIT_JOBS_DIR` | root: `/var/lib/mesh-init/jobs`; non-root: `$HOME/etc/mesh-init/jobs` | Private supervisor-owned state (0700) for job definitions, work and results. |
 | `MESH_INIT_FALLBACK_DIR` | `share/mesh-init/fallback` relative to the executable’s install prefix, if present | Read-only core units loaded below the operator directory. A live fallback disables startup seeding. An explicit path overrides discovery; an empty value disables it and retains legacy seeding. |
 | `MESH_INIT_DEFAULTS_DIR` | executable-relative `../share/mesh-init/defaults` | Legacy copy-based seed source, not a live config layer. Explicit `mesh-init seed` copies only missing files into the operator directory. |
 | `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | Exact mesh-init control/API socket path. |

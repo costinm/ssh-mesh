@@ -121,13 +121,14 @@ fn resolve_managed_identity(config: &mut AppConfig, daemon_uid: u32) -> Result<(
 #[derive(Clone, Copy)]
 pub(crate) enum ManagedSource<'a> {
     Template(&'a AppConfig),
+    Job(&'a AppConfig),
     Compartment(&'a AppConfig, u32),
 }
 
 impl<'a> ManagedSource<'a> {
     pub(crate) fn config(self) -> &'a AppConfig {
         match self {
-            Self::Template(c) | Self::Compartment(c, _) => c,
+            Self::Template(c) | Self::Compartment(c, _) | Self::Job(c) => c,
         }
     }
 }
@@ -150,7 +151,7 @@ pub(crate) async fn start_managed(
         Ok(stream) => stream,
         Err(error) => return error,
     };
-    start_instance(daemon, template, None, stream, peer_uid).await
+    start_instance(daemon, template, None, Some(stream), peer_uid, None).await
 }
 
 /// Validate the caller's channel before reserving an identity or a slot.
@@ -175,8 +176,9 @@ pub(crate) async fn start_instance(
     daemon: &Daemon,
     mut template: AppConfig,
     profile: Option<&str>,
-    stream: StdUnixStream,
+    stream: Option<StdUnixStream>,
     peer_uid: u32,
+    job: Option<mesh::jobs::scheduler::Run>,
 ) -> crate::protocol::Response {
     use crate::protocol::Response;
     let refuse = |reason: &str| Response {
@@ -222,7 +224,15 @@ pub(crate) async fn start_instance(
         if let Err(e) = crate::compartment::prepare(daemon, profile, &slot.1, &mut template) {
             return Response::err(format!("compartment: {e:#}"));
         }
+        if stream.is_none()
+            && mesh::auth::system_uid() != Some(peer_uid)
+            && template.uid != Some(peer_uid)
+        {
+            return Response::err("permission denied: job profile belongs to another UID");
+        }
         ManagedSource::Compartment(&template, peer_uid)
+    } else if stream.is_none() {
+        ManagedSource::Job(&template)
     } else {
         ManagedSource::Template(&template)
     };
@@ -233,13 +243,25 @@ pub(crate) async fn start_instance(
     config.name = slot.1.clone();
     config.env.insert("X_PEER_UID".into(), peer_uid.to_string());
     config.env.insert("NOTIFY_SOCKET".into(), "none".into());
+    let (stdio, trigger) = match stream {
+        Some(stream) => (stream.into(), "start_terminal"),
+        None => match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+        {
+            Ok(file) => (file.into(), "schedule_job"),
+            Err(e) => return Response::err(e.to_string()),
+        },
+    };
     match daemon
         .start_configured(
             config,
-            Some(ActivationFd::Stdio(stream.into())),
+            Some(ActivationFd::Stdio(stdio)),
             daemon_uid,
-            "start_terminal",
+            trigger,
             Some(source),
+            job,
         )
         .await
     {

@@ -192,7 +192,7 @@ async fn test_override_deadline() {
     // Hack: manipulate scheduled_at to simulate deadline passing
     let mut jobs = scheduler.jobs.lock().await;
     let entry = jobs.get_mut("deadline_job").unwrap();
-    entry.scheduled_at = JobScheduler::now_secs() - 20;
+    entry.clock -= std::time::Duration::from_secs(20);
     drop(jobs);
 
     scheduler.on_event(SystemEvent::TimerTick).await.unwrap();
@@ -287,6 +287,44 @@ async fn test_periodic_flex() {
         entry.next_eligible.unwrap() >= expected - 1
             && entry.next_eligible.unwrap() <= expected + 1
     );
+}
+
+#[tokio::test]
+async fn supervised_runs_retry_only_the_current_generation_and_keep_late_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let scheduler = JobScheduler::managed(dir.path());
+    let mut job = create_base_job("events");
+    job.constraints
+        .as_mut()
+        .unwrap()
+        .triggers
+        .push("sync".into());
+    let event = || SystemEvent::CustomCondition {
+        key: "sync".into(),
+        value: true,
+    };
+    let work = |id: &str| serde_json::from_value(serde_json::json!({"id":id})).unwrap();
+    scheduler.schedule(job.clone()).await.unwrap();
+    let (_, old) = scheduler.claim(event()).await.pop().unwrap();
+    scheduler.cancel("events").await.unwrap();
+    scheduler.schedule(job).await.unwrap();
+    scheduler.enqueue("events", work("first")).await.unwrap();
+    let (_, run) = scheduler.claim(event()).await.pop().unwrap();
+    scheduler.exited(old, false).await.unwrap();
+    scheduler.report("events", true, None).await.unwrap();
+    assert!(scheduler.claim(event()).await.is_empty());
+    scheduler.exited(run, false).await.unwrap();
+    assert!(scheduler.deadline().await.is_some());
+    scheduler.jobs.lock().await.get_mut("events").unwrap().clock -=
+        std::time::Duration::from_secs(2);
+    let (_, retry) = scheduler.claim(SystemEvent::TimerTick).await.pop().unwrap();
+    assert_eq!(retry.work[0].id, "first");
+    scheduler.enqueue("events", work("second")).await.unwrap();
+    scheduler.exited(retry, false).await.unwrap();
+    assert!(scheduler.deadline().await.is_none());
+    let (_, next) = scheduler.claim(event()).await.pop().unwrap();
+    assert_eq!(next.work.len(), 1);
+    assert_eq!(next.work[0].id, "second");
 }
 
 #[tokio::test]

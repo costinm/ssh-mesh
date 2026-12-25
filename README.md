@@ -12,24 +12,20 @@ socket-activated containers, bubblewrap sandboxes, or virtual machines.
 
 ## Build
 
-With Nix installed, run:
+With Nix installed, build and activate the standalone `rust-dev` environment:
 
 ```sh
-./scripts/setup-dev.sh         # downloads dependencies; optional SDK root: [DIR]
+nix build path:devenv#rust-dev -o ~/opt/rust-dev
+. ~/opt/rust-dev/bin/activate
 ./scripts/build.sh             # offline build; outputs under target/
 ```
 
-Setup defaults to `~/opt` and remembers a custom root for subsequent builds.
-`SSH_MESH_FLAKE` can override the default `github:costinm/ssh-mesh`.
-Set `SSH_MESH_FLAKE=.` from the repository root to use this checkout rather than
-the published flake.
-
-The flake pins Zig and cargo-zigbuild for static Linux musl releases. A system
-GCC installation is not needed; the flake supplies a native compiler for host
-build steps. To build just the binaries:
+The `devenv/` flake pins Zig and cargo-zigbuild for static Linux musl releases,
+and stores writable Cargo/Zig caches under `${XDG_CACHE_HOME:-~/.cache}`.
+A system GCC installation is not needed. To build just the binaries:
 
 ```sh
-source ./env.sh
+. ~/opt/rust-dev/bin/activate
 cargo zigbuild --release --target x86_64-unknown-linux-musl --workspace --bins
 ```
 

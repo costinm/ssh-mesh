@@ -28,7 +28,8 @@ and listen. It is not required to run as UID 1, but recommended - and if it is P
 
 The caller is not allowed to configure arbitrary options - the jail is defined in the config for the app, but only few things are configurable.
 
-The actual execution can be handled directly for simple cases or delegated. If mesh-init is not running as PID1 - it may check if systemd-run, podman, bublewrap are available and use them - a script or separate program runnign as user will handle the selection to keep the root portion small.
+Use `start` for immediate service startup and `schedule_job` for periodic or
+event-driven work. See [jobs](USAGE.md#jobs) and [recovery](RECOVERY.md).
 
 ## API 
 
@@ -193,9 +194,6 @@ management.
 
 ujail, nsjail - similar to bubblewrap, no daemon required.
 Podman can be used with '--rootfs' and doesn't require a daemon, can handle resource limits.
-
-With systemd - `systemd-run` supports namespaces and cgroups and can set limits, using per-user systemd instance. The root
-systemd is a security risk, avoid. Systemd, inetd support listening to sockets.
 
 Kubelet is managing resources and evicts low priority workloads.
 

@@ -7,7 +7,7 @@
 #   scripts/dev-mode.sh off     remove both (git-pinned standalone mode)
 #   scripts/dev-mode.sh status  show override, hook, sibling, and lockfile state
 #
-# env.sh stays passive: it only sets paths and never changes this state.
+# Activate rust-dev (. ~/opt/rust-dev/bin/activate) before running cargo.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"

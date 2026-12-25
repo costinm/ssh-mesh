@@ -757,6 +757,7 @@ unsafe fn apply_sandbox_before_identity(plan: &SandboxPlan) -> std::io::Result<(
 /// A process managed by the daemon.
 #[derive(Debug)]
 pub struct ManagedProcess {
+    pub(crate) job: Option<mesh::jobs::scheduler::Run>,
     /// Delegation covers lifecycle control of this instance only.
     pub(crate) compartment_owner: Option<u32>,
     /// The service configuration.
@@ -840,6 +841,7 @@ impl ManagedProcess {
     pub fn new(config: AppConfig) -> Self {
         Self {
             compartment_owner: None,
+            job: None,
             config,
             state: states::ServiceState::Stopped,
             target_state: states::ServiceState::Stopped,

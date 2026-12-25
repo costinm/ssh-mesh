@@ -188,30 +188,41 @@ Type = "oneshot"
 
 ## Jobs
 
-The job scheduler persists job definitions as TOML files under
-`$HOME/etc/mesh/jobs/`. Job files use the same `[Service]` command shape as
-service units, plus mesh-specific schedule and constraint sections.
+Run these commands on the target. With the updated mesh-init catalog installed,
+use the native FVal socket:
 
-```toml
-MeshPersisted = true
-MeshSaveResult = true
-
-[Service]
-ExecStart = "mesh mesh-init mesh-init start sync-service"
-OOMScoreAdjust = -700
-
-[Schedule]
-periodic_secs = 3600
-flex_secs = 900
-
-[Constraints]
-network_type = "unmetered"
-requires_battery_not_low = true
-
-[Backoff]
-initial_secs = 30
-policy = "exponential"
-max_retries = 5
+```sh
+mi() { mesh --rpc-format fval unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init "$@"; }
 ```
 
-Work items remain separate TOML files inside each job's `work/` directory.
+Without a schema cache, define `mi` using the JSON-RPC socket instead:
+
+```sh
+mi() { mesh --rpc-format json-rpc unix:///run/mesh/mesh-init/mesh.sock mesh-init "$@"; }
+```
+
+```sh
+# As a regular user, run every hour, starting after 60 seconds.
+mi schedule_job 'config={"name":"probe","schedule":{"minimum_latency_secs":60,"periodic_secs":3600},"argv":["/bin/sleep","5"]}'
+mi enqueue_work job_name=probe 'work={"id":"batch1","data":{"mode":"full"}}'
+mi list_jobs
+mi cancel_job name=probe
+
+# As system, sync in the mail profile on each mail.changed event.
+mi schedule_job 'config={"name":"sync","constraints":{"triggers":["mail.changed"]},"compartment":"mail","argv":["/opt/mail/bin/sync"]}'
+
+# As admin or root, schedule an installed root service and persist it.
+mi schedule_job 'config={"name":"backup","service":"backup","schedule":{"periodic_secs":86400},"persisted":true}'
+```
+
+Use an absolute executable and separate arguments. Standard streams go to
+`/dev/null`. An app's own commands stay in its compartment. Service jobs
+take their command and identity from the unit. Use `mi start name=probe`
+for immediate service startup and `mi status name=probe` to check it.
+
+Use manual services with `Restart = "no"`. The scheduler retries failure
+with backoff and waits for exit before counting the next period.
+Each UID manages only its own jobs (64 per UID, 1024 total). Persisted
+definitions and queued work reload on startup; intervals restart at load.
+Keep `MESH_INIT_JOBS_DIR` private to the supervisor (root default
+`/var/lib/mesh-init/jobs`). See [recovery](RECOVERY.md).

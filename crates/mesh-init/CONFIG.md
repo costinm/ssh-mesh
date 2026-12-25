@@ -363,6 +363,11 @@ mesh-init extension tables:
 
 ### Job Fields
 
+Use [schedule_job](USAGE.md#jobs) to register a job. The supervisor writes
+`[JobOwner]` in persisted definitions from socket credentials and the
+authorized target. Clients cannot supply it. Adding `[Schedule]` to a
+service alone does not register it.
+
 Job definitions use the same TOML parser and add mesh-init extension fields:
 place these top-level fields before the first table header.
 
@@ -455,7 +460,8 @@ with a profile (1–100 ASCII letters, digits, `.`, `_`, `-`, starting with a
 letter or digit) and an argument vector. Every launch gets a separate cgroup.
 The profile shares one UID=GID, private HOME and `/run/user/UID`. Applications
 start without supplementary groups or capabilities, with `NoNewPrivileges`
-and umask `077`. The root control sockets reject application UIDs.
+and umask `077`. Application UIDs can use only the five [job methods](USAGE.md#jobs)
+on the root control sockets, scoped to their own profile.
 Pre-start hooks see the proposed UID and HOME. The supervisor persists a new
 profile only after admission; a later executable or spawn failure keeps it.
 

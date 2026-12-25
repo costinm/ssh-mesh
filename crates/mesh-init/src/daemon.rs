@@ -23,6 +23,7 @@ use crate::protocol::{
 use crate::resource::ResourceManager;
 use crate::states;
 
+mod jobs;
 mod terminal;
 
 use self::terminal::TerminalSession;
@@ -253,6 +254,7 @@ pub struct Daemon {
     pub device_event_tx: tokio::sync::broadcast::Sender<crate::uevent::DeviceEvent>,
     pub net_event_tx: tokio::sync::broadcast::Sender<crate::netlink_route::NetEvent>,
     scheduler_tx: tokio::sync::watch::Sender<u64>,
+    jobs: mesh::jobs::scheduler::JobScheduler,
     pub(crate) activation_listeners: tokio::sync::Mutex<crate::activation::ListenerSet>,
     reload_lock: tokio::sync::Mutex<()>,
     reloading_services: Mutex<Vec<String>>,
@@ -572,6 +574,7 @@ impl Daemon {
                 device_event_tx,
                 net_event_tx,
                 scheduler_tx,
+                jobs: mesh::jobs::scheduler::JobScheduler::managed(jobs::directory()),
                 activation_listeners: tokio::sync::Mutex::new(Default::default()),
                 reload_lock: tokio::sync::Mutex::new(()),
                 reloading_services: Mutex::new(Vec::new()),
@@ -790,7 +793,9 @@ impl Daemon {
         args: Vec<String>,
         env: HashMap<String, String>,
     ) -> Result<serde_json::Value> {
-        let resp = self.start_request_impl(name, args, env, None, 0, 0).await;
+        let resp = self
+            .start_request_impl(name, args, env, None, 0, 0, None)
+            .await;
         if resp.success {
             Ok(Self::ok_hook_object(
                 resp.data,
@@ -916,6 +921,19 @@ impl Daemon {
             ),
             Request::Unfreeze { name } => ("unfreeze", Some(name.as_str()), serde_json::json!({})),
             Request::Status { name } => ("status", name.as_deref(), serde_json::json!({})),
+            Request::ScheduleJob { .. } => ("schedule_job", None, serde_json::json!({})),
+            Request::ListJobs => ("list_jobs", None, serde_json::json!({})),
+            Request::EnqueueWork { job_name, .. } => (
+                "enqueue_work",
+                Some(job_name.as_str()),
+                serde_json::json!({}),
+            ),
+            Request::JobFinished { name, .. } => {
+                ("job_finished", Some(name.as_str()), serde_json::json!({}))
+            }
+            Request::CancelJob { name } => {
+                ("cancel_job", Some(name.as_str()), serde_json::json!({}))
+            }
             Request::Reload => ("reload", None, serde_json::json!({})),
             Request::Reconcile => ("reconcile", None, serde_json::json!({})),
             Request::Shutdown => ("shutdown", None, serde_json::json!({})),
@@ -1173,6 +1191,7 @@ impl Daemon {
 
         // 3. Spawn child process manager before autostart so non-PID1 runs
         // can register service PIDs for SIGCHLD reaping.
+        self.jobs.check_jobs().await?;
         self.start_child_manager();
 
         // 4. Auto-start system services or start activation listeners.
@@ -1272,7 +1291,14 @@ impl Daemon {
         tokio::spawn(async move {
             let mut scheduler_rx = daemon_clone.scheduler_tx.subscribe();
             loop {
-                let deadline = daemon_clone.next_service_deadline();
+                daemon_clone
+                    .dispatch_jobs(mesh::jobs::event::SystemEvent::TimerTick)
+                    .await;
+                let deadline = daemon_clone
+                    .next_service_deadline()
+                    .into_iter()
+                    .chain(daemon_clone.jobs.deadline().await)
+                    .min();
                 tokio::select! {
                     Some((pid, exit_code)) = rx.recv() => {
                         daemon_clone.handle_child_exit(pid, exit_code);
@@ -1429,14 +1455,11 @@ impl Daemon {
                 )
                 .await
             }
-            // Job scheduling requests are handled by the JobScheduler, not the main Daemon service manager
-            Request::ScheduleJob { .. }
+            job @ (Request::ScheduleJob { .. }
             | Request::CancelJob { .. }
-            | Request::EnqueueWork { .. }
             | Request::ListJobs
-            | Request::JobFinished { .. } => Response::err(
-                "Job scheduling requests are not handled directly by the daemon socket yet.",
-            ),
+            | Request::EnqueueWork { .. }
+            | Request::JobFinished { .. }) => self.handle_job(job, peer_uid, peer_gid).await,
         }
     }
 
@@ -1718,8 +1741,10 @@ impl Daemon {
         peer_uid: u32,
         peer_gid: u32,
     ) -> Response {
-        self.start_request_impl(name, extra_args, extra_env, context, peer_uid, peer_gid)
-            .await
+        self.start_request_impl(
+            name, extra_args, extra_env, context, peer_uid, peer_gid, None,
+        )
+        .await
     }
 
     async fn start_request_impl(
@@ -1730,23 +1755,39 @@ impl Daemon {
         context: Option<ActivationContext>,
         peer_uid: u32,
         peer_gid: u32,
+        scheduled: Option<(u32, mesh::jobs::scheduler::Run)>,
     ) -> Response {
         // Reject names that could escape the config/cgroup directories.
         if let Err(reason) = crate::config::validate_cgroup_name(name) {
             return Response::err(format!("invalid service name: {reason}"));
         }
+        let authorize = |cfg: &AppConfig| {
+            if let Some((uid, _)) = &scheduled {
+                if *uid != service_uid(cfg)
+                    || cfg.tty_activate_on_input
+                    || cfg.restart != RestartPolicy::No
+                    || !jobs::service_allowed(peer_uid, peer_gid, *uid, cfg.gid)
+                {
+                    return Err(Response::err("scheduled service identity changed"));
+                }
+                Ok(())
+            } else {
+                check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, name)
+            }
+        };
         // Authorization: a non-privileged peer may only start services whose
         // effective uid (config `User`, else the daemon UID for services
         // without one) matches its own. Privileged UIDs may start any service.
         {
             let configs = self.configs.lock();
+            if scheduled.is_some() && !configs.contains_key(name) {
+                return Response::err("scheduled service removed");
+            }
             if let Some(cfg) = configs.get(name) {
                 if cfg.activation_mode == crate::config::ServiceActivationMode::Managed {
                     return Response::err("managed templates require start_terminal");
                 }
-                if let Err(resp) =
-                    check_impersonation(peer_uid, peer_gid, service_uid(cfg), cfg.gid, name)
-                {
+                if let Err(resp) = authorize(cfg) {
                     return resp;
                 }
             }
@@ -1914,10 +1955,17 @@ impl Daemon {
         // from USER_INIT). Its `uid` may differ from the cached copy used for
         // the initial auth check above. A non-privileged peer must not benefit
         // from a config that resolves to a different UID.
-        if let Err(resp) =
-            check_impersonation(peer_uid, peer_gid, service_uid(&config), config.gid, name)
-        {
+        if let Err(resp) = authorize(&config) {
             return resp;
+        }
+        if scheduled.is_some()
+            && self
+                .services
+                .lock()
+                .get(name)
+                .is_some_and(|p| p.state != states::ServiceState::Stopped)
+        {
+            return Response::err("job service already active");
         }
 
         // Determine if already running and if config changed
@@ -2009,7 +2057,14 @@ impl Daemon {
         }
 
         match self
-            .start_service_with_config_triggered(config, None, peer_uid, "control")
+            .start_configured(
+                config,
+                None,
+                peer_uid,
+                "control",
+                None,
+                scheduled.map(|(_, run)| run),
+            )
             .await
         {
             Ok(pid) => {
@@ -3192,6 +3247,19 @@ impl Daemon {
             }
         }
 
+        if resolved_name == "job.event" {
+            let event = match serde_json::from_value(resolved_data.clone()) {
+                Ok(event) => event,
+                Err(e) => return Response::err(format!("invalid job event: {e}")),
+            };
+            self.dispatch_jobs(event).await;
+        } else if dev_event.is_none() && net_event.is_none() {
+            self.dispatch_jobs(mesh::jobs::event::SystemEvent::CustomCondition {
+                key: resolved_name.clone(),
+                value: true,
+            })
+            .await;
+        }
         if let Some(dev_event) = dev_event {
             self.broadcast_device_event(dev_event);
             device_dispatched = true;
@@ -3999,6 +4067,7 @@ impl Daemon {
                     }
                 }
 
+                self.finish_job(proc.job.take(), exit_code != 0);
                 self.notify_service_exit(name);
 
                 let uptime_ms = proc
@@ -4130,6 +4199,7 @@ impl Daemon {
             proc.namespace_pid = None;
             proc.mesh_tun_attached = false;
             let _ = crate::cgroup::remove_cgroup(&path);
+            daemon.finish_job(proc.job.take(), exit_code != 0);
             daemon.notify_service_exit(&name);
             daemon.spawn_service_exit_hook(
                 &name,
@@ -5168,7 +5238,7 @@ impl Daemon {
         fallback_uid: u32,
         trigger: &str,
     ) -> Result<u32> {
-        self.start_configured(config, passed_fd, fallback_uid, trigger, None)
+        self.start_configured(config, passed_fd, fallback_uid, trigger, None, None)
             .await
     }
 
@@ -5179,7 +5249,23 @@ impl Daemon {
         fallback_uid: u32,
         trigger: &str,
         source: Option<crate::activation::ManagedSource<'_>>,
+        mut job: Option<mesh::jobs::scheduler::Run>,
     ) -> Result<u32> {
+        if let Some(run) = &mut job {
+            config.env.insert(
+                "MESH_JOB_WORK_ITEMS".into(),
+                run.work
+                    .iter()
+                    .map(|i| i.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            config.env.insert(
+                "MESH_JOB_WORK_JSON".into(),
+                serde_json::to_string(&run.work)?,
+            );
+            run.work.clear();
+        }
         if (config.activation_mode == config::ServiceActivationMode::Managed) != source.is_some() {
             anyhow::bail!("managed templates require start_terminal");
         }
@@ -5199,7 +5285,9 @@ impl Daemon {
         {
             let services = self.services.lock();
             if let Some(proc) = services.get(&name) {
-                if source.is_some() && proc.state != states::ServiceState::Stopped {
+                if (source.is_some() || job.is_some())
+                    && proc.state != states::ServiceState::Stopped
+                {
                     anyhow::bail!("managed instance '{name}' already active");
                 }
                 if proc.state == states::ServiceState::Starting && proc.pid.is_none() {
@@ -5242,6 +5330,12 @@ impl Daemon {
                 let configs = self.configs.lock();
                 let template = source.config();
                 let current = match source {
+                    crate::activation::ManagedSource::Job(_) => {
+                        !configs.contains_key(&template.name)
+                            && config.uid == template.uid
+                            && config.gid == template.gid
+                            && config.env.get("HOME") == template.env.get("HOME")
+                    }
                     crate::activation::ManagedSource::Template(_) => {
                         configs.get(&template.name) == Some(template)
                     }
@@ -5350,8 +5444,11 @@ impl Daemon {
         // already transitioned this service to `Starting`, refuse to spawn again
         // to avoid two processes for the same service.
         {
-            let services = self.services.lock();
+            let mut services = self.services.lock();
             if let Some(proc) = services.get(&name) {
+                if job.is_some() && proc.state != states::ServiceState::Stopped {
+                    anyhow::bail!("job service already active");
+                }
                 if proc.state == states::ServiceState::Starting && proc.pid.is_none() {
                     return Err(anyhow::anyhow!(
                         "service '{}' is already starting (double-spawn prevented)",
@@ -5366,14 +5463,10 @@ impl Daemon {
                     }
                 }
             }
-        }
-
-        // B5: Register the service in `Starting` state BEFORE spawning, so
-        // that the SIGCHLD reaper can match a fast-exiting child's PID. If the
-        // child exits before we insert, the exit event is lost and the daemon
-        // believes a dead service is Running.
-        {
-            let mut services = self.services.lock();
+            // B5: Register the service in `Starting` state BEFORE spawning, so
+            // that the SIGCHLD reaper can match a fast-exiting child's PID. If the
+            // child exits before we insert, the exit event is lost and the daemon
+            // believes a dead service is Running.
             if let Some(proc) = services.get_mut(&name) {
                 states::transition(proc, states::LifecycleEvent::StartRequested);
                 proc.target_state = states::ServiceState::Running;
@@ -5440,6 +5533,7 @@ impl Daemon {
                 states::transition(proc, states::LifecycleEvent::Spawned);
                 proc.target_state = states::ServiceState::Running;
                 proc.pid = Some(pid);
+                proc.job = job;
                 proc.network_pid = network_sidecar.as_ref().map(|sidecar| sidecar.pid);
                 proc.started_at = Some(std::time::Instant::now());
                 proc.cgroup_path = cgroup_path;

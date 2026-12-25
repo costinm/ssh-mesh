@@ -31,23 +31,6 @@
           targets = [ muslTarget ];
         };
 
-        rust-sdk = pkgs.rust-bin.stable.latest.default.override {
-          extensions = [ "rust-src" "rustfmt" "clippy" ];
-          targets = [
-            "x86_64-unknown-linux-gnu"
-            "x86_64-unknown-linux-musl"
-            "aarch64-unknown-linux-musl"
-            "armv7-unknown-linux-musleabihf"
-            "aarch64-linux-android"
-            "armv7-linux-androideabi"
-            "i686-linux-android"
-            "x86_64-linux-android"
-            "riscv32imc-unknown-none-elf"
-            "riscv32imac-unknown-none-elf"
-            "riscv32imafc-unknown-none-elf"
-          ];
-        };
-
         craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
 
         # Filter source to Cargo/Rust files plus compile-time resources used by
@@ -155,48 +138,6 @@
           done
         '';
 
-        # Cross musl gcc for Raspberry Pi 4/Orange Pi (aarch64) and old
-        # Kindles (armv7 hard-float). Tools are exposed under the names
-        # cargo/cc-rs expect: <rust-triple>-gcc.
-        mkCrossMusl = name: crossSystem: triple:
-          let
-            cross = import nixpkgs { inherit system overlays; inherit crossSystem; };
-            cc = cross.stdenv.cc;
-            prefix = cc.targetPrefix;
-          in pkgs.runCommand "ssh-mesh-${name}-toolchain" { } ''
-            mkdir -p "$out/bin"
-            for path in ${cc}/bin/*; do
-              ln -s "$path" "$out/bin/$(basename "$path")"
-            done
-            for tool in gcc g++ cc c++ cpp ar as ld nm objcopy objdump ranlib readelf size strings strip; do
-              if [ -e "$out/bin/${prefix}$tool" ] &&
-                 [ ! -e "$out/bin/${triple}-$tool" ]; then
-                ln -s "${prefix}$tool" "$out/bin/${triple}-$tool"
-              fi
-            done
-          '';
-        musl-aarch64-toolchain = mkCrossMusl "musl-aarch64"
-          { config = "aarch64-unknown-linux-musl"; } "aarch64-unknown-linux-musl";
-        musl-armv7-toolchain = mkCrossMusl "musl-armv7"
-          { config = "armv7l-unknown-linux-musleabihf"; }
-          "armv7-unknown-linux-musleabihf";
-
-        build-deps = pkgs.symlinkJoin {
-          name = "ssh-mesh-build-deps";
-          paths = with pkgs; [
-            # Native compiler for host build scripts and proc macros only.
-            stdenv.cc
-            zig
-            cargo-zigbuild
-            # Keep the prefixed compiler available for plain Cargo callers.
-            musl-toolchain
-            rustToolchain
-            pkg-config
-            curl
-            python3
-          ];
-        };
-
         runtime-deps = pkgs.symlinkJoin {
           name = "ssh-mesh-runtime-deps";
           paths = [
@@ -207,15 +148,6 @@
             pkgs.netcat
             pkgs.nftables
             pkgs.util-linux
-          ];
-        };
-
-        # Python tools for the pure-Python mesh client. Keep this separate
-        # from build-deps so runtime images do not gain Python test tooling.
-        python-tools = pkgs.symlinkJoin {
-          name = "ssh-mesh-python-tools";
-          paths = [
-            (pkgs.python3.withPackages (ps: [ ps.pip ps.pytest ]))
           ];
         };
 
@@ -283,7 +215,7 @@
       in
       {
         packages = {
-            inherit ssh-mesh sshm sshm-config musl-toolchain musl-aarch64-toolchain musl-armv7-toolchain build-deps runtime-deps python-tools rust-sdk zig cargo-zigbuild;
+            inherit ssh-mesh sshm sshm-config runtime-deps;
             default = ssh-mesh;
         };
 

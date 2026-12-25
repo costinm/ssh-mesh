@@ -2,7 +2,7 @@
 #
 # Install the ssh-mesh Nix package first so /opt/ssh-mesh/bin resolves, or
 # install release binaries under /opt/ssh-mesh/bin manually:
-#   source env.sh && cargo build --release --target x86_64-unknown-linux-musl
+#   . ~/opt/rust-dev/bin/activate && cargo build --release --target x86_64-unknown-linux-musl
 #   install -Dm0755 target/x86_64-unknown-linux-musl/release/mesh-init /opt/ssh-mesh/bin/mesh-init
 #   install -Dm0755 target/x86_64-unknown-linux-musl/release/mesh /opt/ssh-mesh/bin/mesh
 #   install -Dm0755 target/x86_64-unknown-linux-musl/release/ssh-mesh /opt/ssh-mesh/bin/ssh-mesh

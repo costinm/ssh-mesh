@@ -82,6 +82,8 @@ pub struct AppConfigFile {
     pub network: NetworkConfig,
     #[serde(default, rename = "Schedule")]
     pub schedule: Option<ScheduleConfig>,
+    #[serde(rename = "JobOwner")]
+    pub job_owner: Option<JobOwner>,
     #[serde(default, rename = "Constraints")]
     pub constraints: Option<ConstraintConfig>,
     #[serde(default, rename = "Backoff")]
@@ -542,6 +544,15 @@ impl Default for BackoffConfig {
     }
 }
 
+/// Supervisor-recorded credentials, never accepted from a scheduling client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobOwner {
+    pub uid: u32,
+    pub gid: u32,
+    pub service_uid: Option<u32>,
+    pub compartment: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ScheduleConfig {
     pub periodic_secs: Option<u64>,
@@ -647,6 +658,7 @@ pub struct AppConfig {
     pub event_handlers: Vec<EventHandlerConfig>,
 
     // Job optional sections
+    pub job_owner: Option<JobOwner>,
     pub schedule: Option<ScheduleConfig>,
     pub constraints: Option<ConstraintConfig>,
     pub backoff: BackoffConfig,
@@ -1404,6 +1416,7 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
         event_handlers: file.event_handlers,
 
         schedule: file.schedule,
+        job_owner: file.job_owner,
         constraints: file.constraints,
         backoff: file.backoff,
         persisted: file.persisted,

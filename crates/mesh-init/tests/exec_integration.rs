@@ -66,6 +66,7 @@ fn spawn_daemon(
         .args(extra_args)
         .env("MESH_INIT_DIR", config_dir)
         .env("MESH_INIT_SOCK", sock)
+        .env("MESH_INIT_JOBS_DIR", base.join("jobs"))
         .env("MESH_LOG_DIR", log_dir)
         .env("MESH_HOME_BASE", base.join("homes"))
         .env("MESH_RUN_BASE", base.join("run"))
@@ -116,6 +117,95 @@ fn wait_for_control_ready(sock: &Path, child: &mut ChildGuard) {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("timed out waiting for control socket {}", sock.display());
+}
+
+#[test]
+fn recurring_jobs_survive_disconnect_restart_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let sock = base.join("mesh.sock");
+    let config = base.join("etc");
+    std::fs::create_dir(&config).unwrap();
+    let marker = base.join("service");
+    std::fs::write(
+        config.join("probe.toml"),
+        format!(
+            "[Service]\nExecStart = \"/bin/touch {}\"\nWorkingDirectory = \"{}\"\n",
+            marker.display(),
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut child = spawn_daemon(
+        &mesh_init_bin(),
+        base,
+        &sock,
+        &config,
+        &base.join("logs"),
+        &[],
+    );
+    wait_for_control_ready(&sock, &mut child);
+    let call = |method: &str, params: Value| {
+        let response = rpc_call(
+            &sock,
+            &json!({"jsonrpc":"2.0","id":1,
+            "method":format!("mesh-init.{method}"),"params":params}),
+        );
+        assert!(response["result"].is_object(), "{response}");
+        response["result"].clone()
+    };
+    let job = json!({"name":"timer","schedule":{"minimum_latency_secs":1,"periodic_secs":1},"service":"probe","persisted":true});
+    call("schedule_job", json!({"config":job}));
+    assert_eq!(call("list_jobs", json!({}))["jobs"][0]["name"], "timer");
+    assert_eq!(
+        call("cancel_job", json!({"name":"timer"}))["cancelled"],
+        true
+    );
+    assert_eq!(
+        call("cancel_job", json!({"name":"timer"}))["cancelled"],
+        false
+    );
+    assert_eq!(call("list_jobs", json!({}))["jobs"], json!([]));
+    let literal = base.join("literal argument");
+    if !nix::unistd::Uid::effective().is_root() {
+        call(
+            "schedule_job",
+            json!({"config":json!({"name":"own","argv":["/bin/touch", literal],"schedule":{"periodic_secs":60}}).to_string()}),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!marker.exists());
+    if !nix::unistd::Uid::effective().is_root() {
+        assert!(literal.exists());
+        call("cancel_job", json!({"name":"own"}));
+    }
+    call("schedule_job", json!({"config":job}));
+    assert!(!marker.exists());
+    call("enqueue_work", json!({"job_name":"timer","work":{"id":"first"}}));
+    drop(child);
+    child = spawn_daemon(&mesh_init_bin(), base, &sock, &config, &base.join("logs"), &[]);
+    wait_for_control_ready(&sock, &mut child);
+    assert_eq!(call("list_jobs",json!({}))["jobs"][0]["work_count"],1);
+    for _ in 0..2 {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
+    }
+    assert_eq!(call("list_jobs",json!({}))["jobs"][0]["work_count"],0);
+    call("cancel_job",json!({"name":"timer"}));
+    assert_eq!(call("list_jobs", json!({}))["jobs"], json!([]));
+    call("schedule_job",json!({"config":{"name":"events","constraints":{"triggers":["sync"]},"service":"probe"}}));
+    for _ in 0..2 {
+        call("event",json!({"name":"sync"}));
+        let end = Instant::now() + Duration::from_secs(3);
+        while (!marker.exists() || call("list_jobs",json!({}))["jobs"][0]["state"] != "pending") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::fs::remove_file(&marker).unwrap();
+    }
 }
 
 fn wait_child_output(

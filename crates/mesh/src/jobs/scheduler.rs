@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{error, warn};
 
 use super::config::{JobConfig, NetworkType, WorkItem, WorkResult};
 use super::event::{SystemEvent, SystemState};
@@ -28,19 +31,37 @@ pub struct JobEntry {
     pub scheduled_at: u64,
     pub failure_count: u32,
     pub work_items: Vec<WorkItem>,
+    run_id: u64,
+    delivered: usize,
+    report: Option<(bool, Option<WorkResult>)>,
+    pub(crate) clock: Instant,
+}
+
+/// The reaper must never finish a replacement job with the same name.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub name: String,
+    pub id: u64,
+    pub work: Vec<WorkItem>,
 }
 
 impl JobEntry {
     pub fn new(config: JobConfig) -> Self {
+        let now = JobScheduler::now_secs();
+        let delay = config
+            .schedule
+            .as_ref()
+            .and_then(|s| s.minimum_latency_secs);
         Self {
             config,
             state: JobState::Pending,
             last_run: None,
-            next_eligible: None,
-            scheduled_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
+            next_eligible: delay.map(|d| now.saturating_add(d)),
+            scheduled_at: now,
+            clock: Instant::now(),
+            run_id: 0,
+            delivered: 0,
+            report: None,
             failure_count: 0,
             work_items: Vec::new(),
         }
@@ -51,16 +72,26 @@ pub struct JobScheduler {
     jobs_dir: PathBuf,
     pub(crate) jobs: Mutex<HashMap<String, JobEntry>>,
     state: Mutex<SystemState>,
-    executor: Arc<dyn JobExecutor>,
+    executor: Option<Arc<dyn JobExecutor>>,
+    sequence: AtomicU64,
 }
 
 impl JobScheduler {
     pub fn new(jobs_dir: impl Into<PathBuf>, executor: Arc<dyn JobExecutor>) -> Self {
         Self {
+            executor: Some(executor),
+            ..Self::managed(jobs_dir)
+        }
+    }
+
+    /// A supervisor claims ready jobs itself and completes them on child exit.
+    pub fn managed(jobs_dir: impl Into<PathBuf>) -> Self {
+        Self {
             jobs_dir: jobs_dir.into(),
             jobs: Mutex::new(HashMap::new()),
             state: Mutex::new(SystemState::default()),
-            executor,
+            executor: None,
+            sequence: AtomicU64::new(1),
         }
     }
 
@@ -75,19 +106,34 @@ impl JobScheduler {
         let name = config.name.clone();
         crate::config::validate_service_name(&name)
             .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
+        let mut jobs = self.jobs.lock().await;
+        if let Some(owner) = &config.job_owner {
+            anyhow::ensure!(!jobs.contains_key(&name), "job already scheduled");
+            anyhow::ensure!(
+                jobs.len() < 1024
+                    && jobs
+                        .values()
+                        .filter(|e| e
+                            .config
+                            .job_owner
+                            .as_ref()
+                            .is_some_and(|o| o.uid == owner.uid))
+                        .count()
+                        < 64,
+                "job limit reached"
+            );
+        }
         if config.persisted {
-            tokio::fs::create_dir_all(&self.jobs_dir).await?;
+            let mut dir = tokio::fs::DirBuilder::new();
+            dir.recursive(true);
+            #[cfg(unix)]
+            dir.mode(0o700);
+            dir.create(&self.jobs_dir).await?;
+            self.check_directory()?;
             config.save(&self.jobs_dir).await?;
         }
 
-        let mut jobs = self.jobs.lock().await;
-        let mut entry = JobEntry::new(config);
-        if let Some(schedule) = &entry.config.schedule {
-            if let Some(latency) = schedule.minimum_latency_secs {
-                entry.next_eligible = Some(Self::now_secs() + latency);
-            }
-        }
-        jobs.insert(name, entry);
+        jobs.insert(name, JobEntry::new(config));
         Ok(())
     }
 
@@ -96,6 +142,11 @@ impl JobScheduler {
             .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
         let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs.get_mut(job_name) {
+            crate::config::validate_service_name(&work.id).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                entry.work_items.len() < 64 && !entry.work_items.iter().any(|w| w.id == work.id),
+                "duplicate work ID or full queue"
+            );
             work.enqueued_at = chrono::Utc::now().to_rfc3339();
 
             if entry.config.persisted {
@@ -104,22 +155,29 @@ impl JobScheduler {
             }
 
             entry.work_items.push(work);
+            if entry.state == JobState::Completed {
+                entry.state = JobState::Pending;
+                entry.next_eligible = None;
+            }
             Ok(())
         } else {
             anyhow::bail!("Job {} not found", job_name)
         }
     }
 
-    pub async fn cancel(&self, job_name: &str) -> Result<()> {
+    pub async fn cancel(&self, job_name: &str) -> Result<bool> {
         crate::config::validate_service_name(job_name)
             .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
         let mut jobs = self.jobs.lock().await;
-        if jobs.remove(job_name).is_some() {
-            // Remove from disk
+        if jobs.get(job_name).is_some_and(|j| j.config.persisted) {
             let file_path = self.jobs_dir.join(format!("{}.toml", job_name));
-            let _ = tokio::fs::remove_file(&file_path).await;
+            tokio::fs::remove_file(&file_path).await?;
+            let dir = self.jobs_dir.join(job_name).join("work");
+            if dir.exists() {
+                tokio::fs::remove_dir_all(dir).await?;
+            }
         }
-        Ok(())
+        Ok(jobs.remove(job_name).is_some())
     }
 
     pub async fn cancel_all(&self) -> Result<()> {
@@ -138,11 +196,27 @@ impl JobScheduler {
         Ok(())
     }
 
+    fn check_directory(&self) -> Result<()> {
+        #[cfg(unix)]
+        if self.executor.is_none() {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&self.jobs_dir)?;
+            anyhow::ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o077 == 0,
+                "job state must be a private supervisor-owned directory"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn check_jobs(&self) -> Result<()> {
         if !self.jobs_dir.exists() {
             return Ok(());
         }
 
+        self.check_directory()?;
         let mut jobs_guard = self.jobs.lock().await;
         let mut entries = tokio::fs::read_dir(&self.jobs_dir).await?;
 
@@ -151,6 +225,15 @@ impl JobScheduler {
             if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("toml") {
                 if let Ok(config) = JobConfig::load(&path).await {
                     let name = config.name.clone();
+                    if self.executor.is_none()
+                        && !config
+                            .job_owner
+                            .as_ref()
+                            .is_some_and(|o| name.starts_with(&format!("{}-", o.uid)))
+                    {
+                        warn!(%name, "ignoring job without matching owner");
+                        continue;
+                    }
 
                     if !jobs_guard.contains_key(&name) {
                         let mut entry = JobEntry::new(config);
@@ -170,29 +253,88 @@ impl JobScheduler {
     }
 
     pub async fn on_event(&self, event: SystemEvent) -> Result<Vec<String>> {
-        {
-            let mut state = self.state.lock().await;
-            state.update(&event);
-        }
-
+        let executor = self
+            .executor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("managed scheduler requires claim"))?;
         let mut started = Vec::new();
-        let state = self.state.lock().await;
+        for (config, run) in self.claim(event).await {
+            started.push(config.name.clone());
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                if let Err(e) = executor.execute(&config, &run.work).await {
+                    error!(job=%config.name, %e, "job_execution_failed");
+                }
+            });
+        }
+        Ok(started)
+    }
+
+    pub async fn list(&self, uid: u32) -> Vec<serde_json::Value> {
+        self.jobs
+            .lock()
+            .await
+            .values()
+            .filter(|e| {
+                e.config
+                    .job_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.uid == uid)
+            })
+            .map(|e| {
+                serde_json::json!({
+                    "name": e.config.name.split_once('-').map(|(_,name)|name),
+                    "state": format!("{:?}", e.state).to_lowercase(),
+                    "work_count": e.work_items.len(), "failures": e.failure_count,
+                    "next_eligible": e.next_eligible,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn deadline(&self) -> Option<Instant> {
+        self.jobs
+            .lock()
+            .await
+            .values()
+            .filter(|e| e.state == JobState::Pending)
+            .filter_map(|e| {
+                let when = e.next_eligible.or_else(|| {
+                    e.config
+                        .schedule
+                        .as_ref()?
+                        .override_deadline_secs
+                        .map(|s| e.scheduled_at.saturating_add(s))
+                })?;
+                e.clock
+                    .checked_add(Duration::from_secs(when.saturating_sub(e.scheduled_at)))
+            })
+            .min()
+    }
+
+    pub async fn claim(&self, event: SystemEvent) -> Vec<(JobConfig, Run)> {
+        let mut started = Vec::new();
+        let mut state = self.state.lock().await;
+        state.update(&event);
         let mut jobs = self.jobs.lock().await;
-        let now = Self::now_secs();
 
         // Sort by priority (lowest number first)
         let mut job_refs: Vec<(&String, &mut JobEntry)> = jobs.iter_mut().collect();
         job_refs.sort_by_key(|(_, entry)| entry.config.priority);
 
         for (name, entry) in job_refs {
-            if entry.state == JobState::Running {
+            if entry.state != JobState::Pending {
                 continue;
             }
 
+            let now = entry
+                .scheduled_at
+                .saturating_add(entry.clock.elapsed().as_secs());
             if let Some(eligible) = entry.next_eligible {
                 if now < eligible {
                     continue;
                 }
+                entry.next_eligible = None;
             }
 
             let deadline_passed = entry
@@ -200,7 +342,7 @@ impl JobScheduler {
                 .schedule
                 .as_ref()
                 .and_then(|s| s.override_deadline_secs)
-                .map(|d| now >= entry.scheduled_at + d)
+                .map(|d| now >= entry.scheduled_at.saturating_add(d))
                 .unwrap_or(false);
 
             let transient_trigger_fired = match &event {
@@ -213,32 +355,44 @@ impl JobScheduler {
             };
 
             if deadline_passed
-                || Self::evaluate_constraints(&entry.config, &state, transient_trigger_fired)
+                || Self::evaluate_constraints(
+                    &entry.config,
+                    &state,
+                    transient_trigger_fired || entry.failure_count > 0,
+                )
             {
                 // Execute
                 entry.state = JobState::Running;
                 entry.last_run = Some(now);
-                started.push(name.clone());
-
-                // We'll execute async to avoid holding the lock
-                let executor = self.executor.clone();
-                let config = entry.config.clone();
-                let work_items = entry.work_items.clone();
-                let trace_tag = config
-                    .trace_tag
-                    .clone()
-                    .unwrap_or_else(|| "none".to_string());
-
-                tokio::spawn(async move {
-                    info!(trace_tag = %trace_tag, "JobScheduler starting job {}", config.name);
-                    if let Err(e) = executor.execute(&config, &work_items).await {
-                        error!(trace_tag = %trace_tag, "Failed to execute job {}: {}", config.name, e);
-                    }
-                });
+                entry.run_id = self.sequence.fetch_add(1, Ordering::Relaxed);
+                entry.delivered = entry.work_items.len();
+                let run = Run {
+                    name: name.clone(),
+                    id: entry.run_id,
+                    work: entry.work_items.clone(),
+                };
+                started.push((entry.config.clone(), run));
             }
         }
 
-        Ok(started)
+        started
+    }
+
+    pub async fn report(&self, name: &str, retry: bool, result: Option<WorkResult>) -> Result<()> {
+        let mut jobs = self.jobs.lock().await;
+        let entry = jobs
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("unknown job"))?;
+        anyhow::ensure!(
+            entry.state == JobState::Running && entry.report.is_none(),
+            "no unreported run"
+        );
+        entry.report = Some((retry, result));
+        Ok(())
+    }
+
+    pub async fn exited(&self, run: Run, failed: bool) -> Result<()> {
+        self.finish(&run.name, Some(run.id), failed, None).await
     }
 
     pub async fn job_finished(
@@ -247,17 +401,34 @@ impl JobScheduler {
         reschedule: bool,
         result: Option<WorkResult>,
     ) -> Result<()> {
+        self.finish(name, None, reschedule, result).await
+    }
+
+    async fn finish(
+        &self,
+        name: &str,
+        id: Option<u64>,
+        reschedule: bool,
+        result: Option<WorkResult>,
+    ) -> Result<()> {
         let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs.get_mut(name) {
+            if id.is_some_and(|id| entry.run_id != id || entry.state != JobState::Running) {
+                return Ok(());
+            }
+            let (retry, result) = entry.report.take().unwrap_or((false, result));
+            let reschedule = reschedule || retry;
             entry.state = if reschedule {
                 JobState::Pending
             } else {
                 JobState::Completed
             };
             let now = Self::now_secs();
+            entry.scheduled_at = now;
+            entry.clock = Instant::now();
 
             if reschedule {
-                entry.failure_count += 1;
+                entry.failure_count = entry.failure_count.saturating_add(1);
                 // B19: Honor `max_retries`. When the failure count exceeds the
                 // configured limit, give up on rescheduling and mark the job
                 // completed/failed so the periodic scheduler doesn't hammer it
@@ -273,15 +444,7 @@ impl JobScheduler {
                         name,
                         entry.config.backoff.max_retries.unwrap()
                     );
-                    entry.state = JobState::Completed;
-                    entry.failure_count = 0;
-                    if entry.config.save_result && entry.config.persisted {
-                        let job_dir = self.jobs_dir.join(name);
-                        for item in &entry.work_items {
-                            let _ = item.complete(&job_dir, result.clone()).await;
-                        }
-                    }
-                    entry.work_items.clear();
+                    entry.state = JobState::Failed;
                     return Ok(());
                 }
 
@@ -300,36 +463,51 @@ impl JobScheduler {
                         initial.saturating_mul(multiplier)
                     }
                 };
-                let initial = entry.config.backoff.initial_secs;
-                let _ = initial;
-                let backoff_secs = backoff_secs.min(entry.config.backoff.max_secs);
-                entry.next_eligible = Some(now + backoff_secs);
+                let backoff_secs = backoff_secs.min(entry.config.backoff.max_secs).max(1);
+                entry.next_eligible = Some(now.saturating_add(backoff_secs));
             } else {
                 entry.failure_count = 0;
 
                 if let Some(schedule) = &entry.config.schedule {
                     if let Some(periodic) = schedule.periodic_secs {
                         entry.state = JobState::Pending;
-                        let flex = schedule.flex_secs.unwrap_or(periodic).min(periodic);
+                        let flex = schedule.flex_secs.unwrap_or(0).min(periodic);
                         // Next eligible is period minus flex window
-                        entry.next_eligible = Some(now + periodic - flex);
-                        // Also reset scheduled_at so override_deadline works on the new period
-                        entry.scheduled_at = now;
+                        entry.next_eligible = Some(now.saturating_add((periodic - flex).max(1)));
                     }
                 }
             }
 
             // If we are completed (not rescheduled), mark work items as complete
             if !reschedule {
-                if entry.config.save_result && entry.config.persisted {
+                if entry.config.persisted {
                     let job_dir = self.jobs_dir.join(name);
-                    for item in &entry.work_items {
-                        let _ = item.complete(&job_dir, result.clone()).await;
+                    for item in &entry.work_items[..entry.delivered] {
+                        if entry.config.save_result {
+                            item.complete(&job_dir, result.clone()).await?;
+                        } else {
+                            tokio::fs::remove_file(
+                                job_dir.join("work").join(format!("{}.toml", item.id)),
+                            )
+                            .await?;
+                        }
                     }
                 }
-                entry.work_items.clear();
+                entry.work_items.drain(..entry.delivered);
+                entry.delivered = 0;
+                if entry.state == JobState::Completed
+                    && entry
+                        .config
+                        .constraints
+                        .as_ref()
+                        .is_some_and(|c| !c.triggers.is_empty())
+                {
+                    entry.state = JobState::Pending;
+                }
             }
 
+            Ok(())
+        } else if id.is_some() {
             Ok(())
         } else {
             anyhow::bail!("Job not found")

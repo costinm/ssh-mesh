@@ -500,3 +500,68 @@ pub struct MeshInitHandlerRequest {
 /// Register, unregister, or list kernel and service event handlers
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitHandlerResponse;
+
+/// Register a periodic or event-triggered job
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitScheduleJobRequest {
+    /// API field `config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+/// Register a periodic or event-triggered job
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitScheduleJobResponse;
+
+/// Remove a job submitted by this UID
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitCancelJobRequest {
+    /// API field `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Remove a job submitted by this UID
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitCancelJobResponse;
+
+/// List this UID's jobs
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitListJobsRequest;
+
+/// List this UID's jobs
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitListJobsResponse;
+
+/// Queue an item for the next eligible run
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitEnqueueWorkRequest {
+    /// API field `job_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    /// API field `work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<serde_json::Value>,
+}
+
+/// Queue an item for the next eligible run
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitEnqueueWorkResponse;
+
+/// Report results for the submitting UID's running job
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitJobFinishedRequest {
+    /// API field `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// API field `reschedule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reschedule: Option<bool>,
+    /// API field `result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+}
+
+/// Report results for the submitting UID's running job
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MeshInitJobFinishedResponse;

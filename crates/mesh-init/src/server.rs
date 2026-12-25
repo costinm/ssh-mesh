@@ -211,9 +211,6 @@ impl ControlServer {
                         continue;
                     }
                 };
-                if crate::compartment::blocked_peer(peer_uid) {
-                    continue;
-                }
                 let permit = match seqpacket_slots.clone().acquire_owned().await {
                     Ok(permit) => permit,
                     Err(_) => break,
@@ -272,9 +269,6 @@ impl ControlServer {
 
             let peer_uid = peer_cred.uid();
             let peer_gid = peer_cred.gid();
-            if crate::compartment::blocked_peer(peer_uid) {
-                continue;
-            }
 
             // Admit the connection so request-level policy can distinguish the
             // safe `reload` operation from privileged lifecycle/observer calls.
@@ -322,6 +316,9 @@ async fn handle_seqpacket_connection(
             .clone()
             .context("tagged-CBOR request missing id")?;
         if let Some(method) = common_method_from_tagged(&record) {
+            if crate::compartment::blocked_peer(peer_uid) {
+                anyhow::bail!("compartment peers may only manage their own jobs");
+            }
             if !fds.is_empty() {
                 stream
                     .send_cbor_record(
@@ -365,6 +362,7 @@ async fn handle_seqpacket_connection(
                 continue;
             }
         };
+        check_job_peer(&request, peer_uid)?;
         let response = match request {
             ControlRequest::Core(Request::Shutdown) => {
                 if !fds.is_empty() {
@@ -452,6 +450,9 @@ async fn handle_connection(
         }
 
         let (format, parsed_result) = parse_jsonrpc_control_line(trimmed);
+        if let Ok(request) = &parsed_result {
+            check_job_peer(request, peer_uid)?;
+        }
 
         let response = match parsed_result {
             Ok(ControlRequest::Core(request)) => {
@@ -537,6 +538,26 @@ enum ControlRequest {
         method: String,
         params: serde_json::Map<String, serde_json::Value>,
     },
+}
+
+fn check_job_peer(request: &ControlRequest, uid: u32) -> Result<()> {
+    if crate::compartment::blocked_peer(uid) && !is_job_request(request) {
+        anyhow::bail!("compartment peers may only manage their own jobs");
+    }
+    Ok(())
+}
+
+fn is_job_request(request: &ControlRequest) -> bool {
+    matches!(
+        request,
+        ControlRequest::Core(
+            Request::ScheduleJob { .. }
+                | Request::CancelJob { .. }
+                | Request::ListJobs
+                | Request::EnqueueWork { .. }
+                | Request::JobFinished { .. }
+        )
+    )
 }
 
 fn is_common_method_name(method: &str) -> bool {
@@ -1039,6 +1060,34 @@ mod tests {
                 ..
             }) if name == "device.event" && data["devname"] == "ttyUSB0"
         ));
+    }
+
+    #[test]
+    fn compartment_job_allowlist_accepts_only_job_methods() {
+        for (tag, field) in [
+            (30, Some(json!({"name":"probe","argv":["/bin/true"]}))),
+            (31, Some(json!("probe"))),
+            (32, None),
+        ] {
+            let request = decode_tagged_request(&TaggedRecord {
+                component: NameOrTag::Tag(3),
+                method: NameOrTag::Tag(tag),
+                env: field.into_iter().map(|v| (NameOrTag::Tag(1), v)).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(is_job_request(&request));
+        }
+        for request in [
+            ControlRequest::Core(Request::Shutdown),
+            ControlRequest::Core(Request::Status { name: None }),
+            ControlRequest::Common {
+                method: "mesh.lifecycle".into(),
+                params: Default::default(),
+            },
+        ] {
+            assert!(!is_job_request(&request));
+        }
     }
 
     #[tokio::test]

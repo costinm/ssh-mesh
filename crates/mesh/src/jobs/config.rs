@@ -16,6 +16,7 @@ pub struct WorkItem {
     pub id: String,
     #[serde(default)]
     pub data: HashMap<String, String>,
+    #[serde(default)]
     pub enqueued_at: String, // RFC3339
     #[serde(default)]
     pub delivery_count: u32,
@@ -95,6 +96,7 @@ impl JobConfig {
             environment: self.env.clone(),
             network: self.network.clone(),
             schedule: self.schedule.clone(),
+            job_owner: self.job_owner.clone(),
             constraints: self.constraints.clone(),
             backoff: self.backoff.clone(),
             persisted: self.persisted,
@@ -122,9 +124,13 @@ impl JobConfig {
 
         let content = toml::to_string_pretty(&file)?;
         let path = dir.join(format!("{}.toml", self.name));
-        fs::write(&path, content)
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, content)
             .await
-            .context("Failed to write JobConfig")
+            .context("Failed to write JobConfig")?;
+        fs::rename(tmp, path)
+            .await
+            .context("Failed to install JobConfig")
     }
 }
 
@@ -179,7 +185,9 @@ impl WorkItem {
         while let Some(entry) = entries.next_entry().await? {
             if entry.path().extension().and_then(|s| s.to_str()) == Some("toml") {
                 let content = fs::read_to_string(entry.path()).await?;
-                if let Ok(item) = toml::from_str::<WorkItem>(&content) {
+                if let Ok(item) = toml::from_str::<WorkItem>(&content)
+                    && validate_service_name(&item.id).is_ok()
+                {
                     items.push(item);
                 }
             }
@@ -188,6 +196,7 @@ impl WorkItem {
     }
 
     pub async fn save(&self, job_dir: &Path) -> Result<()> {
+        validate_service_name(&self.id).map_err(anyhow::Error::msg)?;
         let work_dir = job_dir.join("work");
         fs::create_dir_all(&work_dir).await?;
         let content = toml::to_string_pretty(self)?;

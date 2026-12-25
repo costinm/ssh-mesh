@@ -332,24 +332,6 @@ async fn run(
         // start regular services/activation listeners, resource manager, child reaper.
         daemon.start_background_tasks().await?;
 
-        // Start job scheduler
-        let jobs_dir = mesh::paths::AppPaths::for_app("admin")
-            .etc
-            .join("mesh-init/jobs")
-            .to_string_lossy()
-            .into_owned();
-        let executor =
-            std::sync::Arc::new(mesh::jobs::executor::MeshInitExecutor::new(socket_path));
-        let scheduler =
-            std::sync::Arc::new(mesh::jobs::scheduler::JobScheduler::new(jobs_dir, executor));
-
-        let sched_clone = scheduler.clone();
-        tokio::spawn(async move {
-            if let Err(e) = sched_clone.check_jobs().await {
-                tracing::error!(error = %e, "jobscheduler_failed_checking_jobs");
-            }
-        });
-
         // Daemon mode: the control server runs in the foreground until a
         // control-plane shutdown or a service-manager termination signal.
         let server = mesh_init::server::ControlServer::new(

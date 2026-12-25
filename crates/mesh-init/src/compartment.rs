@@ -44,6 +44,10 @@ fn validate(profile: &str, argv: &[String], peer: u32, allowed: &[Option<u32>]) 
         peer != 0 && peer != u32::MAX && !IDS.contains(&peer) && allowed.contains(&Some(peer)),
         "unauthorized compartment peer"
     );
+    validate_command(profile, argv)
+}
+
+pub(crate) fn validate_command(profile: &str, argv: &[String]) -> Result<()> {
     ensure!(
         profile.len() <= 100
             && profile
@@ -66,7 +70,7 @@ fn validate(profile: &str, argv: &[String], peer: u32, allowed: &[Option<u32>]) 
 pub(crate) async fn start(
     daemon: &Daemon,
     profile: &str,
-    mut argv: Vec<String>,
+    argv: Vec<String>,
     fd: OwnedFd,
     peer: u32,
 ) -> Response {
@@ -80,8 +84,13 @@ pub(crate) async fn start(
         Ok(stream) => stream,
         Err(error) => return error,
     };
-    let config = AppConfig {
-        name: format!("compartment-{profile}"),
+    let config = detached_config(format!("compartment-{profile}"), argv);
+    start_instance(daemon, config, Some(profile), Some(stream), peer, None).await
+}
+
+pub(crate) fn detached_config(name: String, mut argv: Vec<String>) -> AppConfig {
+    AppConfig {
+        name,
         command: argv.remove(0),
         args: argv,
         activation_mode: ServiceActivationMode::Managed,
@@ -91,8 +100,7 @@ pub(crate) async fn start(
         capability_bounding_set: Some(vec![]),
         umask: Some(0o077),
         ..Default::default()
-    };
-    start_instance(daemon, config, Some(profile), stream, peer).await
+    }
 }
 
 fn collect_home_ids(path: &Path, used: &mut HashSet<u32>) -> Result<()> {
@@ -108,6 +116,27 @@ fn collect_home_ids(path: &Path, used: &mut HashSet<u32>) -> Result<()> {
     Ok(())
 }
 
+fn state_dir() -> PathBuf {
+    std::env::var_os("MESH_INIT_COMPARTMENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/var/lib/mesh-compartments".into())
+}
+
+pub(crate) fn own_profile(uid: u32) -> Result<String> {
+    ensure!(IDS.contains(&uid), "not an application UID");
+    let base = state_dir();
+    trusted(&base, 0)?;
+    let prefix = format!("{uid}-");
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if let Some(profile) = entry.file_name().to_string_lossy().strip_prefix(&prefix) {
+            trusted(&entry.path(), 0)?;
+            return Ok(profile.to_owned());
+        }
+    }
+    anyhow::bail!("no compartment for peer UID")
+}
+
 // Hooks must see the final UID and HOME, but a refusal must leave no mapping.
 pub(crate) fn prepare(
     daemon: &Daemon,
@@ -115,9 +144,7 @@ pub(crate) fn prepare(
     slot: &str,
     config: &mut AppConfig,
 ) -> Result<()> {
-    let base = std::env::var_os("MESH_INIT_COMPARTMENT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/var/lib/mesh-compartments".into());
+    let base = state_dir();
     ensure!(
         base.is_absolute() && base.file_name().is_some(),
         "invalid state path"

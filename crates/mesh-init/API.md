@@ -445,3 +445,80 @@ list only handlers targeting services owned by their UID.
 - `register`: returns `registered` (`true`), `name`, `event`, `do`, and
   `service`.
 - `unregister`: returns `unregistered` (`bool`) and `name`.
+
+## 30. `schedule_job` — Register a periodic or event-triggered job
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `config` | `object` | `name`, `schedule.periodic_secs` or `constraints.triggers`, and either `service` or literal `argv` with optional `compartment`. |
+
+Optional fields: `schedule.minimum_latency_secs`, `schedule.flex_secs`,
+`schedule.override_deadline_secs`, `constraints`, `backoff`, `persisted`,
+`save_result`. Trigger names match `event` requests. Use `event` with
+`name=job.event` and a tagged `SystemEvent` in `data` to update constraints.
+
+Names are unique among the submitting UID's jobs. Commands require
+an absolute executable and run as the caller. A compartment peer stays in
+its profile; system can select an application profile. Service jobs accept
+no overrides. Callers can start their own units, system can also start app
+units (10000–19999), admin can start root units, and root can start any
+unit. Root jobs require a configured service. See [examples](USAGE.md#jobs).
+
+### Response (JSON object; untagged)
+
+`scheduled: true` and `name` acknowledge admission only. Invalid targets,
+duplicate names, denied identities and full queues return errors. No push.
+
+## 31. `cancel_job` — Remove a job submitted by this UID
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `name` | `string` | Job name in the caller's queue. |
+
+### Response (JSON object; untagged)
+
+`cancelled` is false if absent. Already dispatched processes continue.
+
+## 32. `list_jobs` — List this UID's jobs
+
+### Request
+
+No fields.
+
+### Response (JSON object; untagged)
+
+`jobs` contains `name`, `state`, `work_count`, `failures` and `next_eligible`
+(Unix seconds or null). No push.
+
+## 33. `enqueue_work` — Queue an item for the next eligible run
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `job_name` | `string` | Job submitted by this UID. |
+| 2 | `work` | `object` | Unique `id` and optional string map `data`. |
+
+### Response (JSON object; untagged)
+
+`queued: true`. The child receives `MESH_JOB_WORK_ITEMS` (IDs) and
+`MESH_JOB_WORK_JSON` (items). Failed runs retain their work.
+
+## 34. `job_finished` — Report results for the submitting UID's running job
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `name` | `string` | Job name. |
+| 2 | `reschedule` | `bool` | Request a retry with backoff. |
+| 3 | `result` | `object` | Optional string map `data` and byte array `blob`. |
+
+### Response (JSON object; untagged)
+
+`reported: true`. Only one report per run. Exit completes the run even
+without a report; nonzero exit requests a retry.

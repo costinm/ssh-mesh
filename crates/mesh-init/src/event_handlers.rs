@@ -603,6 +603,9 @@ pub(crate) fn spawn_event_handler_dispatcher(daemon: Arc<Daemon>) {
                         Ok(ev) => {
                             let fields = ev.to_hook_fields();
                             dispatch_event(&daemon, "net.event", &fields);
+                            daemon.dispatch_jobs(mesh::jobs::event::SystemEvent::CustomCondition {
+                                key: "net.event".into(), value: true,
+                            }).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!(skipped = n, "event_handler_net_rx_lagged");
@@ -615,6 +618,9 @@ pub(crate) fn spawn_event_handler_dispatcher(daemon: Arc<Daemon>) {
                         Ok(ev) => {
                             let fields = ev.to_hook_fields();
                             dispatch_event(&daemon, "device.event", &fields);
+                            daemon.dispatch_jobs(mesh::jobs::event::SystemEvent::CustomCondition {
+                                key: "device.event".into(), value: true,
+                            }).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!(skipped = n, "event_handler_device_rx_lagged");
