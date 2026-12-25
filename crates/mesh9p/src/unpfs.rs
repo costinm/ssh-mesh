@@ -10,14 +10,12 @@ use {
     std::{
         collections::{BTreeMap, BTreeSet},
         hash::{Hash, Hasher},
-        io::SeekFrom,
-        os::unix::{fs::PermissionsExt, io::FromRawFd},
+        os::unix::{fs::{FileExt, PermissionsExt}, io::FromRawFd},
         path::{Component, Path, PathBuf},
         sync::Arc,
     },
     tokio::{
         fs,
-        io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
         sync::{Mutex, RwLock},
     },
     tokio_stream::{StreamExt, wrappers::ReadDirStream},
@@ -43,7 +41,7 @@ const UNIX_FLAGS: u32 = (O_WRONLY | O_RDONLY | O_RDWR | O_CREAT | O_TRUNC) as u3
 
 pub struct UnpfsFid {
     vpath: RwLock<PathBuf>,
-    file: Mutex<Option<fs::File>>,
+    file: Mutex<Option<std::fs::File>>,
     /// Sorted directory entries cached after the first Treaddir, so paging
     /// large directories does not re-read and re-stat them on every call.
     /// The fid's vpath never changes after creation, so the cache stays
@@ -557,9 +555,7 @@ impl Filesystem for Unpfs {
 
             {
                 let mut file = fid.aux.file.lock().await;
-                *file = Some(fs::File::from_std(unsafe {
-                    std::fs::File::from_raw_fd(fd)
-                }));
+                *file = Some(unsafe { std::fs::File::from_raw_fd(fd) });
             }
         }
 
@@ -598,9 +594,7 @@ impl Filesystem for Unpfs {
         }
         {
             let mut file = fid.aux.file.lock().await;
-            *file = Some(fs::File::from_std(unsafe {
-                std::fs::File::from_raw_fd(fd)
-            }));
+            *file = Some(unsafe { std::fs::File::from_raw_fd(fd) });
         }
 
         Ok(Fcall::Rlcreate { qid, iounit: 0 })
@@ -608,12 +602,10 @@ impl Filesystem for Unpfs {
 
     async fn rread(&self, fid: &Fid<Self::Fid>, offset: u64, count: u32) -> Result<Fcall> {
         let buf = {
-            let mut file = fid.aux.file.lock().await;
-            let file = file.as_mut().ok_or_else(|| INVALID_FID!())?;
-            file.seek(SeekFrom::Start(offset)).await?;
-
+            let file = fid.aux.file.lock().await;
+            let file = file.as_ref().ok_or_else(|| INVALID_FID!())?;
             let mut buf = create_buffer(count as usize);
-            let bytes = file.read(&mut buf[..]).await?;
+            let bytes = file.read_at(&mut buf[..], offset)?;
             buf.truncate(bytes);
             buf
         };
@@ -621,12 +613,28 @@ impl Filesystem for Unpfs {
         Ok(Fcall::Rread { data: Data(buf) })
     }
 
+    async fn rread_pooled(
+        &self,
+        fid: &Fid<Self::Fid>,
+        offset: u64,
+        count: u32,
+        tag: u16,
+        pool: &cfs_9p::BufPool,
+    ) -> Result<Option<cfs_9p::PooledBuf>> {
+        let file = fid.aux.file.lock().await;
+        let file = file.as_ref().ok_or_else(|| INVALID_FID!())?;
+        let frame = cfs_9p::proto::enc_rread_with(pool, tag, count as usize, |dst| {
+            file.read_at(dst, offset)
+        })
+        .map_err(|e| io_err!(Other, e.to_string()))?;
+        Ok(Some(frame))
+    }
+
     async fn rwrite(&self, fid: &Fid<Self::Fid>, offset: u64, data: &Data) -> Result<Fcall> {
         let count = {
-            let mut file = fid.aux.file.lock().await;
-            let file = file.as_mut().ok_or_else(|| INVALID_FID!())?;
-            file.seek(SeekFrom::Start(offset)).await?;
-            file.write(&data.0).await? as u32
+            let file = fid.aux.file.lock().await;
+            let file = file.as_ref().ok_or_else(|| INVALID_FID!())?;
+            file.write_at(&data.0, offset)? as u32
         };
 
         Ok(Fcall::Rwrite { count })
@@ -709,11 +717,8 @@ impl Filesystem for Unpfs {
 
     async fn rfsync(&self, fid: &Fid<Self::Fid>) -> Result<Fcall> {
         {
-            let mut file = fid.aux.file.lock().await;
-            file.as_mut()
-                .ok_or_else(|| INVALID_FID!())?
-                .sync_all()
-                .await?;
+            let file = fid.aux.file.lock().await;
+            file.as_ref().ok_or_else(|| INVALID_FID!())?.sync_all()?;
         }
 
         Ok(Fcall::Rfsync)

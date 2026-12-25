@@ -1,0 +1,29 @@
+[package]
+name = "cfs-mesh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Async fval/frpc encoding of 9P-shaped CAS primitives over TCP or SSH stdio"
+license = "MIT"
+
+[lib]
+name = "cfs_mesh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cfs-mesh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+cfs-cas = { workspace = true, features = ["index"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+frpc = { workspace = true, features = ["alloc"] }
+fval = { workspace = true, features = ["alloc"] }
+fs-verity = { workspace = true, features = ["merkle"] }
+hex = "0.4"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+composefs = { workspace = true }
+tempfile = "3"

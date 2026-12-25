@@ -8,6 +8,10 @@ exclude = [
 resolver = "2"
 
 [workspace.dependencies]
+cfs-9p = { git = "https://github.com/costinm/nix-composefs" }
+cfs-cas = { git = "https://github.com/costinm/nix-composefs", default-features = false }
+composefs = { git = "https://github.com/costinm/nix-composefs", default-features = false }
+fs-verity = { git = "https://github.com/costinm/nix-composefs", default-features = false }
 fval = { git = "https://github.com/costinm/fval", default-features = false }
 frpc = { git = "https://github.com/costinm/fval", default-features = false }
 fval-schema = { git = "https://github.com/costinm/fval" }

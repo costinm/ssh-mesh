@@ -32,10 +32,8 @@ bitflags = "1.3"
 enum_primitive = "*"
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec"] }
 tokio-stream = { version = "0.1", features = ["fs"] }
-bytes = "1"
-futures-util = { version = "0.3", features = ["sink"] }
 filetime = "0.2"
 clap = { version = "4.5", features = ["derive"] }
+cfs-9p = { workspace = true }
 mesh = { version = "0.1.0", path = "../mesh" }
