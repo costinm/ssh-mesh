@@ -165,6 +165,13 @@ fn print_local_help(destination: &str, command: Option<&str>) -> Result<()> {
         }
         return Ok(());
     }
+    let width = tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .map(str::len)
+        .max()
+        .unwrap_or(20)
+        .clamp(20, 32);
     let mut stdout = std::io::stdout().lock();
     for tool in tools {
         let Some(name) = tool.get("name").and_then(Value::as_str) else {
@@ -177,7 +184,7 @@ fn print_local_help(destination: &str, command: Option<&str>) -> Result<()> {
             .lines()
             .next()
             .unwrap_or_default();
-        if let Err(error) = writeln!(stdout, "{name:<20} {summary}") {
+        if let Err(error) = writeln!(stdout, "{name:<width$} {summary}") {
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 return Ok(());
             }
