@@ -1332,45 +1332,27 @@ impl SshHandler {
 
         let os_str = OsStr::from_bytes(&path_bytes);
         let path = Path::new(os_str);
+        let caller = crate::router::Caller {
+            identity: self
+                .cert_user
+                .clone()
+                .or_else(|| (!self.user.is_empty()).then(|| self.user.clone())),
+            ingress: crate::router::Ingress::Ssh,
+            local: self.trusted_transport,
+        };
 
-        match UnixStream::connect(path).await {
+        match crate::router::open_uds_stream(path, &caller).await {
             Ok(stream) => {
                 trace!("Successfully connected to UDS {}", socket_path_str);
                 reply.accept().await;
-
-                // Set up bidirectional data forwarding
-                let (uds_reader, uds_writer) = stream.into_split();
-
-                // Store the writer for SSH to UDS forwarding
-                let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-                {
-                    let mut writers = channel_writers.lock().await;
-                    writers.insert(channel_id, tx);
-                }
-
-                // Spawn task to forward data from UDS -> SSH channel
-                let session_handle_clone = session_handle.clone();
-                let channel_writers_clone = channel_writers.clone();
-                tokio::spawn(async move {
-                    crate::utils::pipe_read_to_ssh(
-                        uds_reader,
-                        session_handle_clone,
-                        channel_id,
-                        "UDS to SSH",
-                    )
-                    .await;
-                    let mut writers = channel_writers_clone.lock().await;
-                    writers.remove(&channel_id);
-                });
-
-                // Spawn task to forward data from SSH channel -> UDS
-                let channel_writers_clone2 = channel_writers.clone();
-                tokio::spawn(async move {
-                    crate::utils::pipe_rx_to_write(rx, uds_writer, "SSH to UDS").await;
-                    let mut writers = channel_writers_clone2.lock().await;
-                    writers.remove(&channel_id);
-                });
-
+                Self::bridge_stream_to_channel(
+                    stream,
+                    channel_id,
+                    channel_writers,
+                    session_handle,
+                    format!("UDS {socket_path_str}"),
+                )
+                .await;
                 info!("UDS forwarding established for {}", socket_path_str);
                 Ok(())
             }

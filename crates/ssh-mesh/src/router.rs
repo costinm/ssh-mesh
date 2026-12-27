@@ -947,6 +947,81 @@ impl TaggedRecordHandler for SeqpacketForwardHandler {
     }
 }
 
+/// Forwards each record on a tagged stream session over an already-connected
+/// `SOCK_SEQPACKET` FVal4 socket, stamping the authenticated caller identity.
+struct ConnectedSeqpacketHandler {
+    conn: mesh::seqpacket::UnixSeqpacket,
+    peer: mesh::auth::PeerIdentity,
+}
+
+#[async_trait::async_trait]
+impl TaggedRecordHandler for ConnectedSeqpacketHandler {
+    async fn handle_record(
+        &self,
+        mut record: mesh::tagged::TaggedRecord,
+    ) -> Result<Option<mesh::tagged::TaggedRecord>> {
+        record.from = Some(self.peer.clone());
+        let one_way = matches!(record.kind()?, mesh::tagged::RecordKind::Message);
+        self.conn.send_fval_record(&record, &[]).await?;
+        if one_way {
+            return Ok(None);
+        }
+        let Some((reply, fds)) = self.conn.recv_fval_record().await? else {
+            bail!("seqpacket endpoint closed without a response");
+        };
+        anyhow::ensure!(
+            fds.is_empty(),
+            "unexpected file descriptors in FVal4 seqpacket reply"
+        );
+        Ok(Some(reply))
+    }
+
+    async fn forward_record(
+        &self,
+        record: mesh::tagged::TaggedRecord,
+    ) -> Result<Option<mesh::tagged::TaggedRecord>> {
+        self.handle_record(record).await
+    }
+}
+
+async fn open_seqpacket_bridge(
+    path: &std::path::Path,
+    caller: &Caller,
+) -> Result<Box<dyn MeshStream>> {
+    let conn = mesh::seqpacket::UnixSeqpacket::connect(path).await?;
+    let peer_identity = caller_peer_identity(caller);
+    let (peer, mut server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let handler = ConnectedSeqpacketHandler {
+            conn,
+            peer: peer_identity,
+        };
+        if let Err(err) = mesh::wire::serve_tagged_session(&mut server, &handler, None).await {
+            log::debug!("seqpacket UDS bridge ended: {err:#}");
+        }
+    });
+    Ok(Box::new(peer))
+}
+
+/// Open a local Unix socket as a bidirectional [`MeshStream`], bridging
+/// `SOCK_SEQPACKET` targets (`.fval` suffix or `EPROTOTYPE` from stream connect)
+/// through [`mesh::wire::serve_tagged_session`] into FVal4 seqpacket exchanges.
+pub async fn open_uds_stream(
+    path: &std::path::Path,
+    caller: &Caller,
+) -> Result<Box<dyn MeshStream>> {
+    if path.extension().and_then(|e| e.to_str()) == Some("fval") {
+        return open_seqpacket_bridge(path, caller).await;
+    }
+    match tokio::net::UnixStream::connect(path).await {
+        Ok(stream) => Ok(Box::new(stream)),
+        Err(err) if err.raw_os_error() == Some(libc::EPROTOTYPE) => {
+            open_seqpacket_bridge(path, caller).await
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Finds components: services registered in [`MeshServiceRegistry`], else
 /// the component's mesh socket path by convention ([`mesh::paths::AppPaths`]).
 pub struct ConventionLocator {
@@ -1975,5 +2050,135 @@ mod tests {
         task.await.unwrap().unwrap();
 
         seq_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_uds_stream_handles_stream_and_seqpacket_targets() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let test_caller = Caller {
+            identity: Some("alice@example.com".into()),
+            ingress: Ingress::Ssh,
+            local: false,
+        };
+
+        // 1. Plain SOCK_STREAM target echoes raw bytes directly.
+        let stream_path = dir.path().join("echo.sock");
+        let stream_listener = tokio::net::UnixListener::bind(&stream_path).unwrap();
+        let stream_task = tokio::spawn(async move {
+            let (mut conn, _) = stream_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4];
+            conn.read_exact(&mut buf).await.unwrap();
+            conn.write_all(&buf).await.unwrap();
+        });
+        let mut s = open_uds_stream(&stream_path, &test_caller).await.unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut buf = [0_u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(s);
+        stream_task.await.unwrap();
+
+        // 2. `.fval` SOCK_SEQPACKET target bridges CBOR, JSON-RPC, and text and stamps `from`.
+        let fval_path = dir.path().join("svc.sock.fval");
+        let fval_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&fval_path).unwrap();
+        let fval_task = tokio::spawn(async move {
+            let conn = fval_listener.accept().await.unwrap();
+            for _ in 0..3 {
+                let (req, fds) = conn.recv_fval_record().await.unwrap().unwrap();
+                assert!(fds.is_empty());
+                assert_eq!(
+                    req.from.as_ref().and_then(|p| p.email.as_deref()),
+                    Some("alice@example.com")
+                );
+                let reply = mesh::wire::response_ok(
+                    req.id.unwrap(),
+                    serde_json::json!({"method": req.method.text()}),
+                );
+                conn.send_fval_record(&reply, &[]).await.unwrap();
+            }
+        });
+        let mut bridged = open_uds_stream(&fval_path, &test_caller).await.unwrap();
+        write_cbor_record(
+            &mut bridged,
+            &TaggedRecord {
+                component: NameOrTag::Name("svc".into()),
+                method: NameOrTag::Name("cbor".into()),
+                id: Some(serde_json::json!(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cbor_reply = read_cbor_record(&mut bridged).await.unwrap().unwrap();
+        assert_eq!(cbor_reply.result, Some(serde_json::json!({"method": "cbor"})));
+        drop(bridged);
+        // Separate JSON-RPC and text connections to cover all three codecs.
+        let fval_path2 = dir.path().join("svc-alt.sock");
+        let alt_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&fval_path2).unwrap();
+        let alt_task = tokio::spawn(async move {
+            let conn = alt_listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+                assert_eq!(
+                    req.from.as_ref().and_then(|p| p.email.as_deref()),
+                    Some("alice@example.com")
+                );
+                let reply = mesh::wire::response_ok(
+                    req.id.unwrap(),
+                    serde_json::json!({"method": req.method.text()}),
+                );
+                conn.send_fval_record(&reply, &[]).await.unwrap();
+            }
+        });
+        let _ = fval_task.abort();
+        // 3. Non-`.fval` SOCK_SEQPACKET socket falls back via EPROTOTYPE.
+        let mut j = open_uds_stream(&fval_path2, &test_caller).await.unwrap();
+        j.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"svc.json\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut j)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["result"]["method"], "json");
+        drop(j);
+
+        // Text on `.fval`
+        let fval_text_path = dir.path().join("svc-text.sock.fval");
+        let text_listener =
+            mesh::seqpacket::bind_seqpacket_replacing_stale(&fval_text_path).unwrap();
+        let text_task = tokio::spawn(async move {
+            let conn = text_listener.accept().await.unwrap();
+            let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+            assert_eq!(
+                req.from.as_ref().and_then(|p| p.email.as_deref()),
+                Some("alice@example.com")
+            );
+            let reply = mesh::wire::response_ok(
+                req.id.unwrap(),
+                serde_json::json!({"method": req.method.text()}),
+            );
+            conn.send_fval_record(&reply, &[]).await.unwrap();
+        });
+        let mut t = open_uds_stream(&fval_text_path, &test_caller).await.unwrap();
+        t.write_all(b"svc.txt id=3\n").await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut t)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        assert!(line.starts_with("response "), "{line}");
+        assert!(line.contains("method=txt"), "{line}");
+        drop(t);
+        text_task.await.unwrap();
+        let _ = alt_task.abort();
+
+        // 4. Missing socket returns Err immediately.
+        let missing = dir.path().join("does-not-exist.sock.fval");
+        assert!(open_uds_stream(&missing, &test_caller).await.is_err());
     }
 }

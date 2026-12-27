@@ -517,7 +517,7 @@
               && (!node.port || c.port === node.port)
               && (!node.user || c.user === node.user)
             );
-            const route = `ssh://${node.name}//run/mesh/ssh-mesh/mesh.sock`;
+            const route = `ssh://${node.name}//run/mesh/ssh-mesh/mesh.sock.fval`;
             const label = `SSH · ${nodeName(node)}${node.ssh_session ? ' · session open' : ''}`;
             const opt = new Option(label, route, false, route === target);
             if (node.inferred_fqdn) opt.dataset.inferred = node.inferred_fqdn;
@@ -871,7 +871,7 @@
       const raw = targetInput.value.trim() || targetSelect.value;
       const needle = raw.replace(/^ssh:\/\//, '').replace(/\.$/, '').toLowerCase();
       const matches = [...targetSelect.options].filter(opt =>
-        opt.value.toLowerCase() === `ssh://${needle}//run/mesh/ssh-mesh/mesh.sock`
+        opt.value.toLowerCase() === `ssh://${needle}//run/mesh/ssh-mesh/mesh.sock.fval`
         || opt.value.toLowerCase() === `ssh://${needle}`
         || (opt.dataset.inferred && opt.dataset.inferred.toLowerCase() === needle)
       );
@@ -879,7 +879,7 @@
         setStatus('Ambiguous host. Use a unique SSH alias.', true);
         return;
       }
-      const normalized = matches[0]?.value || (/^ssh:\/\/[^/:]+$/.test(raw) ? `${raw}//run/mesh/ssh-mesh/mesh.sock` : raw);
+      const normalized = matches[0]?.value || (/^ssh:\/\/[^/:]+$/.test(raw) ? `${raw}//run/mesh/ssh-mesh/mesh.sock.fval` : raw);
       navigateTarget(normalized);
     };
 
