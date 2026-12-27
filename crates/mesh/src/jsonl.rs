@@ -572,11 +572,11 @@ fn path_is_under(path: &Path, base: &Path) -> bool {
     path.starts_with(base)
 }
 
-fn file_uri(path: &Path) -> String {
+pub fn file_uri(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy())
 }
 
-fn mime_for_path(path: &Path) -> String {
+pub fn mime_for_path(path: &Path) -> String {
     match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
         "json" => "application/json",
         "md" => "text/markdown",
@@ -592,7 +592,7 @@ fn mime_for_path(path: &Path) -> String {
     .to_string()
 }
 
-fn is_text_mime(mime_type: &str) -> bool {
+pub fn is_text_mime(mime_type: &str) -> bool {
     mime_type.starts_with("text/")
         || matches!(
             mime_type,
@@ -600,7 +600,7 @@ fn is_text_mime(mime_type: &str) -> bool {
         )
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

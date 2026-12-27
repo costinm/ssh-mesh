@@ -754,6 +754,28 @@ pub fn tools_to_api_json(component: &str, tools: &[Value]) -> Value {
     SchemaDoc::from_tools_json(component, &normalized).to_json_value()
 }
 
+/// Decode a bounded binary schema payload (`schema.fval` / `api.cbor`) into a
+/// tool descriptor array, skipping `$schema` inspection documents.
+pub fn tools_from_binary_schema(bytes: &[u8], path: &Path) -> Result<Vec<Value>> {
+    if bytes.len() > MAX_SCHEMA_FILE_BYTES {
+        bail!(
+            "schema file {} exceeds {} byte limit ({} bytes)",
+            path.display(),
+            MAX_SCHEMA_FILE_BYTES,
+            bytes.len()
+        );
+    }
+    if let Ok(doc) = decode_schema_doc_binary(bytes) {
+        return Ok(doc.to_tools_json());
+    }
+    let value = crate::cbor::decode_flat_value_bytes(bytes)
+        .with_context(|| format!("decode binary schema catalog {}", path.display()))?;
+    if value.get("$schema").is_some() {
+        return Ok(Vec::new());
+    }
+    extract_tools_array(&value, path)
+}
+
 /// Process-wide resolver used by compatibility helpers and gateway registries.
 pub fn service_catalog_resolver() -> &'static CatalogResolver {
     static RESOLVER: OnceLock<CatalogResolver> = OnceLock::new();

@@ -713,7 +713,7 @@ async fn handle_jsonl_stream(
         .await;
     }
 
-    let registry = ssh_mesh::mcp_proxy::service_registry();
+    let registry = mesh::registry::ServiceRegistry::new("ssh-mesh");
     let (read, mut write) = tokio::io::split(prefixed);
     let mut reader = tokio::io::BufReader::new(read);
     let mut line = String::new();
@@ -730,7 +730,7 @@ async fn handle_jsonl_stream(
         let manager = manager.clone();
         let (format, response) = mesh::jsonl::dispatch_request::<SshMeshJsonlRequest, _, _>(
             trimmed,
-            registry,
+            &registry,
             |request| handle_jsonl_request(manager.clone(), certificates.clone(), request),
         )
         .await;
@@ -1221,10 +1221,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_admin_serves_embedded_mesh_tools() {
+    async fn local_admin_serves_file_backed_mesh_tools_with_live_reload() {
+        struct ResDirGuard(Option<std::ffi::OsString>);
+        impl ResDirGuard {
+            fn set(path: &std::path::Path) -> Self {
+                let prev = std::env::var_os("MESH_RES_DIR");
+                unsafe {
+                    std::env::set_var("MESH_RES_DIR", path);
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for ResDirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => std::env::set_var("MESH_RES_DIR", prev),
+                        None => std::env::remove_var("MESH_RES_DIR"),
+                    }
+                }
+            }
+        }
+
         let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
             .await
             .unwrap();
+        let res_dir = tempfile::tempdir().unwrap();
+        let _res_guard = ResDirGuard::set(res_dir.path());
+        let src_tools =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
+        let dst_tools = res_dir.path().join("tools.json");
+        std::fs::copy(&src_tools, &dst_tools).unwrap();
         let manager = Arc::new(ssh_mesh::sshc::SshClientManager::new(
             setup.mesh_node.private_key().clone(),
             vec![],
@@ -1258,6 +1285,34 @@ mod tests {
         assert!(tools.contains(&"ssh-mesh.jsonl_call"), "{response}");
         assert!(tools.contains(&"ssh-mesh.certs/reload"), "{response}");
         assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{response}");
+
+        // Overwrite tools.json while the stream stays open and confirm immediate reload.
+        std::fs::write(
+            &dst_tools,
+            serde_json::json!([
+                {"name": "ssh-mesh.certs/reload"},
+                {"name": "ssh-mesh.live-test"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        client
+            .get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"mesh.tools\"}\n")
+            .await
+            .unwrap();
+        line.clear();
+        client.read_line(&mut line).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 9);
+        let updated = response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>();
+        assert!(updated.contains(&"ssh-mesh.live-test"), "{response}");
+
         drop(client);
         service.await.unwrap().unwrap();
     }

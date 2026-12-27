@@ -1,15 +1,8 @@
-use axum::{
-    Json, Router,
-    extract::{Path, Query},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::post,
-};
-use serde::Deserialize;
+use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::{AppState, handlers::Assets};
+use crate::AppState;
 
 type BridgeFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 type BridgeHandler = Arc<dyn Fn(String, String, Value) -> BridgeFuture + Send + Sync>;
@@ -38,23 +31,8 @@ async fn call_bridge(app: &str, method: &str, params: Value) -> Option<Result<Va
     Some(bridge(app.to_string(), method.to_string(), params).await)
 }
 
-#[derive(Debug, Deserialize)]
-struct ProxyQuery {
-    socket: Option<String>,
-    tools: Option<String>,
-}
-
-fn resolve_app_endpoint(
-    app: &str,
-    explicit: Option<&str>,
-) -> Result<mesh::rpc::RpcEndpoint, anyhow::Error> {
-    if let Some(socket) = explicit.filter(|s| !s.is_empty()) {
-        if socket.contains("://") {
-            return mesh::rpc::RpcEndpoint::detect_destination(socket, None);
-        }
-        return Ok(mesh::rpc::RpcEndpoint::detect_unix(socket));
-    }
-
+fn resolve_app_endpoint(app: &str) -> Result<mesh::rpc::RpcEndpoint, anyhow::Error> {
+    mesh::catalog::validate_component(app)?;
     let env_name = format!("{}_UDS", app.to_uppercase().replace('-', "_"));
     if let Ok(socket) = std::env::var(env_name) {
         return Ok(mesh::rpc::RpcEndpoint::detect_unix(&socket));
@@ -92,7 +70,8 @@ fn build_record(
     Ok(record)
 }
 
-pub(crate) async fn call_socket_rpc(
+#[cfg(test)]
+async fn call_socket_rpc(
     socket: &str,
     method: &str,
     params: Value,
@@ -114,11 +93,10 @@ pub(crate) async fn call_socket_rpc(
 
 async fn call_app_rpc(
     app: &str,
-    explicit_socket: Option<&str>,
     method: &str,
     params: Value,
 ) -> Result<Value, anyhow::Error> {
-    let endpoint = resolve_app_endpoint(app, explicit_socket)?;
+    let endpoint = resolve_app_endpoint(app)?;
     let resolved = mesh::catalog::service_catalog_resolver()
         .resolve(app)
         .transpose()?;
@@ -132,7 +110,6 @@ async fn call_app_rpc(
 
 async fn proxy_json_rpc(
     Path(app): Path<String>,
-    Query(query): Query<ProxyQuery>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     if payload.get("jsonrpc") != Some(&json!("2.0")) {
@@ -163,7 +140,7 @@ async fn proxy_json_rpc(
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
         };
     }
-    match call_app_rpc(&app, query.socket.as_deref(), method, params).await {
+    match call_app_rpc(&app, method, params).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -175,7 +152,6 @@ async fn proxy_json_rpc(
 
 async fn proxy_mcp(
     Path(app): Path<String>,
-    Query(query): Query<ProxyQuery>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let line = match serde_json::to_string(&payload) {
@@ -189,15 +165,8 @@ async fn proxy_mcp(
         }
     };
 
-    let mut registry = mesh::registry::ServiceRegistry::new(&app);
-    if let Some(tools_path) = query.tools.as_deref()
-        && let Some(asset) = Assets::get(tools_path.trim_start_matches('/'))
-        && let Ok(tools) = serde_json::from_slice::<Value>(&asset.data)
-    {
-        registry = registry.with_tools_json(tools);
-    }
+    let catalog = mesh_mcp::DynamicMcpCatalog::for_app(&app);
 
-    let explicit_socket = query.socket.clone();
     if payload
         .get("method")
         .and_then(Value::as_str)
@@ -247,7 +216,7 @@ async fn proxy_mcp(
                     .into_response(),
             };
         }
-        return match call_app_rpc(&app, explicit_socket.as_deref(), &name, arguments).await {
+        return match call_app_rpc(&app, &name, arguments).await {
             Ok(value) => (
                 StatusCode::OK,
                 Json(json!({
@@ -277,35 +246,10 @@ async fn proxy_mcp(
     }
 
     let (format, response) =
-        mesh_mcp::dispatch_request::<GenericMcpRequest, _, _>(&line, &registry, move |request| {
-            let app = app.clone();
-            let explicit_socket = explicit_socket.clone();
-            async move {
-                match request {
-                    GenericMcpRequest::JsonlCall {
-                        method_name,
-                        params,
-                    } => {
-                        let method_name = mesh::message::canonical_method_name(&method_name);
-                        if let Some(result) = call_bridge(&app, &method_name, params.clone()).await
-                        {
-                            return match result {
-                                Ok(value) => mesh::protocol::Response::ok_with_data(value),
-                                Err(e) => mesh::protocol::Response::err(e),
-                            };
-                        }
-                        match call_app_rpc(&app, explicit_socket.as_deref(), &method_name, params)
-                            .await
-                        {
-                            Ok(value) => mesh::protocol::Response::ok_with_data(value),
-                            Err(e) => mesh::protocol::Response::err(e.to_string()),
-                        }
-                    }
-                }
-            }
+        mesh_mcp::dispatch_request::<Value, _, _, _>(&line, &catalog, |_| async {
+            mesh::protocol::Response::err("unknown MCP method")
         })
         .await;
-
     let Some(response) = response else {
         return StatusCode::NO_CONTENT.into_response();
     };
@@ -320,17 +264,6 @@ async fn proxy_mcp(
         )
             .into_response(),
     }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "method")]
-enum GenericMcpRequest {
-    #[serde(rename = "jsonl_call")]
-    JsonlCall {
-        method_name: String,
-        #[serde(default)]
-        params: Value,
-    },
 }
 
 pub fn routes() -> Router<AppState> {
@@ -478,13 +411,9 @@ mod tests {
         let text_listener = tokio::net::UnixListener::bind(&text_path).unwrap();
         let text_server = tokio::spawn(async move {
             let (mut stream, _) = text_listener.accept().await.unwrap();
-            serve_line_session(
-                &mut stream,
-                &CustomPingTextHandler(json!({"ok": 4})),
-                None,
-            )
-            .await
-            .unwrap();
+            serve_line_session(&mut stream, &CustomPingTextHandler(json!({"ok": 4})), None)
+                .await
+                .unwrap();
         });
         let result = call_socket_rpc(
             text_path.to_str().unwrap(),

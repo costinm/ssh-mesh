@@ -277,7 +277,7 @@ impl MeshServiceRegistry {
     /// Returns whether a valid query parameter should be persisted as a
     /// cookie. Query parameters take precedence over a cookie so callers can
     /// rotate a local key without clearing browser state.
-    fn authorize(&self, query_key: Option<&str>, headers: &HeaderMap) -> Result<bool> {
+    pub(crate) fn authorize(&self, query_key: Option<&str>, headers: &HeaderMap) -> Result<bool> {
         let expected = self
             .api_key
             .read()
@@ -630,7 +630,7 @@ pub(crate) async fn dispatch(
     }
 }
 
-fn resolved_http_caller(
+pub(crate) fn resolved_http_caller(
     identity: Option<&crate::httpauth::Identity>,
     has_api_key: bool,
 ) -> mesh::auth::PeerIdentity {
@@ -1063,6 +1063,119 @@ fn lookup_service_for_method(
     bail!("unknown mesh service for JSON-RPC method {method:?}")
 }
 
+/// Dispatch a single JSON-RPC method call through the node's service registry.
+pub(crate) async fn dispatch_json_rpc_method(
+    state: &AppState,
+    caller: mesh::auth::PeerIdentity,
+    method: &str,
+    params: Value,
+    to: Option<&str>,
+    id: Option<Value>,
+) -> Result<Value> {
+    dispatch_json_rpc_inner(state, caller, method, params, to, id, None).await
+}
+
+async fn dispatch_json_rpc_inner(
+    state: &AppState,
+    caller: mesh::auth::PeerIdentity,
+    method: &str,
+    params: Value,
+    to: Option<&str>,
+    id: Option<Value>,
+    query: Option<&DeliveryQuery>,
+) -> Result<Value> {
+    let rpc_id = id.clone().unwrap_or(Value::Null);
+    let (service_name, service, method_name) =
+        lookup_service_for_method(state.mesh_services(), method.trim())?;
+    let resolved_catalog = state.mesh_services().catalog(&service)?;
+    let catalog = resolved_catalog.as_ref().map(|c| c.catalog.as_ref());
+    let (params_obj, positional) = match params {
+        Value::Object(map) => (Value::Object(map), Vec::new()),
+        Value::Null => (json!({}), Vec::new()),
+        Value::Array(arr) => (json!({}), arr),
+        other => bail!("JSON-RPC params must be an object, array, or null (got {other})"),
+    };
+    let mut record = if let Some(cat) = catalog {
+        let full = format!("{service_name}.{method_name}");
+        if cat.method(method).is_some() {
+            cat.record_from_value(method, &params_obj)?
+        } else if cat.method(&full).is_some() {
+            cat.record_from_value(&full, &params_obj)?
+        } else if cat.method(&method_name).is_some() {
+            cat.record_from_value(&method_name, &params_obj)?
+        } else {
+            mesh::tagged::record_from_value_translated(
+                &service_name,
+                &method_name,
+                &params_obj,
+                None,
+            )?
+        }
+    } else {
+        mesh::tagged::record_from_value_translated(
+            &service_name,
+            &method_name,
+            &params_obj,
+            None,
+        )?
+    };
+    if !positional.is_empty() {
+        record.params = positional;
+    }
+    if let Some(to) = to {
+        record.to = Some(Value::String(to.to_owned()));
+    }
+    let one_way = match query {
+        Some(q) => is_oneway(q, &record)? && id.is_none(),
+        None => false,
+    };
+    if !one_way {
+        if let Some(req_id) = id {
+            record.id = Some(req_id);
+        } else {
+            state.mesh_services().assign_request_id(&mut record);
+        }
+    }
+    record.from = Some(caller);
+    let response = dispatch(&service, record.clone()).await?;
+    if one_way {
+        return Ok(json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "accepted": true,
+                "completion": "local_submission",
+                "directed": record.to.is_some(),
+            }
+        }));
+    }
+    let response = response.ok_or_else(|| anyhow::anyhow!("request did not receive a response"))?;
+    let projected = match catalog {
+        Some(cat) => cat.to_jsonl_response(&record, &response),
+        None => to_json(&response, None),
+    };
+    if let Some(error) = projected.get("error") {
+        return Ok(json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {
+                "code": -32000,
+                "message": error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| error.to_string()),
+                "data": error,
+            }
+        }));
+    }
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": projected.get("result").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 async fn post_json_rpc(
     State(state): State<AppState>,
     Query(query): Query<DeliveryQuery>,
@@ -1104,92 +1217,15 @@ async fn post_json_rpc(
         }
     };
     let rpc_id = req.id.clone().unwrap_or(Value::Null);
-    let result = async {
-        let (service_name, service, method_name) =
-            lookup_service_for_method(state.mesh_services(), req.method.trim())?;
-        let resolved_catalog = state.mesh_services().catalog(&service)?;
-        let catalog = resolved_catalog.as_ref().map(|c| c.catalog.as_ref());
-        let params = req.params.unwrap_or_else(|| json!({}));
-        let (params_obj, positional) = match params {
-            Value::Object(map) => (Value::Object(map), Vec::new()),
-            Value::Null => (json!({}), Vec::new()),
-            Value::Array(arr) => (json!({}), arr),
-            other => bail!("JSON-RPC params must be an object, array, or null (got {other})"),
-        };
-        let mut record = if let Some(cat) = catalog {
-            let full = format!("{service_name}.{method_name}");
-            if cat.method(&req.method).is_some() {
-                cat.record_from_value(&req.method, &params_obj)?
-            } else if cat.method(&full).is_some() {
-                cat.record_from_value(&full, &params_obj)?
-            } else if cat.method(&method_name).is_some() {
-                cat.record_from_value(&method_name, &params_obj)?
-            } else {
-                mesh::tagged::record_from_value_translated(
-                    &service_name,
-                    &method_name,
-                    &params_obj,
-                    None,
-                )?
-            }
-        } else {
-            mesh::tagged::record_from_value_translated(
-                &service_name,
-                &method_name,
-                &params_obj,
-                None,
-            )?
-        };
-        if !positional.is_empty() {
-            record.params = positional;
-        }
-        if let Some(to) = &query.to {
-            record.to = Some(Value::String(to.clone()));
-        }
-        let one_way = is_oneway(&query, &record)? && req.id.is_none();
-        if !one_way {
-            if let Some(req_id) = req.id.clone() {
-                record.id = Some(req_id);
-            } else {
-                state.mesh_services().assign_request_id(&mut record);
-            }
-        }
-        record.from = Some(caller);
-        let response = dispatch(&service, record.clone()).await?;
-        if one_way {
-            return Ok::<_, anyhow::Error>(json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "result": {
-                    "accepted": true,
-                    "completion": "local_submission",
-                    "directed": record.to.is_some(),
-                }
-            }));
-        }
-        let response =
-            response.ok_or_else(|| anyhow::anyhow!("request did not receive a response"))?;
-        let projected = match catalog {
-            Some(cat) => cat.to_jsonl_response(&record, &response),
-            None => to_json(&response, None),
-        };
-        if let Some(error) = projected.get("error") {
-            return Ok(json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "error": {
-                    "code": -32000,
-                    "message": error.get("message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| error.to_string()),
-                    "data": error,
-                }
-            }));
-        }
-        Ok(json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "result": projected.get("result").cloned().unwrap_or(Value::Null),
-        }))
-    }
+    let result = dispatch_json_rpc_inner(
+        &state,
+        caller,
+        req.method.trim(),
+        req.params.unwrap_or_else(|| json!({})),
+        query.to.as_deref(),
+        req.id,
+        Some(&query),
+    )
     .await;
 
     let response = match result {

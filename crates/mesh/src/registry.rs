@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use crate::protocol::Response;
 use crate::tagged::NameOrTag;
 
-pub use crate::jsonl::{JsonSource, ResourceSpec, ServiceRegistry};
+pub use crate::jsonl::{
+    JsonSource, ResourceSpec, ServiceRegistry, base64_encode, file_uri, is_text_mime, mime_for_path,
+};
 
 /// Numeric identity and name of every common method, from `API.md`
 /// (`mesh` 2000, `trace` 2001). Numbers dispatch the CBOR form; names are the
