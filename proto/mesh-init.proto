@@ -184,17 +184,68 @@ message MeshInitEventRequest {
   bytes event = 4 [(fval.type) = "object"];
 }
 
+message MeshInitHandlerRequest {
+  // Operation: `register`, `unregister`, or `list` (default `list`).
+  string action = 1;
+  // Handler identifier (`unregister` target or unique registration name).
+  string name = 2;
+  // Event name (`net.event`, `device.event`, `service.exit`, or custom `event`).
+  string event = 3;
+  // Key/glob filters matched against event fields.
+  bytes match = 4 [(fval.type) = "object"];
+  // Reaction: `call` (service UDS RPC), `start`, `restart`, `stop`, or `unfreeze`.
+  string do = 5;
+  // Target managed service name.
+  string service = 6;
+  // Target `<component>.<method>` for `do=call`.
+  string call_method = 7;
+  // Optional RPC parameters for `do=call`.
+  bytes params = 8 [(fval.type) = "object"];
+  // Pass matched event fields to `start` (`MESH_EVENT_*` env) or `call` (`event` param).
+  bool pass_event = 9;
+  // Minimum interval between firings in milliseconds (default `1000`).
+  uint64 cooldown_ms = 10;
+  // Disarm or unregister the handler after firing once.
+  bool once = 11;
+}
+
+message MeshInitScheduleJobRequest {
+  // `name`, `schedule.periodic_secs` or `constraints.triggers`, and either `service` or literal `argv` with optional `compartment`.
+  bytes config = 1 [(fval.type) = "object"];
+}
+
+message MeshInitCancelJobRequest {
+  // Job name in the caller's queue.
+  string name = 1;
+}
+
+message MeshInitEnqueueWorkRequest {
+  // Job submitted by this UID.
+  string job_name = 1;
+  // Unique `id` and optional string map `data`.
+  bytes work = 2 [(fval.type) = "object"];
+}
+
+message MeshInitJobFinishedRequest {
+  // Job name.
+  string name = 1;
+  // Request a retry with backoff.
+  bool reschedule = 2;
+  // Optional string map `data` and byte array `blob`.
+  bytes result = 3 [(fval.type) = "object"];
+}
+
 message Empty {}
 
-// Transport, framing, JSON-RPC, tagged-CBOR, and descriptor-passing rules are
-// shared in [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init
-// exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
-// `/run/mesh/mesh-init/mesh.sock.fval` and a JSON-RPC 2.0 stream compatibility
-// endpoint at `/run/mesh/mesh-init/mesh.sock`. Common `mesh.*` (component `2000`)
-// and `trace.*` (component `2001`) methods from `mesh::registry::ServiceRegistry`
-// are also served on both sockets, with mutating methods (`trace.set_level`,
-// `mesh.lifecycle`) requiring root/system UID (or the daemon's own UID when
-// unprivileged).
+// Transport, framing, and descriptor-passing rules are shared in
+// [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init exposes
+// its FVal4 (`fval::flat`) `SOCK_SEQPACKET` control socket (with `SCM_RIGHTS`) at
+// `/run/mesh/mesh-init/mesh.sock.fval` (JSON, JSON-RPC, MCP, and HTTP translation
+// live in `ssh-mesh`, `mesh-mcp`, and `mesh-cli`). Common `mesh.*` (component
+// `2000`) and `trace.*` (component `2001`) methods from
+// `mesh::registry::ServiceRegistry` are also served on that socket, with mutating
+// methods (`trace.set_level`, `mesh.lifecycle`) requiring root/admin UID (or the
+// daemon's own UID when unprivileged).
 //
 // Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`) are
 // owner-scoped: a peer may operate a service only when its UID matches the
@@ -461,5 +512,35 @@ service MeshInit {
   rpc Event(MeshInitEventRequest) returns (Empty) {
     option (fval.method) = "event";
     option (fval.method_id) = 28;
+  }
+  // Register, unregister, or list kernel and service event handlers
+  rpc Handler(MeshInitHandlerRequest) returns (Empty) {
+    option (fval.method) = "handler";
+    option (fval.method_id) = 29;
+  }
+  // Register a periodic or event-triggered job
+  rpc ScheduleJob(MeshInitScheduleJobRequest) returns (Empty) {
+    option (fval.method) = "schedule_job";
+    option (fval.method_id) = 30;
+  }
+  // Remove a job submitted by this UID
+  rpc CancelJob(MeshInitCancelJobRequest) returns (Empty) {
+    option (fval.method) = "cancel_job";
+    option (fval.method_id) = 31;
+  }
+  // List this UID's jobs
+  rpc ListJobs(Empty) returns (Empty) {
+    option (fval.method) = "list_jobs";
+    option (fval.method_id) = 32;
+  }
+  // Queue an item for the next eligible run
+  rpc EnqueueWork(MeshInitEnqueueWorkRequest) returns (Empty) {
+    option (fval.method) = "enqueue_work";
+    option (fval.method_id) = 33;
+  }
+  // Report results for the submitting UID's running job
+  rpc JobFinished(MeshInitJobFinishedRequest) returns (Empty) {
+    option (fval.method) = "job_finished";
+    option (fval.method_id) = 34;
   }
 }

@@ -142,8 +142,8 @@ Config and identity:
 | `MESH_INIT_JOBS_DIR` | root: `/var/lib/mesh-init/jobs`; non-root: `$HOME/etc/mesh-init/jobs` | Private supervisor-owned state (0700) for job definitions, work and results. |
 | `MESH_INIT_FALLBACK_DIR` | `share/mesh-init/fallback` relative to the executable’s install prefix, if present | Read-only core units loaded below the operator directory. A live fallback disables startup seeding. An explicit path overrides discovery; an empty value disables it and retains legacy seeding. |
 | `MESH_INIT_DEFAULTS_DIR` | executable-relative `../share/mesh-init/defaults` | Legacy copy-based seed source, not a live config layer. Explicit `mesh-init seed` copies only missing files into the operator directory. |
-| `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | Exact mesh-init control/API socket path. |
-| `MESH_INIT_SEQPACKET_SOCK` | `${MESH_INIT_SOCK}.fval` | FVal4 `SOCK_SEQPACKET` control socket; pairs each FVal4 record with any `SCM_RIGHTS` descriptors. |
+| `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | Base mesh-init control socket path used to derive `${MESH_INIT_SOCK}.fval` unless `MESH_INIT_SEQPACKET_SOCK` is set. |
+| `MESH_INIT_SEQPACKET_SOCK` | `${MESH_INIT_SOCK}.fval` | FVal4 `SOCK_SEQPACKET` control socket override; pairs each FVal4 record with any `SCM_RIGHTS` descriptors. |
 | `MESH_INIT_UIDMAP` | `/home/admin/etc/uidmap` | Persistent root-mode on-demand app UID/GID map. |
 | `MESH_INIT_UI_UID` | unset | Optional additional trusted launcher UID. Unnecessary when the compositor runs as system. |
 | `MESH_INIT_COMPARTMENT_DIR` | `/var/lib/mesh-compartments` | Persistent, root-owned mapping and private profile homes. |

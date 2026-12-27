@@ -233,6 +233,7 @@ pub fn format_text_response(success: bool, error: Option<&str>, data: Option<&Va
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[derive(Clone, Debug)]
 pub enum LineProtocolFormat {
     Json(crate::jsonl::ProtocolFormat),
@@ -240,11 +241,13 @@ pub enum LineProtocolFormat {
     BinaryMux,
 }
 
+#[cfg(feature = "jsonl")]
 #[derive(Clone, Debug, Default)]
 pub struct LineProtocolSession {
     format: Option<LineProtocolFormat>,
 }
 
+#[cfg(feature = "jsonl")]
 impl LineProtocolSession {
     pub fn new() -> Self {
         Self::default()
@@ -296,6 +299,7 @@ impl LineProtocolSession {
     }
 }
 
+#[cfg(feature = "jsonl")]
 impl LineProtocolFormat {
     pub fn from_first_byte(byte: u8) -> Result<Self> {
         match byte {
@@ -309,6 +313,7 @@ impl LineProtocolFormat {
     }
 }
 
+#[cfg(feature = "jsonl")]
 pub fn parse_request_line_with_format(
     line: &str,
     format: &LineProtocolFormat,
@@ -325,12 +330,14 @@ pub fn parse_request_line_with_format(
     }
 }
 
+#[cfg(feature = "jsonl")]
 pub fn parse_request_line(
     line: &str,
 ) -> (LineProtocolFormat, Result<crate::protocol::Request, String>) {
     LineProtocolSession::new().parse_request_line(line)
 }
 
+#[cfg(feature = "jsonl")]
 pub fn format_protocol_response(
     response: crate::protocol::Response,
     format: &LineProtocolFormat,
@@ -880,6 +887,7 @@ mod tests {
         assert_eq!(error, r#"error message="bad service""#);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn line_protocol_session_selects_once_from_first_byte() {
         let mut session = LineProtocolSession::new();
@@ -898,6 +906,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn line_protocol_session_detects_json_text_and_binary() {
         let mut json_session = LineProtocolSession::new();

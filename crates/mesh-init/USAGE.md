@@ -188,17 +188,10 @@ Type = "oneshot"
 
 ## Jobs
 
-Run these commands on the target. With the updated mesh-init catalog installed,
-use the native FVal socket:
+Run these commands on the target over the native FVal4 `SOCK_SEQPACKET` socket:
 
 ```sh
 mi() { mesh --rpc-format fval unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init "$@"; }
-```
-
-Without a schema cache, define `mi` using the JSON-RPC socket instead:
-
-```sh
-mi() { mesh --rpc-format json-rpc unix:///run/mesh/mesh-init/mesh.sock mesh-init "$@"; }
 ```
 
 ```sh

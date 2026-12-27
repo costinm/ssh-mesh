@@ -1753,6 +1753,30 @@ where
             return Ok(());
         }
 
+        match mesh::registry::ServiceRegistry::new("ssh-mesh")
+            .dispatch_tagged(&record)
+            .await
+        {
+            Ok(Some(reply)) => {
+                if !one_way {
+                    mesh::wire::write_cbor_record(&mut stream, &reply).await?;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if one_way {
+                    warn!(%err, "gateway_local_message_failed");
+                    continue;
+                }
+                let Some(id) = req_id else { return Err(err) };
+                let reply =
+                    mesh::wire::response_error(id, serde_json::json!({"error": err.to_string()}));
+                mesh::wire::write_cbor_record(&mut stream, &reply).await?;
+                continue;
+            }
+        }
+
         let outcome = QuicNodeHandler::new(node.clone())
             .with_caller(caller.clone())
             .handle_record(record)
@@ -3607,6 +3631,41 @@ uds = "{}"
         assert_eq!(reply.result, Some(json!({"service": "demo_gw", "ok": true})));
 
         fval_task.await.unwrap();
+        gw_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_cbor_stream_handles_lifecycle_notify() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = MeshNode::new(Some(dir.path().join("node")), None);
+        let gw_sock = dir.path().join("mesh.sock");
+        let gw_listener = tokio::net::UnixListener::bind(&gw_sock).unwrap();
+        let mut rx = mesh::lifecycle::subscribe();
+        let gw_task = tokio::spawn(async move {
+            let (stream, _) = gw_listener.accept().await.unwrap();
+            handle_gateway_cbor_stream(node, stream).await.unwrap();
+        });
+
+        let event = mesh::lifecycle::LifecycleEvent {
+            action: mesh::lifecycle::LifecycleAction::Unfreeze,
+            cause: mesh::lifecycle::LifecycleCause::External,
+            observed: false,
+        };
+        let reply = mesh::lifecycle::notify(&gw_sock, &event).await.unwrap();
+        assert!(reply.success, "{reply:?}");
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if ev == event => return ev,
+                    Ok(_) => continue,
+                    Err(err) => panic!("lifecycle bus closed: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for lifecycle event");
+        assert_eq!(observed, event);
         gw_task.await.unwrap();
     }
 }

@@ -42,7 +42,7 @@ reveals the fallback unit again. An individual `start` retains its existing
 source-path refresh/cached-config behavior and is not a directory rescan.
 
 After editing, adding or removing a core service file, call the `reload` RPC
-(`mesh --rpc-format json-rpc unix:///run/mesh/mesh-init/mesh.sock mesh-init reload`).
+(`mesh --rpc-format fval unix:///run/mesh/mesh-init/mesh.sock.fval mesh-init reload`).
 Reload reconciles the activation sockets in place, so it also works when
 mesh-init is PID 1. Unchanged sockets retain their bound descriptors and queued
 connections. Moving a port or Unix socket to another service stops the old

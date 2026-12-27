@@ -19,7 +19,7 @@
 #
 # Use a fixed system PATH because systemd sleep hooks do not inherit an
 # interactive shell environment. The mesh client already resolves mesh-init to
-# /run/mesh/mesh-init/mesh.sock. The timeout prevents an unavailable daemon
+# /run/mesh/mesh-init/mesh.sock.fval. The timeout prevents an unavailable daemon
 # from delaying completion of system resume. systemd runs sleep hooks in
 # parallel and supplies "pre" or "post" as $1 and the sleep operation as $2.
 

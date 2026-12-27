@@ -6,6 +6,7 @@ autobins = false
 
 [features]
 default = []
+jsonl = []
 advanced-hooks = []
 
 [[example]]
@@ -15,6 +16,7 @@ path = "examples/echo/main.rs"
 [[example]]
 name = "echo_json"
 path = "examples/echo_json/main.rs"
+required-features = ["jsonl"]
 
 [dependencies]
 anyhow = "1.0"

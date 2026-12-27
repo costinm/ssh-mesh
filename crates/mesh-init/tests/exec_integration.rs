@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -81,38 +81,83 @@ fn spawn_daemon(
     ChildGuard::new(child)
 }
 
+fn load_tools_catalog() -> mesh::tagged::TaggedCatalog {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
+    let tools_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
+            .expect("valid tools.json");
+    mesh::tagged::TaggedCatalog::from_tools_json(&tools_json).expect("valid catalog")
+}
+
+fn try_rpc_call(sock: &Path, req: &Value) -> Result<Value, String> {
+    let method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "request missing method".to_owned())?;
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let catalog = load_tools_catalog();
+    let mut record = catalog
+        .record_from_value(method, &params)
+        .map_err(|e| e.to_string())?;
+    record.id = Some(req.get("id").cloned().unwrap_or_else(|| json!(1)));
+    let seq_sock = PathBuf::from(format!("{}.fval", sock.display()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let reply = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let stream = mesh::seqpacket::UnixSeqpacket::connect(&seq_sock)
+                .await
+                .map_err(|e| e.to_string())?;
+            stream
+                .send_cbor_record(&record, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            stream
+                .recv_cbor_record()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "seqpacket closed without reply".to_owned())
+                .map(|(reply, _)| reply)
+        })
+        .await
+        .map_err(|_| "seqpacket RPC timed out".to_owned())?
+    })?;
+    if let Some(error) = reply.error {
+        return Ok(json!({ "id": reply.id, "error": { "message": error } }));
+    }
+    let result = reply.result.unwrap_or_else(|| json!({}));
+    if result.get("success").and_then(Value::as_bool) == Some(false) {
+        return Ok(json!({
+            "id": reply.id,
+            "error": { "message": result.get("error").cloned().unwrap_or(Value::Null) }
+        }));
+    }
+    let data = result.get("data").cloned().unwrap_or_else(|| json!({}));
+    Ok(json!({ "id": reply.id, "result": data }))
+}
+
 fn rpc_call(sock: &Path, req: &Value) -> Value {
-    let mut stream = UnixStream::connect(sock).expect("connect control sock");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let payload = format!("{req}\n");
-    stream.write_all(payload.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("invalid JSON {line:?}: {e}"))
+    try_rpc_call(sock, req).unwrap_or_else(|e| panic!("CBOR RPC failed: {e}"))
 }
 
 fn wait_for_control_ready(sock: &Path, child: &mut ChildGuard) {
     let deadline = Instant::now() + Duration::from_secs(10);
+    let seq_sock = PathBuf::from(format!("{}.fval", sock.display()));
     while Instant::now() < deadline {
         if let Some(status) = child.child_mut().try_wait().unwrap() {
             panic!("mesh-init exited prematurely with {status}");
         }
-        if sock.exists() && let Ok(mut stream) = UnixStream::connect(sock) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let req = json!({"jsonrpc":"2.0","id":1,"method":"mesh-init.status","params":{}});
-            if stream.write_all(format!("{req}\n").as_bytes()).is_ok() {
-                let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).is_ok()
-                    && let Ok(val) = serde_json::from_str::<Value>(line.trim())
-                    && val.get("result").is_some()
-                    && val.get("error").is_none()
-                {
-                    return;
-                }
-            }
+        if seq_sock.exists()
+            && let Ok(val) = try_rpc_call(
+                sock,
+                &json!({"id":1,"method":"mesh-init.status","params":{}}),
+            )
+            && val.get("result").is_some()
+            && val.get("error").is_none()
+        {
+            return;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -439,19 +484,14 @@ ListenStream = "{listener}"
             if child.child_mut().try_wait().unwrap().is_some() {
                 panic!("supervisor exited during pivot {cycle}");
             }
-            if let Ok(mut stream) = UnixStream::connect(&sock) {
-                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                let query = json!({"jsonrpc":"2.0","id":1,"method":"mesh-init.status","params":{"name":"listener"}});
-                let mut line = String::new();
-                if writeln!(stream, "{query}").is_ok()
-                    && BufReader::new(stream).read_line(&mut line).is_ok()
-                    && let Ok(status) = serde_json::from_str::<Value>(&line)
-                    && let Some(pid) = status.pointer("/result/pid").and_then(Value::as_u64)
-                    && Some(pid) != previous
-                    && UnixStream::connect(&listener).is_ok()
-                {
-                    break pid;
-                }
+            if let Ok(status) = try_rpc_call(
+                &sock,
+                &json!({"id":1,"method":"mesh-init.status","params":{"name":"listener"}}),
+            ) && let Some(pid) = status.pointer("/result/pid").and_then(Value::as_u64)
+                && Some(pid) != previous
+                && UnixStream::connect(&listener).is_ok()
+            {
+                break pid;
             }
             std::thread::sleep(Duration::from_millis(40));
         };
@@ -661,9 +701,7 @@ fn pivot_via_dynamic_schema_tagged_cbor() {
     wait_for_control_ready(&sock, &mut child);
 
     let seq_sock = base.join("mesh.sock.fval");
-    let tools_json: Value =
-        serde_json::from_str(include_str!("../resources/tools.json")).expect("valid tools.json");
-    let catalog = mesh::tagged::TaggedCatalog::from_tools_json(&tools_json).expect("valid catalog");
+    let catalog = load_tools_catalog();
     let mut record = catalog
         .parse_argv(
             "mesh-init.pivot",

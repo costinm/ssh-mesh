@@ -20,6 +20,7 @@ pub mod mesh_init_ids;
 pub mod hooks;
 pub mod http_ids;
 pub mod jobs;
+#[cfg(feature = "jsonl")]
 pub mod jsonl;
 pub mod lifecycle;
 pub mod local_trace;
@@ -53,16 +54,19 @@ pub use frpc;
 pub use frpc::{ComponentSpec, MethodExecution, MethodSpec};
 pub use quic_mux;
 
+#[cfg(feature = "jsonl")]
 use std::sync::Arc;
 
 /// A handler trait or structure for incoming lines-based protocol.
 /// Typically implemented by the user of the library.
+#[cfg(feature = "jsonl")]
 #[async_trait::async_trait]
 pub trait LineHandler: Send + Sync + 'static {
     async fn handle_line(&self, line: &str) -> Result<Option<String>, anyhow::Error>;
 }
 
 /// A handler for the shared mesh text-record protocol.
+#[cfg(feature = "jsonl")]
 #[async_trait::async_trait]
 pub trait TextRecordHandler: Send + Sync + 'static {
     async fn handle_text_record(
@@ -72,6 +76,7 @@ pub trait TextRecordHandler: Send + Sync + 'static {
 }
 
 /// Parse newline-delimited lines from stdin/stdout.
+#[cfg(feature = "jsonl")]
 pub async fn run_stdin_loop<H: LineHandler>(handler: Arc<H>) -> Result<(), anyhow::Error> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -102,6 +107,7 @@ pub async fn run_stdin_loop<H: LineHandler>(handler: Arc<H>) -> Result<(), anyho
 }
 
 /// Parse shared text protocol records from stdin/stdout.
+#[cfg(feature = "jsonl")]
 pub async fn run_text_stdin_loop<H: TextRecordHandler>(
     handler: Arc<H>,
 ) -> Result<(), anyhow::Error> {

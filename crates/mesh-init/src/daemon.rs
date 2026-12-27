@@ -5825,8 +5825,7 @@ impl Daemon {
 
         let _ = self.observer.stop();
 
-        // Clean up control sockets
-        let _ = std::fs::remove_file(&self.config.socket_path);
+        // Clean up control socket
         let _ = std::fs::remove_file(crate::server::seqpacket_socket_path(
             &self.config.socket_path,
         ));
@@ -6184,25 +6183,35 @@ mod tests {
     async fn idle_freeze_handshake_freezes_on_ready_reply() {
         let dir = tempfile::tempdir().unwrap();
         let cg_path = fake_cgroup(dir.path(), "echo");
-        let socket_path = dir.path().join("echo.mesh.sock");
+        let socket_path = dir.path().join("echo.mesh.sock.fval");
 
-        std::thread::spawn(move || {
-            let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-            if let Ok((stream, _)) = listener.accept() {
-                use std::io::{BufRead, BufReader, Write};
-                let mut write_half = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                assert_eq!(request["method"], "mesh.lifecycle");
-                assert_eq!(request["params"]["action"]["prepare_freeze"]["epoch"], 1);
-                write_half
-                    .write_all(
-                        br#"{"jsonrpc":"2.0","id":"mesh-init-lifecycle","result":{"freeze":"ready","epoch":1}}"#,
-                    )
-                    .unwrap();
-            }
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&socket_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (request, _) = stream.recv_fval_record().await.unwrap().unwrap();
+            assert_eq!(
+                request.component,
+                mesh::tagged::NameOrTag::Tag(mesh::generated_api_ids::COMPONENT_MESH)
+            );
+            assert_eq!(
+                request.method,
+                mesh::tagged::NameOrTag::Tag(mesh::generated_api_ids::METHOD_MESH_LIFECYCLE)
+            );
+            assert_eq!(
+                request
+                    .env
+                    .get(&mesh::tagged::NameOrTag::Tag(
+                        mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_ACTION
+                    ))
+                    .and_then(|v| v.get("prepare_freeze"))
+                    .and_then(|v| v.get("epoch")),
+                Some(&serde_json::json!(1))
+            );
+            let reply = mesh::wire::response_ok(
+                request.id.unwrap(),
+                serde_json::json!({"freeze": "ready", "epoch": 1}),
+            );
+            stream.send_fval_record(&reply, &[]).await.unwrap();
         });
 
         let daemon = Daemon::new(DaemonConfig {
@@ -6217,6 +6226,7 @@ mod tests {
         let outcome = daemon
             .freeze_for_idle_with("echo", Duration::from_secs(2))
             .await;
+        server_task.await.unwrap();
         assert!(matches!(outcome, Ok(Some(1))), "{outcome:?}");
         let services = daemon.services.lock();
         let proc = services.get("echo").unwrap();
@@ -6229,23 +6239,27 @@ mod tests {
     async fn idle_freeze_handshake_cancels_on_busy_reply() {
         let dir = tempfile::tempdir().unwrap();
         let cg_path = fake_cgroup(dir.path(), "echo");
-        let socket_path = dir.path().join("echo.mesh.sock");
+        let socket_path = dir.path().join("echo.mesh.sock.fval");
 
-        std::thread::spawn(move || {
-            let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-            if let Ok((stream, _)) = listener.accept() {
-                use std::io::{BufRead, BufReader, Write};
-                let mut write_half = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let _request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                write_half
-                    .write_all(
-                        br#"{"jsonrpc":"2.0","id":"mesh-init-lifecycle","result":{"freeze":"busy","epoch":1}}"#,
-                    )
-                    .unwrap();
-            }
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&socket_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (request, _) = stream.recv_fval_record().await.unwrap().unwrap();
+            assert_eq!(
+                request
+                    .env
+                    .get(&mesh::tagged::NameOrTag::Tag(
+                        mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_ACTION
+                    ))
+                    .and_then(|v| v.get("prepare_freeze"))
+                    .and_then(|v| v.get("epoch")),
+                Some(&serde_json::json!(1))
+            );
+            let reply = mesh::wire::response_ok(
+                request.id.unwrap(),
+                serde_json::json!({"freeze": "busy", "epoch": 1}),
+            );
+            stream.send_fval_record(&reply, &[]).await.unwrap();
         });
 
         let daemon = Daemon::new(DaemonConfig {
@@ -6260,6 +6274,7 @@ mod tests {
         let outcome = daemon
             .freeze_for_idle_with("echo", Duration::from_millis(300))
             .await;
+        server_task.await.unwrap();
         assert!(matches!(outcome, Ok(None)), "busy cancels: {outcome:?}");
         assert_eq!(
             daemon.services.lock().get("echo").unwrap().protocol_state(),

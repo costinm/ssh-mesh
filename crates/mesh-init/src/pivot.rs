@@ -57,7 +57,8 @@ pub async fn run(socket: &str, target: &Path) -> Result<()> {
         .arg("--version")
         .status()?;
     ensure!(version.success(), "{command} --version failed");
-    let old_socket = socket_id(socket)?;
+    let seq_socket = server::seqpacket_socket_path(socket);
+    let old_socket = socket_id(&seq_socket)?;
     let before = running(socket).await?;
     eprintln!("Restarting {before:?} with {command}");
     let reply = timeout(RPC_TIMEOUT, server::send_pivot(socket, command)).await??;
@@ -69,7 +70,7 @@ pub async fn run(socket: &str, target: &Path) -> Result<()> {
     timeout(Duration::from_secs(45), async {
         loop {
             sleep(Duration::from_millis(250)).await;
-            if socket_id(socket).is_ok_and(|id| id != old_socket)
+            if socket_id(&seq_socket).is_ok_and(|id| id != old_socket)
                 && let Ok(now) = running(socket).await
                 && before
                     .iter()
@@ -103,5 +104,18 @@ mod tests {
         assert!(!service.autostarts());
         service.autostart = None;
         assert!(service.autostarts());
+    }
+
+    #[test]
+    fn socket_id_uses_seqpacket_path_when_only_fval_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_sock = dir.path().join("mesh.sock");
+        let fval_sock = dir.path().join("mesh.sock.fval");
+        std::fs::write(&fval_sock, b"").unwrap();
+        assert!(!base_sock.exists());
+
+        let seq_socket = server::seqpacket_socket_path(&base_sock.to_string_lossy());
+        assert_eq!(seq_socket, fval_sock.to_string_lossy());
+        assert_eq!(socket_id(&seq_socket).unwrap(), socket_id(&fval_sock.to_string_lossy()).unwrap());
     }
 }

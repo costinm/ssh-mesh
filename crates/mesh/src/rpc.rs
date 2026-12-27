@@ -13,8 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(feature = "jsonl")]
+use serde_json::Map;
+use serde_json::{Value, json};
+#[cfg(any(feature = "jsonl", test))]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     catalog::service_catalog_resolver,
@@ -23,10 +27,13 @@ use crate::{
         Address, ExplicitResolver, LocalServiceResolver, PortMap, Protocol, Resolver, Resolvers,
         Trail,
     },
-    tagged::{RecordKind, TaggedCatalog, TaggedRecord, to_json},
-    wire::{
-        format_text_request_line, parse_text_response_line, read_cbor_record, write_cbor_record,
-    },
+    tagged::{RecordKind, TaggedCatalog, TaggedRecord},
+    wire::{read_cbor_record, write_cbor_record},
+};
+#[cfg(feature = "jsonl")]
+use crate::{
+    tagged::to_json,
+    wire::{format_text_request_line, parse_text_response_line},
 };
 
 #[cfg(unix)]
@@ -871,6 +878,7 @@ impl RpcEndpoint {
 }
 
 /// Convert a [`TaggedRecord`] into a JSON-RPC 2.0 request envelope.
+#[cfg(feature = "jsonl")]
 pub fn json_rpc_request(
     record: &TaggedRecord,
     catalog: Option<&TaggedCatalog>,
@@ -892,6 +900,7 @@ pub fn json_rpc_request(
 }
 
 /// Parse a JSON-RPC 2.0 response envelope into a correlated [`TaggedRecord`].
+#[cfg(feature = "jsonl")]
 pub fn json_rpc_response(value: Value) -> Result<TaggedRecord> {
     let object = value
         .as_object()
@@ -972,6 +981,7 @@ where
                     .map(Some)
             }
         }
+        #[cfg(feature = "jsonl")]
         RpcEncoding::JsonRpc => {
             let request = json_rpc_request(record, catalog)?;
             stream
@@ -991,6 +1001,7 @@ where
                 serde_json::from_str(line.trim()).context("decode JSON-RPC service response")?;
             json_rpc_response(response).map(Some)
         }
+        #[cfg(feature = "jsonl")]
         RpcEncoding::Text => {
             let line = format_text_request_line(record, catalog);
             stream.write_all(line.as_bytes()).await?;
@@ -1001,6 +1012,10 @@ where
             let mut reply = String::new();
             BufReader::new(stream).read_line(&mut reply).await?;
             parse_text_response_line(&reply, record.id.clone().unwrap_or(Value::Null)).map(Some)
+        }
+        #[cfg(not(feature = "jsonl"))]
+        RpcEncoding::JsonRpc | RpcEncoding::Text => {
+            bail!("JSON-RPC/text encoding requires the mesh/jsonl feature (gateway/CLI only)")
         }
         RpcEncoding::Custom(name) => {
             bail!("custom RPC encoding {name:?} requires RpcRegistry::call_stream_with_encoding")
@@ -1036,11 +1051,7 @@ pub async fn call_seqpacket_record(
     path: impl AsRef<Path>,
     record: &TaggedRecord,
 ) -> Result<Option<TaggedRecord>> {
-    let Some((reply, fds)) = call_seqpacket(path, record, &[]).await? else {
-        return Ok(None);
-    };
-    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in RPC reply");
-    Ok(Some(reply))
+    crate::seqpacket::exchange_fval_record(path.as_ref(), record).await
 }
 
 /// Connect to and invoke an already-detected built-in [`RpcEndpoint`].
@@ -1163,7 +1174,9 @@ pub fn resolve_catalog_for_target(
 mod tests {
     use super::*;
     use crate::tagged::NameOrTag;
-    use crate::wire::{TaggedRecordHandler, response_ok, serve_cbor_session, serve_line_session};
+    use crate::wire::{TaggedRecordHandler, response_ok, serve_cbor_session};
+    #[cfg(feature = "jsonl")]
+    use crate::wire::serve_line_session;
 
     struct FixedHandler(Value);
 
@@ -1511,6 +1524,33 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "jsonl"))]
+    #[tokio::test]
+    async fn detect_unix_is_feature_independent_and_call_stream_gates_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("demo.sock");
+        let text = dir.path().join("demo.text");
+        assert_eq!(RpcEndpoint::detect_unix(&sock).encoding, RpcEncoding::JsonRpc);
+        assert_eq!(RpcEndpoint::detect_unix(&text).encoding, RpcEncoding::Text);
+
+        let record = TaggedRecord {
+            component: NameOrTag::Name("svc".to_owned()),
+            method: NameOrTag::Name("ping".to_owned()),
+            id: Some(json!(1)),
+            ..Default::default()
+        };
+        for encoding in [RpcEncoding::JsonRpc, RpcEncoding::Text] {
+            let (client, _server) = tokio::io::duplex(256);
+            let err = call_stream(client, &record, None, &encoding)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("mesh/jsonl"),
+                "unexpected error for {encoding:?}: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn call_endpoint_dispatches_seqpacket_cbor_and_stream_jsonrpc_and_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -1547,63 +1587,66 @@ mod tests {
         seq_server.await.unwrap();
 
         // 2. UdsStream + JsonRpc
-        let json_path = dir.path().join("svc.sock");
-        let json_listener = tokio::net::UnixListener::bind(&json_path).unwrap();
-        let json_server = tokio::spawn(async move {
-            let (stream, _) = json_listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut line = String::new();
-            BufReader::new(read).read_line(&mut line).await.unwrap();
-            let req: Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(req["jsonrpc"], "2.0");
-            assert_eq!(req["method"], "svc.ping");
-            let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": {"n": 2}});
-            write
-                .write_all(format!("{resp}\n").as_bytes())
-                .await
-                .unwrap();
-            write.flush().await.unwrap();
-        });
-        let json_reply = call_endpoint(
-            &RpcEndpoint::detect_unix(&json_path),
-            &TaggedRecord {
-                component: NameOrTag::Name("svc".to_owned()),
-                method: NameOrTag::Name("ping".to_owned()),
-                id: Some(json!(2)),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(unwrap_rpc_result(&json_reply).unwrap(), json!({"n": 2}));
-        json_server.await.unwrap();
+        #[cfg(feature = "jsonl")]
+        {
+            let json_path = dir.path().join("svc.sock");
+            let json_listener = tokio::net::UnixListener::bind(&json_path).unwrap();
+            let json_server = tokio::spawn(async move {
+                let (stream, _) = json_listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req["jsonrpc"], "2.0");
+                assert_eq!(req["method"], "svc.ping");
+                let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": {"n": 2}});
+                write
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.flush().await.unwrap();
+            });
+            let json_reply = call_endpoint(
+                &RpcEndpoint::detect_unix(&json_path),
+                &TaggedRecord {
+                    component: NameOrTag::Name("svc".to_owned()),
+                    method: NameOrTag::Name("ping".to_owned()),
+                    id: Some(json!(2)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(unwrap_rpc_result(&json_reply).unwrap(), json!({"n": 2}));
+            json_server.await.unwrap();
 
-        // 3. UdsStream + Text (via wire::serve_line_session)
-        let text_path = dir.path().join("svc.text");
-        let text_listener = tokio::net::UnixListener::bind(&text_path).unwrap();
-        let text_server = tokio::spawn(async move {
-            let (mut stream, _) = text_listener.accept().await.unwrap();
-            serve_line_session(&mut stream, &FixedHandler(json!({"n": 3})), None)
-                .await
-                .unwrap();
-        });
-        let text_reply = call_endpoint(
-            &RpcEndpoint::detect_unix(&text_path),
-            &TaggedRecord {
-                component: NameOrTag::Name("svc".to_owned()),
-                method: NameOrTag::Name("ping".to_owned()),
-                id: Some(json!(3)),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(unwrap_rpc_result(&text_reply).unwrap(), json!({"n": 3}));
-        text_server.await.unwrap();
+            // 3. UdsStream + Text (via wire::serve_line_session)
+            let text_path = dir.path().join("svc.text");
+            let text_listener = tokio::net::UnixListener::bind(&text_path).unwrap();
+            let text_server = tokio::spawn(async move {
+                let (mut stream, _) = text_listener.accept().await.unwrap();
+                serve_line_session(&mut stream, &FixedHandler(json!({"n": 3})), None)
+                    .await
+                    .unwrap();
+            });
+            let text_reply = call_endpoint(
+                &RpcEndpoint::detect_unix(&text_path),
+                &TaggedRecord {
+                    component: NameOrTag::Name("svc".to_owned()),
+                    method: NameOrTag::Name("ping".to_owned()),
+                    id: Some(json!(3)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(unwrap_rpc_result(&text_reply).unwrap(), json!({"n": 3}));
+            text_server.await.unwrap();
+        }
 
         // 4. UdsStream + TaggedCbor (self-delimiting CBOR stream via wire::serve_cbor_session)
         let stream_cbor_path = dir.path().join("stream_cbor.sock");

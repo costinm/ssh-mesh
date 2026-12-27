@@ -3,6 +3,7 @@ mod compartment;
 /// Generated API data types from the normative mesh-init API.md catalog.
 #[doc(hidden)]
 pub mod api;
+pub mod generated_api_ids;
 pub mod cgroup;
 pub mod config;
 pub(crate) mod console_tty;

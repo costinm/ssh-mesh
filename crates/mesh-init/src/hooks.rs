@@ -466,19 +466,24 @@ async fn invoke_local_mesh_call(
         return Err(HookError::Reentrancy);
     }
 
+    if let Some(fmt) = format_override
+        && !fmt.eq_ignore_ascii_case("auto")
+    {
+        let normalized = fmt.to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "fval" | "fval4" | "cbor" | "tagged-cbor") {
+            return Err(HookError::Unsupported);
+        }
+    }
+
     let endpoint = if let Some(dest) = target {
-        mesh::rpc::RpcEndpoint::detect_destination(dest, format_override)
-            .map_err(|_| HookError::Malformed)?
+        mesh::rpc::RpcEndpoint::detect_destination(dest, None).map_err(|_| HookError::Malformed)?
     } else if let Some(svc) = service {
-        match mesh::rpc::RpcEndpoint::resolve_destination(svc, format_override) {
+        match mesh::rpc::RpcEndpoint::resolve_destination(svc, None) {
             Ok(Some(ep)) => ep,
             _ => {
                 let sock_path = mesh::paths::resolve_service_socket(svc);
-                mesh::rpc::RpcEndpoint::detect_destination(
-                    &sock_path.to_string_lossy(),
-                    format_override,
-                )
-                .map_err(|_| HookError::Malformed)?
+                mesh::rpc::RpcEndpoint::detect_destination(&sock_path.to_string_lossy(), None)
+                    .map_err(|_| HookError::Malformed)?
             }
         }
     } else {
@@ -496,7 +501,10 @@ async fn invoke_local_mesh_call(
         let own_stream = std::path::Path::new(&daemon.config.socket_path);
         let own_cbor_str = crate::server::seqpacket_socket_path(&daemon.config.socket_path);
         let own_cbor = std::path::Path::new(&own_cbor_str);
-        if socket_path == own_stream || socket_path == own_cbor {
+        if socket_path == own_stream
+            || socket_path == own_cbor
+            || mesh::seqpacket::seqpacket_path(socket_path) == own_cbor
+        {
             return Err(HookError::Reentrancy);
         }
     }
@@ -530,18 +538,79 @@ async fn invoke_local_mesh_call(
         .ok()
         .flatten();
 
-    let reply = mesh::rpc::RpcRegistry::default()
-        .call(&endpoint, &record, catalog.as_deref(), timeout)
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                target = target_hint,
-                method = %full_method,
-                %error,
-                "cel_mesh_call_failed"
-            );
-            HookError::Invoke(-1)
-        })?;
+    let reply = if let mesh::rpc::RpcTransport::UdsStream(p) = &endpoint.transport {
+        let fval = mesh::seqpacket::seqpacket_path(p);
+        let call_fut = async {
+            match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
+                Ok(sock) => {
+                    let wire_record = catalog
+                        .as_deref()
+                        .map(|cat| cat.prepare_cbor_record(&record))
+                        .unwrap_or_else(|| record.clone());
+                    sock.send_fval_record(&wire_record, &[]).await?;
+                    let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                        anyhow::bail!("seqpacket endpoint {} closed without a response", fval.display());
+                    };
+                    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
+                    Ok::<_, anyhow::Error>(Some(reply))
+                }
+                Err(_) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
+                    Err(anyhow::anyhow!("unsupported text RPC encoding"))
+                }
+                Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
+                    Ok(stream) => {
+                        mesh::rpc::call_stream(
+                            stream,
+                            &record,
+                            catalog.as_deref(),
+                            &mesh::rpc::RpcEncoding::TaggedCbor,
+                        )
+                        .await
+                    }
+                    Err(_) => Err(seq_err.into()),
+                },
+            }
+        };
+        tokio::time::timeout(timeout, call_fut)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    target = target_hint,
+                    method = %full_method,
+                    %error,
+                    "cel_mesh_call_failed"
+                );
+                HookError::Invoke(-1)
+            })?
+            .map_err(|error| {
+                if endpoint.encoding == mesh::rpc::RpcEncoding::Text
+                    && error.to_string().contains("unsupported text")
+                {
+                    HookError::Unsupported
+                } else {
+                    tracing::warn!(
+                        target = target_hint,
+                        method = %full_method,
+                        %error,
+                        "cel_mesh_call_failed"
+                    );
+                    HookError::Invoke(-1)
+                }
+            })?
+    } else {
+        mesh::rpc::RpcRegistry::default()
+            .call(&endpoint, &record, catalog.as_deref(), timeout)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    target = target_hint,
+                    method = %full_method,
+                    %error,
+                    "cel_mesh_call_failed"
+                );
+                HookError::Invoke(-1)
+            })?
+    };
     let val = match reply {
         Some(rec) => mesh::rpc::unwrap_rpc_result(&rec).map_err(|error| {
             tracing::warn!(

@@ -6,7 +6,7 @@
 //! and on-demand secondary services, runs the command as its main child, and
 //! shuts down when that main child exits.
 //!
-//! Running as root will create /run/mesh/mesh-init/mesh.sock as control socket and
+//! Running as root will create /run/mesh/mesh-init/mesh.sock.fval as control socket and
 //! default to /home/admin/etc/mesh-init for configs.
 //!
 //! As a regular user it can't grant permissions or use `/run/mesh`, but will still
@@ -264,7 +264,7 @@ async fn run(
     if let Some(command) = command {
         // Container mode remains a full supervisor. Configured services and
         // activation listeners are available while the main child runs, and
-        // callers can start further on-demand services through mesh.sock.
+        // callers can start further on-demand services through mesh.sock.fval.
         daemon.start_background_tasks().await?;
 
         // Preserve the setup sequencing guarantee: oneshot `init-*` services

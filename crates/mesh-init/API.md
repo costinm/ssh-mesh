@@ -1,14 +1,14 @@
 # `mesh-init` API (3)
 
-Transport, framing, JSON-RPC, tagged-CBOR, and descriptor-passing rules are
-shared in [mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init
-exposes its primary tagged-CBOR seqpacket endpoint (with `SCM_RIGHTS`) at
-`/run/mesh/mesh-init/mesh.sock.fval` and a JSON-RPC 2.0 stream compatibility
-endpoint at `/run/mesh/mesh-init/mesh.sock`. Common `mesh.*` (component `2000`)
-and `trace.*` (component `2001`) methods from `mesh::registry::ServiceRegistry`
-are also served on both sockets, with mutating methods (`trace.set_level`,
-`mesh.lifecycle`) requiring root/admin UID (or the daemon's own UID when
-unprivileged).
+Transport, framing, and descriptor-passing rules are shared in
+[mesh-api/PROTOCOLS.md](../mesh-api/PROTOCOLS.md). Root-run mesh-init exposes
+its FVal4 (`fval::flat`) `SOCK_SEQPACKET` control socket (with `SCM_RIGHTS`) at
+`/run/mesh/mesh-init/mesh.sock.fval` (JSON, JSON-RPC, MCP, and HTTP translation
+live in `ssh-mesh`, `mesh-mcp`, and `mesh-cli`). Common `mesh.*` (component
+`2000`) and `trace.*` (component `2001`) methods from
+`mesh::registry::ServiceRegistry` are also served on that socket, with mutating
+methods (`trace.set_level`, `mesh.lifecycle`) requiring root/admin UID (or the
+daemon's own UID when unprivileged).
 
 Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`) are
 owner-scoped: a peer may operate a service only when its UID matches the

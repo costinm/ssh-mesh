@@ -1044,6 +1044,7 @@ pub fn serve(app_name: &str, buffer: LogBuffer) {
 ///
 /// Sends existing buffered entries matching optional filter criteria,
 /// then subscribes and streams new entries until client disconnects or channel closes.
+#[cfg(feature = "jsonl")]
 pub async fn stream_logs<W>(
     buffer: &LogBuffer,
     format: &crate::jsonl::ProtocolFormat,
@@ -1082,6 +1083,7 @@ where
 /// configuration. This is the pub/sub primitive used by component control
 /// sockets; unlike a one-shot history request it remains connected until the
 /// subscriber closes the socket.
+#[cfg(feature = "jsonl")]
 pub async fn stream_logs_filtered<W>(
     buffer: &LogBuffer,
     format: &crate::jsonl::ProtocolFormat,
@@ -1119,6 +1121,7 @@ where
     Ok(())
 }
 
+#[cfg(feature = "jsonl")]
 fn format_log_entry(
     entry: &LogEntry,
     source_name: &str,

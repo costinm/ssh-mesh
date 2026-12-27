@@ -1,25 +1,23 @@
 //! UDS control server for the mesh-init daemon.
 //!
-//! Accepts JSON-lines requests over a Unix domain socket with peer credential
+//! Accepts FVal4 (`fval::flat`) requests over Unix `SOCK_SEQPACKET`
+//! (`mesh.sock.fval`, with atomic `SCM_RIGHTS`) with peer credential
 //! verification. Authorize requests by peer UID and reject compartment peers.
+//! JSON/JSON-RPC/MCP translation lives in gateway crates.
 
-use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use nix::cmsg_space;
-use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-use std::io::IoSliceMut;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use anyhow::{Context, Result, bail};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::daemon::Daemon;
+use crate::generated_api_ids::*;
 use crate::protocol::{Request, Response};
 
-use mesh::tagged::{NameOrTag, TaggedCatalog, TaggedRecord};
+use mesh::tagged::{NameOrTag, TaggedRecord};
 use mesh::wire::{response_error, response_ok};
 
 // ============================================================================
@@ -29,33 +27,267 @@ use mesh::wire::{response_error, response_ok};
 /// Default maximum number of concurrent control-socket connections.
 const DEFAULT_MAX_CONTROL_CONNECTIONS: usize = 32;
 
-/// The packet-preserving tagged-CBOR endpoint corresponding to a legacy
-/// stream control socket.  It is intentionally separate: Unix permits only
-/// one socket type at a pathname, and the stream endpoint is a stable ABI.
+/// The FVal4 `SOCK_SEQPACKET` control socket path for `socket_path`, honoring
+/// `MESH_INIT_SEQPACKET_SOCK` when set and non-empty, and avoiding double `.fval` suffixes.
 pub fn seqpacket_socket_path(socket_path: &str) -> String {
-    std::env::var("MESH_INIT_SEQPACKET_SOCK").unwrap_or_else(|_| format!("{socket_path}.fval"))
+    if let Ok(path) = std::env::var("MESH_INIT_SEQPACKET_SOCK") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    mesh::seqpacket::seqpacket_path(std::path::Path::new(socket_path))
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Parsed generated `tools.json` embedded with `mesh-init` so both the
-/// tagged-CBOR catalog and `mesh.tools` common RPC share one immutable copy.
-static CONTROL_TOOLS_JSON: LazyLock<serde_json::Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../resources/tools.json"))
-        .expect("mesh-init generated tools.json must be valid JSON")
-});
+/// Generated method and field descriptor table for `mesh-init` (component 3),
+/// sourced from `crates/mesh-init/src/generated_api_ids.rs` (no embedded JSON).
+const MESH_INIT_METHODS: &[(u32, &str, &[(u32, &str)])] = &[
+    (
+        METHOD_MESH_INIT_STATUS,
+        "status",
+        &[(FIELD_MESH_INIT_STATUS_NAME, "name")],
+    ),
+    (
+        METHOD_MESH_INIT_START,
+        "start",
+        &[
+            (FIELD_MESH_INIT_START_NAME, "name"),
+            (FIELD_MESH_INIT_START_ARGS, "args"),
+            (FIELD_MESH_INIT_START_ENV, "env"),
+            (FIELD_MESH_INIT_START_CONTEXT, "context"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_STOP,
+        "stop",
+        &[
+            (FIELD_MESH_INIT_STOP_NAME, "name"),
+            (FIELD_MESH_INIT_STOP_SIGNAL, "signal"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_FREEZE,
+        "freeze",
+        &[
+            (FIELD_MESH_INIT_FREEZE_NAME, "name"),
+            (FIELD_MESH_INIT_FREEZE_REASON, "reason"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_UNFREEZE,
+        "unfreeze",
+        &[(FIELD_MESH_INIT_UNFREEZE_NAME, "name")],
+    ),
+    (METHOD_MESH_INIT_RELOAD, "reload", &[]),
+    (METHOD_MESH_INIT_PROCESSES, "processes", &[]),
+    (
+        METHOD_MESH_INIT_PROCESS,
+        "process",
+        &[(FIELD_MESH_INIT_PROCESS_PID, "pid")],
+    ),
+    (METHOD_MESH_INIT_CGROUPS, "cgroups", &[]),
+    (
+        METHOD_MESH_INIT_CGROUP,
+        "cgroup",
+        &[(FIELD_MESH_INIT_CGROUP_PATH, "path")],
+    ),
+    (METHOD_MESH_INIT_PRESSURE, "pressure", &[]),
+    (
+        METHOD_MESH_INIT_CGROUP_HIGH,
+        "cgroup_high",
+        &[
+            (FIELD_MESH_INIT_CGROUP_HIGH_PATH, "path"),
+            (FIELD_MESH_INIT_CGROUP_HIGH_PERCENTAGE, "percentage"),
+            (FIELD_MESH_INIT_CGROUP_HIGH_INTERVAL, "interval"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_MOVE_PROCESS,
+        "move_process",
+        &[
+            (FIELD_MESH_INIT_MOVE_PROCESS_PID, "pid"),
+            (FIELD_MESH_INIT_MOVE_PROCESS_CGROUP_NAME, "cgroup_name"),
+        ],
+    ),
+    (METHOD_MESH_INIT_RECONCILE, "reconcile", &[]),
+    (METHOD_MESH_INIT_SHUTDOWN, "shutdown", &[]),
+    (
+        METHOD_MESH_INIT_START_TERMINAL,
+        "start_terminal",
+        &[
+            (FIELD_MESH_INIT_START_TERMINAL_NAME, "name"),
+            (FIELD_MESH_INIT_START_TERMINAL_HOME, "home"),
+            (FIELD_MESH_INIT_START_TERMINAL_UID, "uid"),
+            (FIELD_MESH_INIT_START_TERMINAL_GID, "gid"),
+            (FIELD_MESH_INIT_START_TERMINAL_PTY, "pty"),
+            (FIELD_MESH_INIT_START_TERMINAL_ENV, "env"),
+            (FIELD_MESH_INIT_START_TERMINAL_CONTEXT, "context"),
+            (FIELD_MESH_INIT_START_TERMINAL_COMMAND, "command"),
+            (FIELD_MESH_INIT_START_TERMINAL_FD_COUNT, "fd_count"),
+            (FIELD_MESH_INIT_START_TERMINAL_COMPARTMENT, "compartment"),
+            (FIELD_MESH_INIT_START_TERMINAL_ARGV, "argv"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_REGISTER_NAMESPACE,
+        "register_namespace",
+        &[
+            (FIELD_MESH_INIT_REGISTER_NAMESPACE_NAME, "name"),
+            (FIELD_MESH_INIT_REGISTER_NAMESPACE_KIND, "kind"),
+            (FIELD_MESH_INIT_REGISTER_NAMESPACE_TARGET_PID, "target_pid"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_PIVOT,
+        "pivot",
+        &[
+            (FIELD_MESH_INIT_PIVOT_COMMAND, "command"),
+            (FIELD_MESH_INIT_PIVOT_ARGS, "args"),
+            (FIELD_MESH_INIT_PIVOT_ENV, "env"),
+            (FIELD_MESH_INIT_PIVOT_STOP_SERVICES, "stop_services"),
+            (FIELD_MESH_INIT_PIVOT_ROOT, "root"),
+            (FIELD_MESH_INIT_PIVOT_ROOT_MODE, "root_mode"),
+            (FIELD_MESH_INIT_PIVOT_OLD_ROOT, "old_root"),
+            (FIELD_MESH_INIT_PIVOT_MOVE_MOUNTS, "move_mounts"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_PREPARE_ACTIVATION,
+        "prepare_activation",
+        &[
+            (FIELD_MESH_INIT_PREPARE_ACTIVATION_NAME, "name"),
+            (FIELD_MESH_INIT_PREPARE_ACTIVATION_CONTEXT, "context"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_TERMINAL_RESIZE,
+        "terminal_resize",
+        &[
+            (FIELD_MESH_INIT_TERMINAL_RESIZE_TERMINAL_ID, "terminal_id"),
+            (FIELD_MESH_INIT_TERMINAL_RESIZE_COL_WIDTH, "col_width"),
+            (FIELD_MESH_INIT_TERMINAL_RESIZE_ROW_HEIGHT, "row_height"),
+            (FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_WIDTH, "pix_width"),
+            (FIELD_MESH_INIT_TERMINAL_RESIZE_PIX_HEIGHT, "pix_height"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_TERMINAL_COMMAND,
+        "terminal_command",
+        &[
+            (FIELD_MESH_INIT_TERMINAL_COMMAND_TERMINAL_ID, "terminal_id"),
+            (FIELD_MESH_INIT_TERMINAL_COMMAND_COMMAND, "command"),
+            (FIELD_MESH_INIT_TERMINAL_COMMAND_DATA, "data"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_PROCESS_ONLY,
+        "process_only",
+        &[(FIELD_MESH_INIT_PROCESS_ONLY_PID, "pid")],
+    ),
+    (
+        METHOD_MESH_INIT_CGROUP_PROCS,
+        "cgroup_procs",
+        &[(FIELD_MESH_INIT_CGROUP_PROCS_PATH, "path")],
+    ),
+    (
+        METHOD_MESH_INIT_CLEAR_REFS,
+        "clear_refs",
+        &[
+            (FIELD_MESH_INIT_CLEAR_REFS_PID, "pid"),
+            (FIELD_MESH_INIT_CLEAR_REFS_VALUE, "value"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_FREEZE_PROCESS,
+        "freeze_process",
+        &[
+            (FIELD_MESH_INIT_FREEZE_PROCESS_PID, "pid"),
+            (FIELD_MESH_INIT_FREEZE_PROCESS_FREEZE, "freeze"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_FREEZE_CGROUP,
+        "freeze_cgroup",
+        &[
+            (FIELD_MESH_INIT_FREEZE_CGROUP_PATH, "path"),
+            (FIELD_MESH_INIT_FREEZE_CGROUP_FREEZE, "freeze"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_CONFIG_DIR,
+        "config_dir",
+        &[
+            (FIELD_MESH_INIT_CONFIG_DIR_ACTION, "action"),
+            (FIELD_MESH_INIT_CONFIG_DIR_DIR, "dir"),
+            (FIELD_MESH_INIT_CONFIG_DIR_UID, "uid"),
+            (FIELD_MESH_INIT_CONFIG_DIR_GID, "gid"),
+            (FIELD_MESH_INIT_CONFIG_DIR_ROOT_DIR, "root_dir"),
+            (FIELD_MESH_INIT_CONFIG_DIR_WORKDIR, "workdir"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_EVENT,
+        "event",
+        &[
+            (FIELD_MESH_INIT_EVENT_NAME, "name"),
+            (FIELD_MESH_INIT_EVENT_SOURCE, "source"),
+            (FIELD_MESH_INIT_EVENT_DATA, "data"),
+            (FIELD_MESH_INIT_EVENT_EVENT, "event"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_HANDLER,
+        "handler",
+        &[
+            (FIELD_MESH_INIT_HANDLER_ACTION, "action"),
+            (FIELD_MESH_INIT_HANDLER_NAME, "name"),
+            (FIELD_MESH_INIT_HANDLER_EVENT, "event"),
+            (FIELD_MESH_INIT_HANDLER_MATCH, "match"),
+            (FIELD_MESH_INIT_HANDLER_DO, "do"),
+            (FIELD_MESH_INIT_HANDLER_SERVICE, "service"),
+            (FIELD_MESH_INIT_HANDLER_CALL_METHOD, "call_method"),
+            (FIELD_MESH_INIT_HANDLER_PARAMS, "params"),
+            (FIELD_MESH_INIT_HANDLER_PASS_EVENT, "pass_event"),
+            (FIELD_MESH_INIT_HANDLER_COOLDOWN_MS, "cooldown_ms"),
+            (FIELD_MESH_INIT_HANDLER_ONCE, "once"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_SCHEDULE_JOB,
+        "schedule_job",
+        &[(FIELD_MESH_INIT_SCHEDULE_JOB_CONFIG, "config")],
+    ),
+    (
+        METHOD_MESH_INIT_CANCEL_JOB,
+        "cancel_job",
+        &[(FIELD_MESH_INIT_CANCEL_JOB_NAME, "name")],
+    ),
+    (METHOD_MESH_INIT_LIST_JOBS, "list_jobs", &[]),
+    (
+        METHOD_MESH_INIT_ENQUEUE_WORK,
+        "enqueue_work",
+        &[
+            (FIELD_MESH_INIT_ENQUEUE_WORK_JOB_NAME, "job_name"),
+            (FIELD_MESH_INIT_ENQUEUE_WORK_WORK, "work"),
+        ],
+    ),
+    (
+        METHOD_MESH_INIT_JOB_FINISHED,
+        "job_finished",
+        &[
+            (FIELD_MESH_INIT_JOB_FINISHED_NAME, "name"),
+            (FIELD_MESH_INIT_JOB_FINISHED_RESCHEDULE, "reschedule"),
+            (FIELD_MESH_INIT_JOB_FINISHED_RESULT, "result"),
+        ],
+    ),
+];
 
-/// Public, generated schema used to translate tagged-CBOR identities back into
-/// the existing serde `Request` enum. The schema is embedded with the daemon
-/// so a client and server cannot silently disagree because a runtime file
-/// changed.
-static CONTROL_CATALOG: LazyLock<TaggedCatalog> = LazyLock::new(|| {
-    TaggedCatalog::from_tools_json(&CONTROL_TOOLS_JSON)
-        .expect("mesh-init generated tools.json must be a valid tagged catalog")
-});
-
-/// Common `mesh.*` and `trace.*` RPC registry backed by the embedded catalog.
-static CONTROL_REGISTRY: LazyLock<mesh::registry::ServiceRegistry> = LazyLock::new(|| {
-    mesh::registry::ServiceRegistry::new("mesh-init").with_tools_json(CONTROL_TOOLS_JSON.clone())
-});
+/// File-backed `mesh.*` / `trace.*` registry resolving `tools.json` dynamically.
+fn control_registry() -> mesh::registry::ServiceRegistry {
+    mesh::registry::ServiceRegistry::new("mesh-init")
+}
 
 /// Resolve the configured maximum number of concurrent control-socket
 /// connections from the `MESH_INIT_MAX_CONTROL_CONNECTIONS` env var.
@@ -67,7 +299,7 @@ fn max_control_connections() -> usize {
         .unwrap_or(DEFAULT_MAX_CONTROL_CONNECTIONS)
 }
 
-/// UDS control server that dispatches JSON-lines protocol requests to the daemon.
+/// UDS control server that dispatches FVal4 `SOCK_SEQPACKET` requests to the daemon.
 pub struct ControlServer {
     socket_path: String,
     daemon: Arc<Daemon>,
@@ -84,7 +316,7 @@ impl ControlServer {
         }
     }
 
-    /// Run the control server accept loop.
+    /// Run the control server accept loop on `mesh.sock.fval` (`SOCK_SEQPACKET`).
     ///
     /// Removes any stale socket file, binds, and accepts connections in a loop.
     /// Each connection is handled in a separate task.
@@ -93,38 +325,21 @@ impl ControlServer {
         // Refuse to steal sockets owned by a live daemon. A stale socket left
         // behind by a crashed daemon never accepts connections, so only a
         // successful `status` round-trip blocks the re-bind.
-        if (std::path::Path::new(&seqpacket_path).exists()
+        if std::path::Path::new(&seqpacket_path).exists()
             && tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 probe_seqpacket_live(&seqpacket_path),
             )
             .await
-            .is_ok_and(|res| res.is_ok()))
-            || (std::path::Path::new(&self.socket_path).exists()
-                && tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    send_request(&self.socket_path, &Request::Status { name: None }),
-                )
-                .await
-                .is_ok_and(|res| res.is_ok()))
+            .is_ok_and(|res| res.is_ok())
         {
             return Err(anyhow::anyhow!(
-                "mesh-init control socket {} is owned by a live daemon",
-                self.socket_path
+                "mesh-init control socket {seqpacket_path} is owned by a live daemon"
             ));
         }
 
-        // Clean up stale socket
-        if let Err(error) = std::fs::remove_file(&self.socket_path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error).with_context(|| {
-                format!("remove stale mesh-init control socket {}", self.socket_path)
-            });
-        }
-
         // Ensure parent directory exists
-        if let Some(parent) = std::path::Path::new(&self.socket_path).parent() {
+        if let Some(parent) = std::path::Path::new(&seqpacket_path).parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!(
                     "create mesh-init control socket directory {}",
@@ -150,87 +365,29 @@ impl ControlServer {
             }
         }
 
-        let listener = UnixListener::bind(&self.socket_path)
-            .with_context(|| format!("bind mesh-init control socket {}", self.socket_path))?;
-        if unsafe { libc::getuid() } == 0
-            && let Ok(path) = std::ffi::CString::new(self.socket_path.as_str())
-        {
-            let _ =
-                unsafe { libc::chown(path.as_ptr(), u32::MAX, mesh::auth::DEFAULT_SSH_MESH_UID) };
-        }
-
-        // The socket is locally discoverable/connectable; requests are
-        // authorized by the mesh-init protocol after peer credentials are read.
-        let mut perms = std::fs::metadata(&self.socket_path)
-            .with_context(|| format!("stat mesh-init control socket {}", self.socket_path))?
-            .permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o666);
-        std::fs::set_permissions(&self.socket_path, perms).with_context(|| {
-            format!(
-                "set permissions on mesh-init control socket {}",
-                self.socket_path
-            )
-        })?;
-
-        if let Err(error) = std::fs::remove_file(&seqpacket_path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error).with_context(|| {
-                format!("remove stale mesh-init seqpacket socket {seqpacket_path}")
-            });
-        }
-        let seqpacket_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seqpacket_path)?;
+        let seqpacket_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(
+            std::path::Path::new(&seqpacket_path),
+        )
+        .with_context(|| format!("bind mesh-init seqpacket socket {seqpacket_path}"))?;
         if unsafe { libc::getuid() } == 0
             && let Ok(path) = std::ffi::CString::new(seqpacket_path.as_str())
         {
             let _ =
                 unsafe { libc::chown(path.as_ptr(), u32::MAX, mesh::auth::DEFAULT_SSH_MESH_UID) };
         }
-        let mut seqpacket_perms = std::fs::metadata(&seqpacket_path)?.permissions();
+        // The socket is locally discoverable/connectable; requests are
+        // authorized by the mesh-init protocol after peer credentials are read.
+        let mut seqpacket_perms = std::fs::metadata(&seqpacket_path)
+            .with_context(|| format!("stat mesh-init seqpacket socket {seqpacket_path}"))?
+            .permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut seqpacket_perms, 0o666);
-        std::fs::set_permissions(&seqpacket_path, seqpacket_perms)?;
-        let seqpacket_daemon = self.daemon.clone();
-        let seqpacket_slots = self.connection_slots.clone();
-        let seqpacket_task = tokio::spawn(async move {
-            let mut shutdown_rx = seqpacket_daemon.shutdown_tx.subscribe();
-            loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let stream = tokio::select! {
-                    result = seqpacket_listener.accept() => match result {
-                        Ok(stream) => stream,
-                        Err(error) => { error!(%error, "seqpacket_control_accept_failed"); continue; }
-                    },
-                    _ = shutdown_rx.changed() => { if *shutdown_rx.borrow() { break; } continue; }
-                };
-                let (peer_uid, peer_gid) = match stream.peer_cred() {
-                    Ok(cred) => cred,
-                    Err(error) => {
-                        warn!(%error, "seqpacket_peer_credentials_failed");
-                        continue;
-                    }
-                };
-                let permit = match seqpacket_slots.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
-                let daemon = seqpacket_daemon.clone();
-                tokio::spawn(async move {
-                    if let Err(error) =
-                        handle_seqpacket_connection(stream, daemon, peer_uid, peer_gid).await
-                    {
-                        error!(%error, "seqpacket_control_connection_error");
-                    }
-                    drop(permit);
-                });
-            }
-        });
+        std::fs::set_permissions(&seqpacket_path, seqpacket_perms).with_context(|| {
+            format!("set permissions on mesh-init seqpacket socket {seqpacket_path}")
+        })?;
 
-        info!(path = %self.socket_path, seqpacket_path, "control_server_listening");
+        info!(seqpacket_path, "control_server_listening");
 
         let current_uid = unsafe { libc::getuid() };
-
         let mut shutdown_rx = self.daemon.shutdown_tx.subscribe();
 
         loop {
@@ -239,16 +396,14 @@ impl ControlServer {
                 break;
             }
             let stream = tokio::select! {
-                res = listener.accept() => {
-                    match res {
-                        Ok((stream, _)) => stream,
-                        Err(e) => {
-                            error!(error = %e, "control_accept_failed");
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            continue;
-                        }
+                result = seqpacket_listener.accept() => match result {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        error!(%error, "seqpacket_control_accept_failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
                     }
-                }
+                },
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         info!("control_server_stopping");
@@ -257,49 +412,34 @@ impl ControlServer {
                     continue;
                 }
             };
-
-            // Verify peer credentials
-            let peer_cred = match stream.peer_cred() {
+            let (peer_uid, peer_gid) = match stream.peer_cred() {
                 Ok(cred) => cred,
-                Err(e) => {
-                    warn!(error = %e, "get_peer_credentials_failed");
+                Err(error) => {
+                    warn!(%error, "seqpacket_peer_credentials_failed");
                     continue;
                 }
             };
-
-            let peer_uid = peer_cred.uid();
-            let peer_gid = peer_cred.gid();
-
-            // Admit the connection so request-level policy can distinguish the
-            // safe `reload` operation from privileged lifecycle/observer calls.
-            // Rejecting here made it impossible for an ordinary user to ask
-            // mesh-init to refresh service configuration.
             debug!(
                 peer_uid,
                 peer_gid, current_uid, "control_connection_admitted"
             );
-
-            debug!(peer_uid, "control_connection_accepted");
-
-            let daemon = self.daemon.clone();
-            let slots = self.connection_slots.clone();
-            // Acquire a connection-slot permit; if the daemon is at capacity,
-            // wait for a slot to free up rather than spawning unbounded tasks.
-            let permit = match slots.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(error = %e, "connection_semaphore_closed");
+            let permit = match self.connection_slots.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    error!(%error, "connection_semaphore_closed");
                     continue;
                 }
             };
+            let daemon = self.daemon.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(stream, daemon, peer_uid, peer_gid).await {
-                    error!(error = %e, "control_connection_error");
+                if let Err(error) =
+                    handle_seqpacket_connection(stream, daemon, peer_uid, peer_gid).await
+                {
+                    error!(%error, "seqpacket_control_connection_error");
                 }
                 drop(permit);
             });
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), seqpacket_task).await;
         Ok(())
     }
 }
@@ -310,234 +450,115 @@ async fn handle_seqpacket_connection(
     peer_uid: u32,
     peer_gid: u32,
 ) -> Result<()> {
-    while let Some((record, fds)) = stream.recv_cbor_record().await? {
-        let id = record
-            .id
-            .clone()
-            .context("tagged-CBOR request missing id")?;
-        if let Some(method) = common_method_from_tagged(&record) {
-            if crate::compartment::blocked_peer(peer_uid) {
-                anyhow::bail!("compartment peers may only manage their own jobs");
-            }
-            if !fds.is_empty() {
-                stream
-                    .send_cbor_record(
-                        &response_error(
-                            id,
-                            "common method does not accept passed file descriptors".into(),
-                        ),
-                        &[],
-                    )
-                    .await?;
-                continue;
-            }
-            if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
-                stream
-                    .send_cbor_record(
-                        &response_error(
-                            id,
-                            format!(
-                                "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
-                            )
-                            .into(),
-                        ),
-                        &[],
-                    )
-                    .await?;
-                continue;
-            }
-            if let Some(response) = CONTROL_REGISTRY.dispatch_tagged(&record).await? {
-                stream.send_cbor_record(&response, &[]).await?;
-                continue;
-            }
+    while let Some((record, fds)) = stream.recv_fval_record().await? {
+        let (response, close_after) =
+            dispatch_control_record(&daemon, record, fds, peer_uid, peer_gid).await?;
+        stream.send_fval_record(&response, &[]).await?;
+        if close_after {
+            break;
         }
-        let request = match decode_tagged_request(&record) {
-            Ok(request) => request,
-            Err(error) => {
-                let response = response_ok(
-                    id,
-                    serde_json::to_value(Response::err(format!("invalid request: {error}")))?,
-                );
-                stream.send_cbor_record(&response, &[]).await?;
-                continue;
-            }
-        };
-        check_job_peer(&request, peer_uid)?;
-        let response = match request {
-            ControlRequest::Core(Request::Shutdown) => {
-                if !fds.is_empty() {
-                    Response::err("shutdown does not accept passed file descriptors")
-                } else {
-                    schedule_and_spawn_shutdown(&daemon, peer_uid, 100).await.0
-                }
-            }
-            ControlRequest::Pivot(req) => {
-                if !fds.is_empty() {
-                    Response::err("pivot does not accept passed file descriptors")
-                } else {
-                    let (response, scheduled) =
-                        schedule_and_spawn_pivot(&daemon, req, peer_uid, 50);
-                    if scheduled {
-                        let response = response_ok(id, serde_json::to_value(response)?);
-                        stream.send_cbor_record(&response, &[]).await?;
-                        break;
-                    }
-                    response
-                }
-            }
-            ControlRequest::Core(
-                request @ (Request::StartTerminal { .. } | Request::RegisterNamespace { .. }),
-            ) => {
-                daemon
-                    .handle_request_with_fds(request, fds, peer_uid, peer_gid)
-                    .await
-            }
-            ControlRequest::Core(request) => {
-                if !fds.is_empty() {
-                    Response::err("request does not accept passed file descriptors")
-                } else {
-                    daemon.handle_request(request, peer_uid, peer_gid).await
-                }
-            }
-            ControlRequest::Common { method, params } => {
-                if !fds.is_empty() {
-                    Response::err("common method does not accept passed file descriptors")
-                } else if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid)
-                {
-                    Response::err(format!(
-                        "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
-                    ))
-                } else {
-                    match CONTROL_REGISTRY.dispatch(&method, &params).await {
-                        mesh::registry::CommonDispatch::Response(response) => response,
-                        mesh::registry::CommonDispatch::NotHandled => {
-                            Response::err(format!("unsupported common method: {method}"))
-                        }
-                    }
-                }
-            }
-        };
-        let response = response_ok(id, serde_json::to_value(response)?);
-        stream.send_cbor_record(&response, &[]).await?;
     }
     Ok(())
 }
 
-/// Handle a single JSON-RPC 2.0 stream control connection.
-///
-/// Programmatic callers should prefer `mesh.sock.fval` (`SOCK_SEQPACKET`,
-/// Tagged-CBOR with atomic `SCM_RIGHTS` descriptor passing); this stream
-/// endpoint retains JSON-RPC 2.0 JSONL compatibility.
-async fn handle_connection(
-    stream: tokio::net::UnixStream,
-    daemon: Arc<Daemon>,
+async fn dispatch_control_record(
+    daemon: &Arc<Daemon>,
+    record: TaggedRecord,
+    fds: Vec<OwnedFd>,
     peer_uid: u32,
     peer_gid: u32,
-) -> Result<()> {
-    let mut stream = stream;
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let bytes_read = read_json_line(&mut stream, &mut line).await?;
-        if bytes_read == 0 {
-            break; // Client disconnected
+) -> Result<(TaggedRecord, bool)> {
+    let id = record
+        .id
+        .clone()
+        .context("tagged-CBOR request missing id")?;
+    if let Some(method) = common_method_from_tagged(&record) {
+        if crate::compartment::blocked_peer(peer_uid) {
+            anyhow::bail!("compartment peers may only manage their own jobs");
         }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !fds.is_empty() {
+            return Ok((
+                response_error(
+                    id,
+                    "common method does not accept passed file descriptors".into(),
+                ),
+                false,
+            ));
         }
-
-        let (format, parsed_result) = parse_jsonrpc_control_line(trimmed);
-        if let Ok(request) = &parsed_result {
-            check_job_peer(request, peer_uid)?;
-        }
-
-        let response = match parsed_result {
-            Ok(ControlRequest::Core(request)) => {
-                debug!(request = ?request, "request_received");
-                match request {
-                    request @ (Request::StartTerminal { .. }
-                    | Request::RegisterNamespace { .. }) => {
-                        let mut std_stream = stream.into_std()?;
-                        std_stream.set_nonblocking(false)?;
-                        let fds = recv_fds(&std_stream)?;
-                        let response = daemon
-                            .handle_request_with_fds(request, fds, peer_uid, peer_gid)
-                            .await;
-                        let response_str = mesh::jsonl::format_response(response, &format)?;
-                        std_stream.write_all(response_str.as_bytes())?;
-                        std_stream.write_all(b"\n")?;
-                        std_stream.flush()?;
-                        std_stream.set_nonblocking(true)?;
-                        stream = tokio::net::UnixStream::from_std(std_stream)?;
-                        continue;
-                    }
-                    Request::Shutdown => {
-                        let (response, scheduled) =
-                            schedule_and_spawn_shutdown(&daemon, peer_uid, 100).await;
-                        if scheduled {
-                            let response_str = mesh::jsonl::format_response(response, &format)?;
-                            stream.write_all(response_str.as_bytes()).await?;
-                            stream.write_all(b"\n").await?;
-                            stream.flush().await?;
-                            break;
-                        }
-                        response
-                    }
-                    request => daemon.handle_request(request, peer_uid, peer_gid).await,
-                }
-            }
-            Ok(ControlRequest::Pivot(req)) => {
-                let (response, scheduled) = schedule_and_spawn_pivot(&daemon, req, peer_uid, 50);
-                if scheduled {
-                    let response_str = mesh::jsonl::format_response(response, &format)?;
-                    stream.write_all(response_str.as_bytes()).await?;
-                    stream.write_all(b"\n").await?;
-                    stream.flush().await?;
-                    break;
-                }
-                response
-            }
-            Ok(ControlRequest::Common { method, params }) => {
-                if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
-                    Response::err(format!(
+        if is_mutating_common_method(&method) && !is_admin_peer_authorized(peer_uid) {
+            return Ok((
+                response_error(
+                    id,
+                    format!(
                         "permission denied: {method} requires root or admin UID (or daemon UID when unprivileged); peer UID {peer_uid} is not authorized"
-                    ))
-                } else {
-                    match CONTROL_REGISTRY.dispatch(&method, &params).await {
-                        mesh::registry::CommonDispatch::Response(response) => response,
-                        mesh::registry::CommonDispatch::NotHandled => {
-                            Response::err(format!("unsupported common method: {method}"))
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "invalid_request");
-                Response::err(format!("invalid request: {}", e))
-            }
-        };
-
-        let response_str = mesh::jsonl::format_response(response, &format)?;
-        stream.write_all(response_str.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
+                    )
+                    .into(),
+                ),
+                false,
+            ));
+        }
+        if let Some(response) = control_registry().dispatch_tagged(&record).await? {
+            return Ok((response, false));
+        }
     }
-
-    debug!("control_connection_closed");
-    Ok(())
+    let request = match decode_tagged_request(&record) {
+        Ok(request) => request,
+        Err(error) => {
+            let response = response_ok(
+                id,
+                serde_json::to_value(Response::err(format!("invalid request: {error}")))?,
+            );
+            return Ok((response, false));
+        }
+    };
+    check_job_peer(&request, peer_uid)?;
+    let (response, close_after) = match request {
+        ControlRequest::Core(Request::Shutdown) => {
+            if !fds.is_empty() {
+                (
+                    Response::err("shutdown does not accept passed file descriptors"),
+                    false,
+                )
+            } else {
+                schedule_and_spawn_shutdown(daemon, peer_uid, 100).await
+            }
+        }
+        ControlRequest::Pivot(req) => {
+            if !fds.is_empty() {
+                (
+                    Response::err("pivot does not accept passed file descriptors"),
+                    false,
+                )
+            } else {
+                schedule_and_spawn_pivot(daemon, req, peer_uid, 50)
+            }
+        }
+        ControlRequest::Core(
+            request @ (Request::StartTerminal { .. } | Request::RegisterNamespace { .. }),
+        ) => (
+            daemon
+                .handle_request_with_fds(request, fds, peer_uid, peer_gid)
+                .await,
+            false,
+        ),
+        ControlRequest::Core(request) => {
+            if !fds.is_empty() {
+                (
+                    Response::err("request does not accept passed file descriptors"),
+                    false,
+                )
+            } else {
+                (daemon.handle_request(request, peer_uid, peer_gid).await, false)
+            }
+        }
+    };
+    Ok((response_ok(id, serde_json::to_value(response)?), close_after))
 }
 
 #[derive(Debug)]
 enum ControlRequest {
     Core(Request),
     Pivot(crate::exec::ExecRequest),
-    Common {
-        method: String,
-        params: serde_json::Map<String, serde_json::Value>,
-    },
 }
 
 fn check_job_peer(request: &ControlRequest, uid: u32) -> Result<()> {
@@ -661,154 +682,79 @@ async fn schedule_and_spawn_shutdown(
     (Response::ok(), true)
 }
 
-fn parse_jsonrpc_control_line(
-    trimmed: &str,
-) -> (
-    mesh::jsonl::ProtocolFormat,
-    std::result::Result<ControlRequest, String>,
-) {
-    if !trimmed.starts_with('{') {
-        return (
-            mesh::jsonl::ProtocolFormat::JsonRpc { id: None },
-            Err("JSON requests must use JSON-RPC 2.0".to_string()),
-        );
+/// Encode a `mesh-init` method call into a compact tagged record using the
+/// generated wire ID table.
+fn encode_tagged_request(method: &str, params: serde_json::Value) -> Result<TaggedRecord> {
+    let method = method.strip_prefix("mesh-init.").unwrap_or(method);
+    let (method_id, _, fields) = MESH_INIT_METHODS
+        .iter()
+        .find(|(_, name, _)| *name == method)
+        .with_context(|| format!("unknown mesh-init method {method:?}"))?;
+    let mut env = BTreeMap::new();
+    match params {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let (tag, _) = fields
+                    .iter()
+                    .find(|(_, name)| *name == key.as_str())
+                    .with_context(|| format!("unknown field {key:?} for mesh-init.{method}"))?;
+                env.insert(NameOrTag::Tag(*tag), value);
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => bail!("mesh-init.{method} params must be an object"),
     }
-    let (format, raw) = mesh::jsonl::parse_raw_request(trimmed);
-    let raw = match raw {
-        Ok(raw) => raw,
-        Err(err) => return (format, Err(err)),
-    };
-    let method = raw
-        .method
-        .strip_prefix("mesh-init.")
-        .unwrap_or(&raw.method)
-        .to_owned();
-    if is_common_method_name(&method) {
-        return (
-            format,
-            Ok(ControlRequest::Common {
-                method,
-                params: raw.params,
-            }),
-        );
-    }
-    if method == "pivot" {
-        let parsed =
-            crate::exec::ExecRequest::from_json_value(&serde_json::Value::Object(raw.params))
-                .map(ControlRequest::Pivot)
-                .map_err(|err| err.to_string());
-        return (format, parsed);
-    }
-    let mut map = raw.params;
-    map.insert("method".to_owned(), serde_json::Value::String(method));
-    let parsed = serde_json::from_value::<Request>(serde_json::Value::Object(map))
-        .map(ControlRequest::Core)
-        .map_err(|err| format!("Failed to deserialize request: {err}"));
-    (format, parsed)
+    Ok(TaggedRecord {
+        component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+        method: NameOrTag::Tag(*method_id),
+        id: Some(serde_json::json!(1)),
+        env,
+        ..Default::default()
+    })
 }
 
-/// Reconstruct the stable public method and field names before invoking the
-/// existing serde-based service handler. The shared catalog accepts both
-/// compact numeric IDs and public names, then keeps tags out of service code.
+/// Reconstruct the stable public method and field names using the generated
+/// wire ID table before invoking the existing serde-based service handler.
 fn decode_tagged_request(record: &TaggedRecord) -> Result<ControlRequest> {
-    let mut value = CONTROL_CATALOG.documented_request(record)?;
-    let method = value
-        .get("method")
-        .and_then(serde_json::Value::as_str)
-        .context("tagged-CBOR record has no documented mesh-init method")?
-        .to_owned();
-    let method = method
-        .strip_prefix("mesh-init.")
-        .context("tagged-CBOR method is outside the mesh-init public catalog")?;
-    if method == "pivot" {
+    match &record.component {
+        NameOrTag::Tag(COMPONENT_MESH_INIT) => {}
+        NameOrTag::Name(name) if name == "mesh-init" => {}
+        _ => bail!("tagged-CBOR method is outside the public catalog"),
+    }
+    let (_, method_name, fields) = match &record.method {
+        NameOrTag::Tag(tag) => MESH_INIT_METHODS.iter().find(|(id, _, _)| id == tag),
+        NameOrTag::Name(name) => MESH_INIT_METHODS.iter().find(|(_, n, _)| *n == name.as_str()),
+    }
+    .ok_or_else(|| anyhow::anyhow!("tagged-CBOR method is outside the public catalog"))?;
+    let mut map = serde_json::Map::new();
+    for (key, value) in &record.env {
+        let field_name = match key {
+            NameOrTag::Tag(tag) => fields
+                .iter()
+                .find(|(id, _)| id == tag)
+                .map(|(_, n)| *n)
+                .with_context(|| format!("unknown field tag {tag} for mesh-init.{method_name}"))?,
+            NameOrTag::Name(name) => fields
+                .iter()
+                .find(|(_, n)| *n == name.as_str())
+                .map(|(_, n)| *n)
+                .with_context(|| {
+                    format!("unknown field {name:?} for mesh-init.{method_name}")
+                })?,
+        };
+        map.insert(field_name.to_owned(), value.clone());
+    }
+    map.insert(
+        "method".to_owned(),
+        serde_json::Value::String((*method_name).to_owned()),
+    );
+    let value = serde_json::Value::Object(map);
+    if *method_name == "pivot" {
         return crate::exec::ExecRequest::from_json_value(&value).map(ControlRequest::Pivot);
     }
-    value["method"] = serde_json::Value::String(method.to_owned());
     serde_json::from_value(value)
         .map(ControlRequest::Core)
         .context("deserialize tagged mesh-init request")
-}
-
-async fn read_json_line(stream: &mut tokio::net::UnixStream, line: &mut String) -> Result<usize> {
-    // Read raw bytes into a Vec, then convert to a String. Reading one byte
-    // at a time and casting u8→char corrupts multibyte UTF-8 sequences (each
-    // byte becomes a separate Unicode scalar, doubling/tripling their size).
-    // Also cap the line at 1 MiB to prevent unbounded reads from OOM-ing.
-    const MAX_LINE_LEN: usize = 1024 * 1024;
-    let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Ok(buf.len());
-        }
-        let b = byte[0];
-        buf.push(b);
-        if b == b'\n' {
-            break;
-        }
-        if buf.len() > MAX_LINE_LEN {
-            anyhow::bail!("control line exceeds {} bytes", MAX_LINE_LEN);
-        }
-    }
-    let len = buf.len();
-    // Strip a trailing newline for the String conversion.
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-    }
-    *line = String::from_utf8(buf)
-        .map_err(|e| anyhow::anyhow!("control line is not valid UTF-8: {}", e))?;
-    Ok(len)
-}
-
-/// Receive any number of file descriptors from a single `recvmsg`.
-///
-/// Returns all FDs from all `SCM_RIGHTS` cmsgs. Each FD has `FD_CLOEXEC` set
-/// to prevent it from leaking into child processes the daemon may spawn
-/// later. FDs received via `SCM_RIGHTS` do not inherit the sender's
-/// `FD_CLOEXEC` flag, so we set it explicitly.
-fn recv_fds(stream: &std::os::unix::net::UnixStream) -> Result<Vec<OwnedFd>> {
-    let mut buf = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut buf)];
-    // Accept up to 4 FDs in a single message; the kernel itself limits the
-    // number of FDs that can be passed in a single `SCM_RIGHTS` cmsg.
-    let mut cmsgspace = cmsg_space!([std::os::fd::RawFd; 4]);
-    let msg = recvmsg::<()>(
-        stream.as_raw_fd(),
-        &mut iov,
-        Some(&mut cmsgspace),
-        MsgFlags::empty(),
-    )?;
-
-    let mut fds = Vec::new();
-    for cmsg in msg.cmsgs()? {
-        if let ControlMessageOwned::ScmRights(raw_fds) = cmsg {
-            for raw in raw_fds {
-                // SAFETY: recvmsg transferred ownership of this descriptor.
-                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-                set_fd_cloexec(owned.as_raw_fd());
-                fds.push(owned);
-            }
-        }
-    }
-
-    if fds.is_empty() {
-        anyhow::bail!("missing passed file descriptor");
-    }
-    Ok(fds)
-}
-
-/// Set `FD_CLOEXEC` on a file descriptor. Best-effort.
-fn set_fd_cloexec(fd: i32) {
-    // SAFETY: fd is a valid open file descriptor; F_GETFD/F_SETFD are safe.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return;
-    }
-    if flags & libc::FD_CLOEXEC == 0 {
-        // SAFETY: as above.
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-    }
 }
 
 // ============================================================================
@@ -818,14 +764,14 @@ fn set_fd_cloexec(fd: i32) {
 async fn probe_seqpacket_live(seqpacket_path: &str) -> Result<()> {
     let stream = mesh::seqpacket::UnixSeqpacket::connect(seqpacket_path).await?;
     let record = TaggedRecord {
-        component: mesh::tagged::NameOrTag::Tag(3),
-        method: mesh::tagged::NameOrTag::Tag(1),
+        component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+        method: NameOrTag::Tag(METHOD_MESH_INIT_STATUS),
         id: Some(serde_json::json!(1)),
         ..Default::default()
     };
-    stream.send_cbor_record(&record, &[]).await?;
+    stream.send_fval_record(&record, &[]).await?;
     let (reply, _) = stream
-        .recv_cbor_record()
+        .recv_fval_record()
         .await?
         .context("mesh-init closed seqpacket status probe")?;
     anyhow::ensure!(
@@ -835,7 +781,7 @@ async fn probe_seqpacket_live(seqpacket_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Send a single JSON-RPC 2.0 request to a running daemon and return the response.
+/// Send a single Tagged-CBOR/FVal4 request to a running daemon and return the response.
 pub async fn send_request(socket_path: &str, request: &Request) -> Result<Response> {
     let mut params = serde_json::to_value(request)?;
     let method = params
@@ -857,47 +803,29 @@ async fn send_control(
     method: &str,
     params: serde_json::Value,
 ) -> Result<Response> {
-    let envelope = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-
-    let stream = tokio::net::UnixStream::connect(socket_path)
+    let record = encode_tagged_request(method, params)?;
+    let seq_path = seqpacket_socket_path(socket_path);
+    let stream = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
         .await
-        .with_context(|| format!("connect to mesh-init daemon at {}", socket_path))?;
-    let (reader, mut writer) = stream.into_split();
-
-    let request_json = serde_json::to_string(&envelope)?;
-    writer.write_all(request_json.as_bytes()).await?;
-    writer.write_all(b"\n").await?;
-    writer.flush().await?;
-
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    if line.trim().is_empty() {
-        anyhow::bail!("empty JSON-RPC response from {}", socket_path);
-    }
-
-    let val: serde_json::Value = serde_json::from_str(line.trim())?;
-    if val.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
-        anyhow::bail!("mesh-init response is not JSON-RPC 2.0");
-    }
-    if let Some(error) = val.get("error") {
+        .with_context(|| format!("connect to mesh-init daemon at {seq_path}"))?;
+    stream.send_fval_record(&record, &[]).await?;
+    let (reply, _) = stream
+        .recv_fval_record()
+        .await?
+        .context("empty FVal4 response from mesh-init seqpacket socket")?;
+    if let Some(error) = reply.error {
         let message = error
             .get("message")
             .and_then(serde_json::Value::as_str)
+            .or_else(|| error.as_str())
             .unwrap_or("unknown error")
             .to_string();
         return Ok(Response::err(message));
     }
-    let result = val
-        .get("result")
-        .cloned()
-        .context("mesh-init JSON-RPC response missing result")?;
-    Ok(Response::ok_with_data(result))
+    let result = reply
+        .result
+        .context("mesh-init FVal4 response missing result")?;
+    serde_json::from_value(result).context("decode mesh-init Response")
 }
 
 // ============================================================================
@@ -907,9 +835,196 @@ async fn send_control(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+
+    fn load_test_catalog() -> mesh::tagged::TaggedCatalog {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
+        let tools: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        mesh::tagged::TaggedCatalog::from_tools_json(&tools).unwrap()
+    }
+
+    #[test]
+    fn generated_wire_table_matches_proto() {
+        let proto_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proto/mesh-init.proto");
+        let raw = std::fs::read_to_string(&proto_path).expect("read proto/mesh-init.proto");
+        let stripped: String = raw
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut messages: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+        let mut cursor = stripped.as_str();
+        while let Some(pos) = cursor.find("message ") {
+            let after = &cursor[pos + "message ".len()..];
+            let Some(brace) = after.find('{') else {
+                break;
+            };
+            let msg_name = after[..brace].trim().to_owned();
+            let rest = &after[brace + 1..];
+            let Some(end) = rest.find('}') else {
+                panic!("unterminated message {msg_name}");
+            };
+            let body = &rest[..end];
+            let mut fields = Vec::new();
+            for stmt in body.split(';') {
+                let stmt = stmt.trim();
+                if stmt.is_empty() {
+                    continue;
+                }
+                let lhs = stmt.split('[').next().unwrap_or(stmt);
+                let Some((decl, tag_str)) = lhs.split_once('=') else {
+                    panic!("invalid field declaration in {msg_name}: {stmt:?}");
+                };
+                let tag: u32 = tag_str
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid tag in {msg_name}: {stmt:?}"));
+                let name = decl
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or_else(|| panic!("missing field name in {msg_name}: {stmt:?}"))
+                    .to_owned();
+                fields.push((tag, name));
+            }
+            messages.insert(msg_name, fields);
+            cursor = &rest[end + 1..];
+        }
+
+        let svc_start = stripped
+            .find("service MeshInit")
+            .expect("service MeshInit present");
+        let svc_rest = &stripped[svc_start..];
+        let svc_body_start = svc_rest.find('{').expect("service MeshInit opening brace");
+        let svc_body = &svc_rest[svc_body_start + 1..];
+
+        let comp_name = extract_proto_option_str(svc_body, "fval.component")
+            .expect("fval.component option");
+        assert_eq!(comp_name, "mesh-init");
+        let comp_id = extract_proto_option_u32(svc_body, "fval.component_id")
+            .expect("fval.component_id option");
+        assert_eq!(comp_id, COMPONENT_MESH_INIT);
+
+        let mut rpc_count = 0usize;
+        let mut rpc_cursor = svc_body;
+        while let Some(pos) = rpc_cursor.find("rpc ") {
+            let after = &rpc_cursor[pos + "rpc ".len()..];
+            let open_paren = after.find('(').expect("rpc request paren");
+            let close_paren = after[open_paren + 1..]
+                .find(')')
+                .map(|idx| open_paren + 1 + idx)
+                .expect("rpc request closing paren");
+            let req_msg = after[open_paren + 1..close_paren].trim();
+            let block_open = after[close_paren + 1..]
+                .find('{')
+                .map(|idx| close_paren + 1 + idx)
+                .expect("rpc options opening brace");
+            let block_close = after[block_open + 1..]
+                .find('}')
+                .map(|idx| block_open + 1 + idx)
+                .expect("rpc options closing brace");
+            let block = &after[block_open + 1..block_close];
+
+            let method_name =
+                extract_proto_option_str(block, "fval.method").expect("fval.method option");
+            let method_id =
+                extract_proto_option_u32(block, "fval.method_id").expect("fval.method_id option");
+
+            let (_, _, table_fields) = MESH_INIT_METHODS
+                .iter()
+                .find(|(id, name, _)| *id == method_id && *name == method_name)
+                .unwrap_or_else(|| {
+                    panic!("missing ({method_id}, {method_name}) from proto in MESH_INIT_METHODS")
+                });
+            let proto_fields = if req_msg == "Empty" {
+                &[][..]
+            } else {
+                messages
+                    .get(req_msg)
+                    .unwrap_or_else(|| panic!("missing proto message {req_msg}"))
+                    .as_slice()
+            };
+            assert_eq!(
+                proto_fields.len(),
+                table_fields.len(),
+                "field count drift for mesh-init.{method_name}"
+            );
+            for (tag, name) in proto_fields {
+                assert!(
+                    table_fields.iter().any(|(id, n)| id == tag && *n == name),
+                    "missing field ({tag}, {name}) from proto for mesh-init.{method_name}"
+                );
+            }
+            rpc_count += 1;
+            rpc_cursor = &after[block_close + 1..];
+        }
+        assert_eq!(
+            rpc_count,
+            MESH_INIT_METHODS.len(),
+            "method count drift between proto/mesh-init.proto and MESH_INIT_METHODS"
+        );
+    }
+
+    fn extract_proto_option_str<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("option ({key}) = \"");
+        let start = block.find(&needle)? + needle.len();
+        let end = block[start..].find('"')?;
+        Some(&block[start..start + end])
+    }
+
+    fn extract_proto_option_u32(block: &str, key: &str) -> Option<u32> {
+        let needle = format!("option ({key}) = ");
+        let start = block.find(&needle)? + needle.len();
+        let end = block[start..].find(';')?;
+        block[start..start + end].trim().parse().ok()
+    }
+
+    #[test]
+    fn generated_wire_table_matches_tools_json() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
+        let tools: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let arr = tools
+            .as_array()
+            .or_else(|| tools.get("tools").and_then(serde_json::Value::as_array))
+            .expect("tools array");
+        assert_eq!(
+            arr.len(),
+            MESH_INIT_METHODS.len(),
+            "method count drift between MESH_INIT_METHODS and resources/tools.json"
+        );
+        for tool in arr {
+            let full = tool["name"].as_str().expect("tool name");
+            let method = full.strip_prefix("mesh-init.").expect("mesh-init prefix");
+            let method_id = tool["x-method-index"].as_u64().expect("method index") as u32;
+            let comp_id = tool["x-component-index"]
+                .as_u64()
+                .expect("component index") as u32;
+            assert_eq!(comp_id, COMPONENT_MESH_INIT, "{full}");
+            let (_, _, fields) = MESH_INIT_METHODS
+                .iter()
+                .find(|(id, name, _)| *id == method_id && *name == method)
+                .unwrap_or_else(|| panic!("missing ({method_id}, {method}) in MESH_INIT_METHODS"));
+            let props = tool["inputSchema"]["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(props.len(), fields.len(), "field count drift for {full}");
+            for (prop_name, prop_val) in props {
+                let tag = prop_val["x-protobuf-index"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("missing tag on {full}.{prop_name}"))
+                    as u32;
+                assert!(
+                    fields.iter().any(|(id, n)| *id == tag && *n == prop_name),
+                    "missing field ({tag}, {prop_name}) for {full}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_protocol_roundtrip() {
@@ -1081,10 +1196,6 @@ mod tests {
         for request in [
             ControlRequest::Core(Request::Shutdown),
             ControlRequest::Core(Request::Status { name: None }),
-            ControlRequest::Common {
-                method: "mesh.lifecycle".into(),
-                params: Default::default(),
-            },
         ] {
             assert!(!is_job_request(&request));
         }
@@ -1131,19 +1242,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_request_uses_jsonrpc_against_handle_connection() {
+    async fn send_request_uses_fval4_seqpacket() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.fval");
         let daemon = Daemon::new(crate::daemon::DaemonConfig {
             config_dirs: Vec::new(),
             socket_path: sock_path.display().to_string(),
         });
-        let listener = UnixListener::bind(&sock_path).unwrap();
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, daemon, uid, gid).await
+            let stream = listener.accept().await.unwrap();
+            handle_seqpacket_connection(stream, daemon, uid, gid).await
         });
 
         let resp = send_request(
@@ -1157,87 +1269,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_connection_rejects_cbor_and_text_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new(crate::daemon::DaemonConfig {
-            config_dirs: Vec::new(),
-            socket_path: dir.path().join("mesh.sock").display().to_string(),
-        });
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
-        let server_task = tokio::spawn(handle_connection(server, daemon, uid, gid));
+    async fn seqpacket_connection_rejects_jsonrpc_and_text_packets() {
+        for payload in [
+            &br#"{"jsonrpc":"2.0","id":1,"method":"status","params":{}}"#[..],
+            &b"status name=x\n"[..],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock_path = dir.path().join("mesh.sock");
+            let seq_path = dir.path().join("mesh.sock.fval");
+            let daemon = Daemon::new(crate::daemon::DaemonConfig {
+                config_dirs: Vec::new(),
+                socket_path: sock_path.display().to_string(),
+            });
+            let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
+            let server_task = tokio::spawn(async move {
+                let server = listener.accept().await.unwrap();
+                handle_seqpacket_connection(server, daemon, uid, gid).await
+            });
 
-        let (reader, mut writer) = client.into_split();
-        let mut reader = BufReader::new(reader);
-
-        writer.write_all(b"status name=x\n").await.unwrap();
-        writer.flush().await.unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(v["jsonrpc"], "2.0");
-        assert!(v.get("error").is_some(), "{v:?}");
-
-        let cbor_bytes = mesh::cbor::encode_record(&TaggedRecord {
-            component: NameOrTag::Tag(3),
-            method: NameOrTag::Tag(1),
-            id: Some(json!(1)),
-            ..Default::default()
-        })
-        .unwrap();
-        writer.write_all(&cbor_bytes).await.unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        let n = reader.read_line(&mut line).await.unwrap();
-        drop(writer);
-        if n == 0 {
-            assert!(server_task.await.unwrap().is_err());
-        } else {
-            let v2: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            assert!(v2.get("error").is_some(), "{v2:?}");
-            server_task.await.unwrap().unwrap();
+            let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+                .await
+                .unwrap();
+            client.send_packet(payload, &[]).await.unwrap();
+            drop(client);
+            assert!(
+                server_task.await.unwrap().is_err(),
+                "non-FVal4 input must be rejected: {:?}",
+                String::from_utf8_lossy(payload)
+            );
         }
-    }
-
-    #[test]
-    fn test_rejects_incoming_flat_json_and_text() {
-        let (_, flat_err) =
-            parse_jsonrpc_control_line(r#"{"method":"status","name":"x","id":"req-id"}"#);
-        assert_eq!(flat_err.unwrap_err(), "JSON requests must use JSON-RPC 2.0");
-
-        let (_, text_err) = parse_jsonrpc_control_line("status name=x");
-        assert_eq!(text_err.unwrap_err(), "JSON requests must use JSON-RPC 2.0");
-    }
-
-    #[test]
-    fn test_parse_incoming_jsonrpc() {
-        let trimmed = r#"{"jsonrpc":"2.0","method":"status","params":{"name":"x"},"id":100}"#;
-        let (format, parsed) = parse_jsonrpc_control_line(trimmed);
-        assert!(matches!(
-            format,
-            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(serde_json::Value::Number(ref n)) } if n.as_i64() == Some(100)
-        ));
-        match parsed.unwrap() {
-            ControlRequest::Core(Request::Status { name }) => {
-                assert_eq!(name, Some("x".to_string()))
-            }
-            other => panic!("Expected Core(Status), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_format_response_jsonrpc() {
-        let response = Response::ok_with_data(serde_json::json!({"pid": 42}));
-        let format = mesh::jsonl::ProtocolFormat::JsonRpc {
-            id: Some(serde_json::json!(100)),
-        };
-        let formatted = mesh::jsonl::format_response(response, &format).unwrap();
-        let val: serde_json::Value = serde_json::from_str(&formatted).unwrap();
-        assert_eq!(val["jsonrpc"], "2.0");
-        assert_eq!(val["result"]["pid"], 42);
-        assert_eq!(val["id"], 100);
     }
 
     #[test]
@@ -1287,7 +1349,8 @@ mod tests {
             ControlRequest::Pivot(req) if req.command.is_none()
         ));
 
-        let argv_record = CONTROL_CATALOG
+        let test_catalog = load_test_catalog();
+        let argv_record = test_catalog
             .parse_argv(
                 "mesh-init.pivot",
                 &[
@@ -1311,7 +1374,7 @@ mod tests {
             other => panic!("expected ControlRequest::Pivot, got {other:?}"),
         }
 
-        let comma_record = CONTROL_CATALOG
+        let comma_record = test_catalog
             .parse_argv("mesh-init.pivot", &["args=one,two".to_owned()])
             .unwrap();
         match decode_tagged_request(&comma_record).unwrap() {
@@ -1323,40 +1386,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_jsonrpc_control_line_handles_pivot_and_rejects_text() {
+    fn encode_tagged_request_handles_status_and_pivot() {
+        let status = encode_tagged_request("status", json!({})).unwrap();
         assert!(matches!(
-            parse_jsonrpc_control_line(r#"{"jsonrpc":"2.0","id":1,"method":"status"}"#).1,
-            Ok(ControlRequest::Core(Request::Status { name: None }))
+            decode_tagged_request(&status).unwrap(),
+            ControlRequest::Core(Request::Status { name: None })
         ));
-        assert!(parse_jsonrpc_control_line("status name=x").1.is_err());
-        assert!(parse_jsonrpc_control_line("pivot args=a,b").1.is_err());
-
-        let (fmt, res) = parse_jsonrpc_control_line(
-            r#"{"jsonrpc":"2.0","id":5,"method":"mesh-init.pivot","params":{"command":"/sbin/init","args":["--unit=multi-user.target"],"env":{"A":"1"},"stop_services":false}}"#,
-        );
-        assert!(matches!(
-            fmt,
-            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(ref id) } if id == &json!(5)
-        ));
-        let req = match res.unwrap() {
-            ControlRequest::Pivot(req) => req,
-            other => panic!("expected Pivot, got {other:?}"),
-        };
-        assert_eq!(req.command.as_deref(), Some("/sbin/init"));
-        assert_eq!(req.args, Some(vec!["--unit=multi-user.target".to_string()]));
-        assert_eq!(req.env.get("A").map(String::as_str), Some("1"));
-        assert_eq!(req.stop_services, Some(false));
-
-        let (fmt2, res2) =
-            parse_jsonrpc_control_line(r#"{"jsonrpc":"2.0","id":6,"method":"pivot","params":{}}"#);
-        assert!(matches!(
-            fmt2,
-            mesh::jsonl::ProtocolFormat::JsonRpc { id: Some(ref id) } if id == &json!(6)
-        ));
-        match res2.unwrap() {
-            ControlRequest::Pivot(req) => assert!(req.command.is_none()),
+        let pivot = encode_tagged_request(
+            "mesh-init.pivot",
+            json!({
+                "command": "/sbin/init",
+                "args": ["--unit=multi-user.target"],
+                "env": {"A": "1"},
+                "stop_services": false
+            }),
+        )
+        .unwrap();
+        match decode_tagged_request(&pivot).unwrap() {
+            ControlRequest::Pivot(req) => {
+                assert_eq!(req.command.as_deref(), Some("/sbin/init"));
+                assert_eq!(req.args, Some(vec!["--unit=multi-user.target".to_string()]));
+                assert_eq!(req.env.get("A").map(String::as_str), Some("1"));
+                assert_eq!(req.stop_services, Some(false));
+            }
             other => panic!("expected Pivot, got {other:?}"),
         }
+        assert!(encode_tagged_request("pivot", json!({"unknown": true})).is_err());
     }
 
     #[test]
@@ -1643,8 +1698,30 @@ mod tests {
         assert!(!is_admin_peer_authorized_for(65534, 1000));
     }
 
-    #[tokio::test]
-    async fn seqpacket_control_dispatches_common_mesh_and_trace_rpcs() {
+    #[test]
+    fn seqpacket_control_dispatches_common_mesh_and_trace_rpcs() {
+        struct ResDirGuard(Option<std::ffi::OsString>);
+
+        impl Drop for ResDirGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe { std::env::set_var("MESH_RES_DIR", prev) },
+                    None => unsafe { std::env::remove_var("MESH_RES_DIR") },
+                }
+            }
+        }
+
+        let _guard = crate::env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("MESH_RES_DIR");
+        let res_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        unsafe { std::env::set_var("MESH_RES_DIR", &res_dir) };
+        let _res_guard = ResDirGuard(prev);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
         let seq_path = dir.path().join("mesh.sock.fval");
@@ -1778,90 +1855,20 @@ mod tests {
         drop(unauth_client);
 
         server_task.await.unwrap();
+        });
     }
 
-    #[tokio::test]
-    async fn jsonrpc_control_dispatches_common_mesh_and_trace_rpcs() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new(crate::daemon::DaemonConfig {
-            config_dirs: Vec::new(),
-            socket_path: dir.path().join("mesh.sock").display().to_string(),
-        });
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
-
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let server_task = tokio::spawn(handle_connection(server, daemon.clone(), uid, gid));
-
-        let (reader, mut writer) = client.into_split();
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-
-        for (id, method) in [
-            (71, "mesh.initialize"),
-            (72, "mesh.tools"),
-            (73, "trace.get_level"),
-        ] {
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": {}
-            });
-            writer
-                .write_all(format!("{req}\n").as_bytes())
-                .await
-                .unwrap();
-            writer.flush().await.unwrap();
-            line.clear();
-            reader.read_line(&mut line).await.unwrap();
-            let resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(resp["jsonrpc"], "2.0");
-            assert_eq!(resp["id"], id);
-            assert!(resp.get("result").is_some(), "{resp:?}");
-            if method == "mesh.tools" {
-                let names = resp["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
-                    .collect::<Vec<_>>();
-                assert!(names.contains(&"mesh-init.status"));
-                assert!(names.contains(&"mesh-init.freeze_cgroup"));
-            } else if method == "mesh.initialize" {
-                assert_eq!(resp["result"]["name"], "mesh-init");
-            } else if method == "trace.get_level" {
-                assert!(resp["result"]["level"].is_string());
-            }
+    #[test]
+    fn seqpacket_socket_path_ignores_empty_override() {
+        let _guard = crate::env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("MESH_INIT_SEQPACKET_SOCK");
+        unsafe { std::env::set_var("MESH_INIT_SEQPACKET_SOCK", "   ") };
+        let resolved = seqpacket_socket_path("/run/mesh/mesh-init/mesh.sock");
+        match prev {
+            Some(val) => unsafe { std::env::set_var("MESH_INIT_SEQPACKET_SOCK", val) },
+            None => unsafe { std::env::remove_var("MESH_INIT_SEQPACKET_SOCK") },
         }
-        drop(writer);
-        server_task.await.unwrap().unwrap();
-
-        let (unauth_client, unauth_server) = tokio::net::UnixStream::pair().unwrap();
-        let unauth_task = tokio::spawn(handle_connection(unauth_server, daemon, 65534, 65534));
-        let (unauth_reader, mut unauth_writer) = unauth_client.into_split();
-        let mut unauth_reader = BufReader::new(unauth_reader);
-        unauth_writer
-            .write_all(
-                br#"{"jsonrpc":"2.0","id":74,"method":"trace.set_level","params":{"level":"debug"}}"#,
-            )
-            .await
-            .unwrap();
-        unauth_writer.write_all(b"\n").await.unwrap();
-        unauth_writer.flush().await.unwrap();
-        line.clear();
-        unauth_reader.read_line(&mut line).await.unwrap();
-        let err_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(err_resp["id"], 74);
-        assert!(
-            err_resp["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("permission denied"),
-            "{err_resp:?}"
-        );
-        drop(unauth_writer);
-        unauth_task.await.unwrap().unwrap();
+        assert_eq!(resolved, "/run/mesh/mesh-init/mesh.sock.fval");
     }
 
     #[test]
@@ -2026,8 +2033,6 @@ mod tests {
 
     #[tokio::test]
     async fn socket_shutdown_enforces_control_request_hook_before_acknowledging() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
         let seq_path = dir.path().join("mesh.sock.fval");
@@ -2098,55 +2103,10 @@ rules = [
         seq_task.await.unwrap().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         assert!(!*daemon.shutdown_tx.borrow());
-
-        // 2. JSON-RPC stream path also denies Shutdown before acknowledging.
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let json_daemon = daemon.clone();
-        let json_task = tokio::spawn(handle_connection(server, json_daemon, uid, gid));
-        let (reader, mut writer) = client.into_split();
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-
-        writer
-            .write_all(br#"{"jsonrpc":"2.0","id":92,"method":"mesh-init.shutdown","params":{}}"#)
-            .await
-            .unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
-        reader.read_line(&mut line).await.unwrap();
-        let json_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(json_reply["id"], 92);
-        assert!(
-            json_reply["error"]["message"]
-                .as_str()
-                .is_some_and(|e| e.contains("shutdown blocked by policy")),
-            "{json_reply:?}"
-        );
-
-        // Connection remained open and daemon did not start shutting down.
-        line.clear();
-        writer
-            .write_all(br#"{"jsonrpc":"2.0","id":93,"method":"status","params":{}}"#)
-            .await
-            .unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
-        reader.read_line(&mut line).await.unwrap();
-        let status_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(status_reply["id"], 93);
-        assert!(status_reply.get("result").is_some(), "{status_reply:?}");
-
-        drop(writer);
-        drop(reader);
-        json_task.await.unwrap().unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        assert!(!*daemon.shutdown_tx.borrow());
     }
 
     #[tokio::test]
     async fn socket_pivot_in_vm_mode_rejects_before_scheduling_or_shutdown() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh.sock");
         let seq_path = dir.path().join("mesh.sock.fval");
@@ -2158,7 +2118,7 @@ rules = [
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
 
-        // 1. SEQPACKET Tagged-CBOR pivot request is rejected in VM mode.
+        // SEQPACKET FVal4 pivot request is rejected in VM mode.
         let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
         let seq_daemon = daemon.clone();
         let seq_task = tokio::spawn(async move {
@@ -2170,7 +2130,7 @@ rules = [
             .await
             .unwrap();
         seq_client
-            .send_cbor_record(
+            .send_fval_record(
                 &TaggedRecord {
                     component: NameOrTag::Tag(3),
                     method: NameOrTag::Tag(18),
@@ -2181,7 +2141,7 @@ rules = [
             )
             .await
             .unwrap();
-        let (seq_reply, _) = seq_client.recv_cbor_record().await.unwrap().unwrap();
+        let (seq_reply, _) = seq_client.recv_fval_record().await.unwrap().unwrap();
         assert_eq!(seq_reply.id, Some(json!(94)));
         let seq_res = seq_reply.result.unwrap();
         assert_eq!(seq_res["success"], false, "{seq_res:?}");
@@ -2193,36 +2153,6 @@ rules = [
         );
         drop(seq_client);
         seq_task.await.unwrap().unwrap();
-        assert!(!daemon.has_exec_target());
-        assert!(!*daemon.shutdown_tx.borrow());
-
-        // 2. JSON-RPC pivot request is also rejected without shutting down.
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let json_daemon = daemon.clone();
-        let json_task = tokio::spawn(handle_connection(server, json_daemon, uid, gid));
-        let (reader, mut writer) = client.into_split();
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-
-        writer
-            .write_all(br#"{"jsonrpc":"2.0","id":95,"method":"mesh-init.pivot","params":{}}"#)
-            .await
-            .unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
-        reader.read_line(&mut line).await.unwrap();
-        let json_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(json_reply["id"], 95);
-        assert!(
-            json_reply["error"]["message"]
-                .as_str()
-                .is_some_and(|e| e.contains("VM mode")),
-            "{json_reply:?}"
-        );
-        drop(writer);
-        drop(reader);
-        json_task.await.unwrap().unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert!(!daemon.has_exec_target());
         assert!(!*daemon.shutdown_tx.borrow());
     }
@@ -2333,6 +2263,166 @@ rules = [
         assert_eq!(handlers[0]["cooldown_ms"], 500);
 
         drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_seqpacket_when_allowed_and_keeps_open_when_denied() {
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // 1. Hook-denied shutdown keeps seqpacket open for follow-up Status.
+        let denied_dir = tempfile::tempdir().unwrap();
+        let denied_sock = denied_dir.path().join("mesh.sock");
+        let denied_seq = denied_dir.path().join("mesh.sock.fval");
+        std::fs::write(
+            denied_dir.path().join("policy.toml"),
+            r#"
+[Service]
+ExecStart = "/bin/true"
+
+[[Trigger]]
+name = "deny_shutdown"
+trigger = "control.request"
+rules = [
+  { when = 'action == "shutdown"', verdict = "deny", code = 403, reason = "shutdown blocked" }
+]
+"#,
+        )
+        .unwrap();
+        let denied_daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: vec![denied_dir.path().to_string_lossy().into_owned()],
+            socket_path: denied_sock.display().to_string(),
+        });
+        assert!(
+            denied_daemon
+                .handle_request(Request::Reload, uid, gid)
+                .await
+                .success
+        );
+
+        let denied_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&denied_seq).unwrap();
+        let seq_daemon = denied_daemon.clone();
+        let seq_task = tokio::spawn(async move {
+            let conn = denied_listener.accept().await.unwrap();
+            handle_seqpacket_connection(conn, seq_daemon, uid, gid).await
+        });
+        let seq_client = mesh::seqpacket::UnixSeqpacket::connect(&denied_seq)
+            .await
+            .unwrap();
+        seq_client
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+                    method: NameOrTag::Tag(METHOD_MESH_INIT_SHUTDOWN),
+                    id: Some(json!(303)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (denied_seq_reply, _) = seq_client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(denied_seq_reply.result.unwrap()["success"], false);
+        seq_client
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+                    method: NameOrTag::Tag(METHOD_MESH_INIT_STATUS),
+                    id: Some(json!(304)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (follow_up_seq, _) = seq_client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(follow_up_seq.id, Some(json!(304)));
+        assert_eq!(follow_up_seq.result.unwrap()["success"], true);
+        drop(seq_client);
+        seq_task.await.unwrap().unwrap();
+
+        // 2. Allowed shutdown returns success and closes seqpacket.
+        let allow_dir = tempfile::tempdir().unwrap();
+        let allow_sock = allow_dir.path().join("mesh.sock");
+        let allow_seq = allow_dir.path().join("mesh.sock.fval");
+        let allow_daemon_seq = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: allow_sock.display().to_string(),
+        });
+        let allow_listener = mesh::seqpacket::UnixSeqpacketListener::bind(&allow_seq).unwrap();
+        let allow_seq_task = tokio::spawn(async move {
+            let conn = allow_listener.accept().await.unwrap();
+            handle_seqpacket_connection(conn, allow_daemon_seq, uid, gid).await
+        });
+        let allow_seq_client = mesh::seqpacket::UnixSeqpacket::connect(&allow_seq)
+            .await
+            .unwrap();
+        allow_seq_client
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+                    method: NameOrTag::Tag(METHOD_MESH_INIT_SHUTDOWN),
+                    id: Some(json!(306)),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let (ok_seq_reply, _) = allow_seq_client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(ok_seq_reply.result.unwrap()["success"], true);
+        assert!(
+            allow_seq_client.recv_fval_record().await.unwrap().is_none(),
+            "seqpacket connection should close after allowed shutdown"
+        );
+        allow_seq_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pivot_closes_seqpacket_connection_after_scheduling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mesh.sock");
+        let seq_path = dir.path().join("mesh.sock.fval");
+        let target = dir.path().join("next-init");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: sock_path.display().to_string(),
+        });
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let server = listener.accept().await.unwrap();
+            handle_seqpacket_connection(server, daemon, uid, gid).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&seq_path)
+            .await
+            .unwrap();
+        let mut req = encode_tagged_request(
+            "pivot",
+            json!({
+                "command": target.display().to_string(),
+                "stop_services": false
+            }),
+        )
+        .unwrap();
+        req.id = Some(json!(310));
+        client.send_fval_record(&req, &[]).await.unwrap();
+        let (reply, _) = client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(reply.id, Some(json!(310)));
+        let res = reply.result.unwrap();
+        assert_eq!(res["success"], true, "{res:?}");
+        assert!(
+            client.recv_fval_record().await.unwrap().is_none(),
+            "seqpacket connection should close after scheduled pivot"
+        );
         server_task.await.unwrap().unwrap();
     }
 }

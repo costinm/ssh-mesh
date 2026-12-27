@@ -100,8 +100,8 @@ ssh_vm 'set -eu
 PATH=/opt/ssh-mesh/bin:$PATH
 export PATH
 mesh mesh-init mesh-init reload
-test -S /run/mesh/mesh-init/mesh.sock
-test "$(stat -c %a /run/mesh/mesh-init/mesh.sock)" = 666
+test -S /run/mesh/mesh-init/mesh.sock.fval
+test "$(stat -c %a /run/mesh/mesh-init/mesh.sock.fval)" = 666
 mesh mesh-init mesh-init status ssh-mesh >/dev/null
 for i in $(seq 1 60); do
   [ -S /run/mesh/ssh-mesh/mesh.sock ] && break

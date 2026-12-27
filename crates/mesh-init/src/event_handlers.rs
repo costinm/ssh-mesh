@@ -436,7 +436,10 @@ async fn call_local_service_rpc(
         let own_stream = Path::new(&daemon.config.socket_path);
         let own_cbor_str = crate::server::seqpacket_socket_path(&daemon.config.socket_path);
         let own_cbor = Path::new(&own_cbor_str);
-        if socket_path == own_stream || socket_path == own_cbor {
+        if socket_path == own_stream
+            || socket_path == own_cbor
+            || mesh::seqpacket::seqpacket_path(socket_path) == own_cbor
+        {
             return Err("re-entrant call to mesh-init control socket refused".to_owned());
         }
     }
@@ -475,10 +478,51 @@ async fn call_local_service_rpc(
     let catalog = mesh::rpc::resolve_catalog_for_target(service, Some(&full_method))
         .ok()
         .flatten();
-    let reply = mesh::rpc::RpcRegistry::default()
-        .call(&endpoint, &record, catalog.as_deref(), CALL_TIMEOUT)
-        .await
-        .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?;
+    let reply = if let mesh::rpc::RpcTransport::UdsStream(p) = &endpoint.transport {
+        let fval = mesh::seqpacket::seqpacket_path(p);
+        let call_fut = async {
+            match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
+                Ok(sock) => {
+                    let wire_record = catalog
+                        .as_deref()
+                        .map(|cat| cat.prepare_cbor_record(&record))
+                        .unwrap_or_else(|| record.clone());
+                    sock.send_fval_record(&wire_record, &[]).await?;
+                    let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                        anyhow::bail!("seqpacket endpoint {} closed without a response", fval.display());
+                    };
+                    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
+                    Ok::<_, anyhow::Error>(Some(reply))
+                }
+                Err(seq_err) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
+                    Err(seq_err).map_err(|_| {
+                        anyhow::anyhow!("unsupported text RPC encoding for {service:?}")
+                    })
+                }
+                Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
+                    Ok(stream) => {
+                        mesh::rpc::call_stream(
+                            stream,
+                            &record,
+                            catalog.as_deref(),
+                            &mesh::rpc::RpcEncoding::TaggedCbor,
+                        )
+                        .await
+                    }
+                    Err(_) => Err(seq_err),
+                },
+            }
+        };
+        tokio::time::timeout(CALL_TIMEOUT, call_fut)
+            .await
+            .map_err(|_| format!("RPC call {full_method} to {service}: timed out"))?
+            .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
+    } else {
+        mesh::rpc::RpcRegistry::default()
+            .call(&endpoint, &record, catalog.as_deref(), CALL_TIMEOUT)
+            .await
+            .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
+    };
     if let Some(rec) = reply {
         mesh::rpc::unwrap_rpc_result(&rec)
             .map(|_| ())
@@ -882,23 +926,21 @@ cooldown_ms = 2000
     async fn dispatcher_invokes_uds_service_on_matching_net_event() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("lmesh.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let seq_path = dir.path().join("lmesh.sock.fval");
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&seq_path).unwrap();
 
         let (called_tx, called_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
         tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            if let Ok((stream, _)) = listener.accept().await {
-                let (reader, mut writer) = stream.into_split();
-                let mut lines = BufReader::new(reader).lines();
-                if let Ok(Some(line)) = lines.next_line().await {
-                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                    let id = v.get("id").cloned().unwrap_or(json!(1));
-                    let _ = called_tx.send(v);
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "state": "sta" } });
-                    let mut bytes = serde_json::to_vec(&reply).unwrap();
-                    bytes.push(b'\n');
-                    let _ = writer.write_all(&bytes).await;
-                }
+            if let Ok(stream) = listener.accept().await
+                && let Ok(Some((rec, _))) = stream.recv_fval_record().await
+            {
+                let id = rec.id.clone().unwrap_or(json!(1));
+                let _ = called_tx.send(json!({
+                    "component": rec.component.text(),
+                    "method": format!("{}.{}", rec.component.text(), rec.method.text()),
+                }));
+                let reply = mesh::wire::response_ok(id, json!({ "state": "sta" }));
+                let _ = stream.send_fval_record(&reply, &[]).await;
             }
         });
 
@@ -976,6 +1018,95 @@ cooldown_ms = 2000
             .expect("timed out waiting for handler RPC")
             .expect("oneshot canceled");
         assert_eq!(called["method"], "net.reconcile");
+        let _ = daemon.shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_invokes_cbor_stream_service_when_fval_absent() {
+        struct CaptureHandler(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>);
+
+        #[async_trait::async_trait]
+        impl mesh::wire::TaggedRecordHandler for CaptureHandler {
+            async fn handle_record(
+                &self,
+                record: mesh::tagged::TaggedRecord,
+            ) -> anyhow::Result<Option<mesh::tagged::TaggedRecord>> {
+                if let Some(tx) = self.0.lock().unwrap().take() {
+                    let _ = tx.send(format!("{}.{}", record.component.text(), record.method.text()));
+                }
+                Ok(record
+                    .id
+                    .map(|id| mesh::wire::response_ok(id, json!({ "ok": true }))))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("stream-svc.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let (called_tx, called_rx) = tokio::sync::oneshot::channel::<String>();
+        let handler = CaptureHandler(std::sync::Mutex::new(Some(called_tx)));
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = mesh::wire::serve_cbor_session(&mut stream, &handler).await;
+            }
+        });
+
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: vec![dir.path().to_string_lossy().into_owned()],
+            socket_path: dir.path().join("mesh.sock").to_string_lossy().into_owned(),
+        });
+        daemon.configs.lock().insert(
+            "stream-svc".to_owned(),
+            AppConfig {
+                name: "stream-svc".to_owned(),
+                command: "stream-svc".to_owned(),
+                mesh: Some(MeshSection {
+                    address: Some(format!("unix://{}", sock_path.display())),
+                    ..Default::default()
+                }),
+                ..AppConfig::default()
+            },
+        );
+        daemon.event_handlers.load_declarative(vec![RegisteredHandler {
+            name: "stream-call".to_owned(),
+            event: "net.event".to_owned(),
+            filter: BTreeMap::from([("action".to_owned(), "new_link".to_owned())]),
+            action: "call".to_owned(),
+            service: Some("stream-svc".to_owned()),
+            method: Some("net.reconcile".to_owned()),
+            params: BTreeMap::new(),
+            pass_event: false,
+            cooldown_ms: 100,
+            once: false,
+            source: "manifest:stream-svc".to_owned(),
+            armed: true,
+            last_fired: None,
+        }]);
+
+        spawn_event_handler_dispatcher(daemon.clone());
+        tokio::task::yield_now().await;
+
+        daemon.broadcast_net_event(crate::netlink_route::NetEvent {
+            action: "new_link".to_owned(),
+            kind: "link".to_owned(),
+            ifname: Some("eth0".to_owned()),
+            ifindex: Some(2),
+            link_kind: None,
+            up: Some(true),
+            address: None,
+            family: None,
+            nsid: None,
+            service: None,
+            pid: None,
+            netns: None,
+            source: "rtnetlink".to_owned(),
+        });
+
+        let called = tokio::time::timeout(Duration::from_secs(3), called_rx)
+            .await
+            .expect("timed out waiting for stream CBOR handler RPC")
+            .expect("oneshot canceled");
+        assert_eq!(called, "net.reconcile");
         let _ = daemon.shutdown_tx.send(true);
     }
 }

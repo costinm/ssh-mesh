@@ -57,7 +57,7 @@ url = "2.5"
 futures-util = "0.3"
 tempfile = { version = "3.3", optional = true }
 once_cell = { version = "1.19.0", optional = true }
-mesh = { path = "../mesh" }
+mesh = { path = "../mesh", features = ["jsonl"] }
 mesh-cel = { path = "../mesh-cel" }
 mesh-mcp = { path = "../mesh-mcp" }
 quic-link = { path = "../quic-link", features = ["mux", "rust-crypto"] }

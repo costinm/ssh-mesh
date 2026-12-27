@@ -4,9 +4,10 @@
 //! data is received with the record that names it, so descriptor-passing
 //! requests cannot be separated from their payload by buffering.
 
+use std::ffi::OsString;
 use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix::cmsg_space;
@@ -14,7 +15,43 @@ use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, s
 use tokio::io::unix::AsyncFd;
 
 use crate::cbor::{MAX_RECORD_LEN, decode_flat_record, encode_flat_record};
-use crate::tagged::TaggedRecord;
+use crate::tagged::{RecordKind, TaggedRecord};
+use crate::wire::TaggedRecordHandler;
+
+/// Return the `AF_UNIX` `SOCK_SEQPACKET` FVal4 socket path for `path`,
+/// appending `.fval` unless `path` already has the `.fval` extension.
+pub fn seqpacket_path(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|ext| ext == "fval") {
+        return path.to_path_buf();
+    }
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(".fval");
+    PathBuf::from(os)
+}
+
+/// Bind a `SOCK_SEQPACKET` listener at `path`, removing an existing stale
+/// socket file first while refusing to replace non-socket paths.
+pub fn bind_seqpacket_replacing_stale(path: &Path) -> Result<UnixSeqpacketListener> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to replace non-socket path {} with seqpacket socket",
+                    path.display()
+                );
+            }
+            std::fs::remove_file(path)
+                .with_context(|| format!("remove stale seqpacket socket {}", path.display()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("stat seqpacket socket path {}", path.display()));
+        }
+    }
+    UnixSeqpacketListener::bind(path)
+}
 
 pub const MAX_FDS_PER_PACKET: usize = 16;
 
@@ -259,11 +296,11 @@ impl UnixSeqpacket {
         }
     }
 
-    pub async fn send_cbor_record(&self, record: &TaggedRecord, fds: &[RawFd]) -> Result<()> {
+    pub async fn send_fval_record(&self, record: &TaggedRecord, fds: &[RawFd]) -> Result<()> {
         self.send_packet(&encode_flat_record(record)?, fds).await
     }
 
-    pub async fn recv_cbor_record(&self) -> Result<Option<(TaggedRecord, Vec<OwnedFd>)>> {
+    pub async fn recv_fval_record(&self) -> Result<Option<(TaggedRecord, Vec<OwnedFd>)>> {
         let Some(packet) = self.recv_packet().await? else {
             return Ok(None);
         };
@@ -272,12 +309,115 @@ impl UnixSeqpacket {
             packet.fds,
         )))
     }
+
+    pub async fn send_cbor_record(&self, record: &TaggedRecord, fds: &[RawFd]) -> Result<()> {
+        self.send_fval_record(record, fds).await
+    }
+
+    pub async fn recv_cbor_record(&self) -> Result<Option<(TaggedRecord, Vec<OwnedFd>)>> {
+        self.recv_fval_record().await
+    }
+}
+
+/// Connect to `path`, send one FVal4 record without file descriptors, and
+/// receive one reply (returning `Ok(None)` for one-way `RecordKind::Message`).
+pub async fn exchange_fval_record(
+    path: &Path,
+    record: &TaggedRecord,
+) -> Result<Option<TaggedRecord>> {
+    let socket = UnixSeqpacket::connect(path).await?;
+    let one_way = matches!(record.kind()?, RecordKind::Message);
+    socket.send_fval_record(record, &[]).await?;
+    if one_way {
+        return Ok(None);
+    }
+    let Some((reply, fds)) = socket.recv_fval_record().await? else {
+        bail!(
+            "seqpacket endpoint {} closed without a response",
+            path.display()
+        );
+    };
+    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
+    Ok(Some(reply))
+}
+
+/// Serve FVal4 records over an accepted `SOCK_SEQPACKET` connection.
+///
+/// Rejects unexpected passed file descriptors, routes directed records
+/// (`record.to.is_some()`) to [`TaggedRecordHandler::forward_record`], and
+/// dispatches local records to [`TaggedRecordHandler::handle_record`].
+pub async fn serve_seqpacket_connection<H: TaggedRecordHandler>(
+    stream: &UnixSeqpacket,
+    handler: &H,
+) -> Result<()> {
+    while let Some((record, fds)) = stream.recv_fval_record().await? {
+        anyhow::ensure!(
+            fds.is_empty(),
+            "unexpected file descriptors on FVal4 seqpacket connection"
+        );
+        let request_kind = record.kind()?;
+        let request_id = record.id.clone();
+        match request_kind {
+            RecordKind::Request | RecordKind::Message => {}
+            RecordKind::Response | RecordKind::Error => {
+                bail!("seqpacket server received a response envelope");
+            }
+        }
+        let response = if record.to.is_some() {
+            handler.forward_record(record).await?
+        } else {
+            handler.handle_record(record).await?
+        };
+        match (request_kind, response) {
+            (RecordKind::Request, Some(reply)) => {
+                if reply.id != request_id
+                    || !matches!(reply.kind()?, RecordKind::Response | RecordKind::Error)
+                {
+                    bail!("seqpacket handler returned an uncorrelated response");
+                }
+                stream.send_fval_record(&reply, &[]).await?;
+            }
+            (RecordKind::Request, None) => bail!("seqpacket request did not receive a response"),
+            (RecordKind::Message, None) => {}
+            (RecordKind::Message, Some(_)) => {
+                bail!("seqpacket one-way message unexpectedly returned a response")
+            }
+            (RecordKind::Response | RecordKind::Error, _) => unreachable!(),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tagged::NameOrTag;
+
+    #[test]
+    fn seqpacket_path_appends_fval_once() {
+        assert_eq!(
+            seqpacket_path(Path::new("/run/mesh/mesh-init/mesh.sock")),
+            PathBuf::from("/run/mesh/mesh-init/mesh.sock.fval")
+        );
+        assert_eq!(
+            seqpacket_path(Path::new("/run/mesh/mesh-init/mesh.sock.fval")),
+            PathBuf::from("/run/mesh/mesh-init/mesh.sock.fval")
+        );
+    }
+
+    #[tokio::test]
+    async fn bind_seqpacket_replacing_stale_handles_sockets_and_regular_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let sock = temp.path().join("svc.sock.fval");
+        let first = bind_seqpacket_replacing_stale(&sock).unwrap();
+        drop(first);
+        let _second = bind_seqpacket_replacing_stale(&sock).unwrap();
+
+        let regular = temp.path().join("not-a-socket");
+        std::fs::write(&regular, b"keep").unwrap();
+        assert!(bind_seqpacket_replacing_stale(&regular).is_err());
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+    }
 
     #[tokio::test]
     async fn cbor_record_and_rights_arrive_in_one_packet() {
@@ -302,5 +442,124 @@ mod tests {
         assert_eq!(received.id, record.id);
         assert_eq!(fds.len(), 1);
         assert!(fds[0].as_raw_fd() >= 0);
+    }
+
+    #[tokio::test]
+    async fn serve_seqpacket_connection_and_exchange_fval_record_roundtrip() {
+        struct EchoHandler;
+
+        #[async_trait::async_trait]
+        impl TaggedRecordHandler for EchoHandler {
+            async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+                Ok(record.id.map(|id| {
+                    crate::wire::response_ok(id, serde_json::json!({ "method": record.method.text() }))
+                }))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("echo.sock.fval");
+        let listener = bind_seqpacket_replacing_stale(&path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            serve_seqpacket_connection(&conn, &EchoHandler)
+                .await
+                .unwrap();
+            let conn = listener.accept().await.unwrap();
+            serve_seqpacket_connection(&conn, &EchoHandler)
+                .await
+                .unwrap();
+        });
+
+        let req = TaggedRecord {
+            component: NameOrTag::Name("echo".into()),
+            method: NameOrTag::Name("ping".into()),
+            id: Some(serde_json::json!(42)),
+            ..Default::default()
+        };
+        let reply = exchange_fval_record(&path, &req).await.unwrap().unwrap();
+        assert_eq!(reply.id, Some(serde_json::json!(42)));
+        assert_eq!(reply.result.unwrap()["method"], "ping");
+
+        let one_way = TaggedRecord {
+            component: NameOrTag::Name("echo".into()),
+            method: NameOrTag::Name("notify".into()),
+            ..Default::default()
+        };
+        assert!(exchange_fval_record(&path, &one_way).await.unwrap().is_none());
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_seqpacket_connection_rejects_missing_and_uncorrelated_replies() {
+        struct BadHandler(u8);
+
+        #[async_trait::async_trait]
+        impl TaggedRecordHandler for BadHandler {
+            async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+                match self.0 {
+                    0 => Ok(None),
+                    1 => Ok(Some(crate::wire::response_ok(
+                        serde_json::json!(999),
+                        serde_json::json!({}),
+                    ))),
+                    _ => Ok(Some(crate::wire::response_ok(
+                        record.id.unwrap_or_else(|| serde_json::json!(1)),
+                        serde_json::json!({}),
+                    ))),
+                }
+            }
+        }
+
+        let cases = [
+            (
+                0u8,
+                TaggedRecord {
+                    component: NameOrTag::Name("echo".into()),
+                    method: NameOrTag::Name("ping".into()),
+                    id: Some(serde_json::json!(1)),
+                    ..Default::default()
+                },
+                "did not receive a response",
+            ),
+            (
+                1u8,
+                TaggedRecord {
+                    component: NameOrTag::Name("echo".into()),
+                    method: NameOrTag::Name("ping".into()),
+                    id: Some(serde_json::json!(1)),
+                    ..Default::default()
+                },
+                "uncorrelated response",
+            ),
+            (
+                2u8,
+                TaggedRecord {
+                    component: NameOrTag::Name("echo".into()),
+                    method: NameOrTag::Name("notify".into()),
+                    ..Default::default()
+                },
+                "unexpectedly returned a response",
+            ),
+        ];
+
+        for (mode, req, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("bad.sock.fval");
+            let listener = bind_seqpacket_replacing_stale(&path).unwrap();
+            let server_task = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap();
+                serve_seqpacket_connection(&conn, &BadHandler(mode)).await
+            });
+            let client = UnixSeqpacket::connect(&path).await.unwrap();
+            client.send_fval_record(&req, &[]).await.unwrap();
+            drop(client);
+            let err = server_task.await.unwrap().unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "mode {mode}: expected {expected:?}, got {err}"
+            );
+        }
     }
 }

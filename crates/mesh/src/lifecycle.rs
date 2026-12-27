@@ -6,13 +6,20 @@
 //! either confirms the epoch or cancels the freeze when a request is in
 //! flight.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::time::{Duration, timeout};
+
+use crate::generated_api_ids::{
+    COMPONENT_MESH, FIELD_MESH_LIFECYCLE_ACTION, FIELD_MESH_LIFECYCLE_CAUSE,
+    FIELD_MESH_LIFECYCLE_OBSERVED, METHOD_MESH_LIFECYCLE,
+};
+use crate::tagged::{NameOrTag, TaggedRecord};
 
 /// One memory reclaim trim level, in the spirit of Android onTrimMemory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -102,65 +109,84 @@ pub(crate) fn publish(event: LifecycleEvent) -> usize {
     lifecycle_bus().send(event).unwrap_or(0)
 }
 
-/// Deliver one correlated lifecycle request to a service's mesh Unix socket
-/// and parse the service's reply.
+/// Deliver one correlated lifecycle request to a service's FVal4
+/// `SOCK_SEQPACKET` mesh socket (`.fval`), falling back to a `SOCK_STREAM`
+/// Tagged-CBOR endpoint when only the stream socket is connectable.
 ///
 /// A missing socket is reported as a delivery failure, not an error, because
 /// services without mesh endpoints cannot participate in handshakes.
 pub async fn notify(socket_path: &Path, event: &LifecycleEvent) -> Result<LifecycleReply> {
-    let response = timeout(Duration::from_millis(500), async {
-        let stream = tokio::net::UnixStream::connect(socket_path)
-            .await
-            .with_context(|| format!("connect {}", socket_path.display()))?;
-        let (read, mut write) = stream.into_split();
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "mesh-init-lifecycle",
-            "method": "mesh.lifecycle",
-            "params": event,
-        });
-        write.write_all(request.to_string().as_bytes()).await?;
-        write.write_all(b"\n").await?;
-        write.flush().await?;
-
-        let mut response = String::new();
-        BufReader::new(read).read_line(&mut response).await?;
-        Result::<_, anyhow::Error>::Ok(response)
+    let request_id = json!("mesh-init-lifecycle");
+    let mut env = BTreeMap::new();
+    env.insert(
+        NameOrTag::Tag(FIELD_MESH_LIFECYCLE_ACTION),
+        serde_json::to_value(&event.action)?,
+    );
+    env.insert(
+        NameOrTag::Tag(FIELD_MESH_LIFECYCLE_CAUSE),
+        serde_json::to_value(event.cause)?,
+    );
+    env.insert(
+        NameOrTag::Tag(FIELD_MESH_LIFECYCLE_OBSERVED),
+        json!(event.observed),
+    );
+    let request = TaggedRecord {
+        component: NameOrTag::Tag(COMPONENT_MESH),
+        method: NameOrTag::Tag(METHOD_MESH_LIFECYCLE),
+        id: Some(request_id.clone()),
+        env,
+        ..Default::default()
+    };
+    let reply = timeout(Duration::from_millis(500), async {
+        let fval_path = crate::seqpacket::seqpacket_path(socket_path);
+        match crate::seqpacket::UnixSeqpacket::connect(&fval_path).await {
+            Ok(stream) => {
+                stream.send_fval_record(&request, &[]).await?;
+                let (reply, _) = stream
+                    .recv_fval_record()
+                    .await?
+                    .context("service closed lifecycle seqpacket socket")?;
+                Ok::<_, anyhow::Error>(reply)
+            }
+            Err(seq_err) if fval_path != socket_path => {
+                if let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path).await {
+                    crate::wire::write_cbor_record(&mut stream, &request).await?;
+                    let reply = crate::wire::read_cbor_record(&mut stream)
+                        .await?
+                        .context("service closed lifecycle stream socket")?;
+                    Ok::<_, anyhow::Error>(reply)
+                } else {
+                    Err(seq_err).with_context(|| format!("connect {}", fval_path.display()))
+                }
+            }
+            Err(seq_err) => {
+                Err(seq_err).with_context(|| format!("connect {}", fval_path.display()))
+            }
+        }
     })
     .await
     .context("lifecycle notification timed out")??;
-    let value: serde_json::Value = serde_json::from_str(response.trim())?;
-    if value.get("id")
-        != Some(&serde_json::Value::String(
-            "mesh-init-lifecycle".to_string(),
-        ))
-    {
+    if reply.id.as_ref() != Some(&request_id) {
         anyhow::bail!("service returned an uncorrelated lifecycle response");
     }
-    let result = value.get("result");
-    if value.get("error").is_some() {
-        let error = value
-            .get("error")
-            .map(|e| {
-                if let Some(message) = e.get("message").and_then(|m| m.as_str()) {
-                    message.to_string()
-                } else {
-                    e.to_string()
-                }
-            })
-            .unwrap_or_else(|| "service rejected lifecycle notification".to_string());
+    if let Some(error) = reply.error {
+        let message = error
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .or_else(|| error.as_str().map(str::to_string))
+            .unwrap_or_else(|| error.to_string());
         return Ok(LifecycleReply {
             success: false,
-            error: Some(error),
+            error: Some(message),
             epoch: None,
             reply: None,
         });
     }
-    if result.is_none() {
-        anyhow::bail!("service lifecycle response has no result");
-    }
-    let pane = result.cloned().unwrap_or_default();
-    let reply = match pane.get("freeze").and_then(|f| f.as_str()) {
+    let pane = reply
+        .result
+        .context("service lifecycle response has no result")?;
+    let verdict = match pane.get("freeze").and_then(|f| f.as_str()) {
         Some("ready") => Some(FreezeRequestReply::Ready),
         Some("busy") => Some(FreezeRequestReply::Busy),
         _ => None,
@@ -175,7 +201,7 @@ pub async fn notify(socket_path: &Path, event: &LifecycleEvent) -> Result<Lifecy
             .get("epoch")
             .and_then(serde_json::Value::as_u64)
             .map(|e| e & (u32::MAX as u64)),
-        reply,
+        reply: verdict,
     })
 }
 
@@ -189,69 +215,76 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn notify_sends_correlated_json_rpc_to_service_socket() {
+    async fn notify_sends_correlated_fval4_to_service_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mesh.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fval_socket = dir.path().join("mesh.sock.fval");
+        let listener = crate::seqpacket::UnixSeqpacketListener::bind(&fval_socket).unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut line = String::new();
-            BufReader::new(read).read_line(&mut line).await.unwrap();
-            let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(request["method"], "mesh.lifecycle");
-            assert_eq!(request["params"]["action"], "unfreeze");
-            write
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"mesh-init-lifecycle\",\"result\":{}}\n")
-                .await
-                .unwrap();
+            for _ in 0..2 {
+                let stream = listener.accept().await.unwrap();
+                let (request, _) = stream.recv_fval_record().await.unwrap().unwrap();
+                assert_eq!(request.component, NameOrTag::Tag(COMPONENT_MESH));
+                assert_eq!(request.method, NameOrTag::Tag(METHOD_MESH_LIFECYCLE));
+                assert_eq!(
+                    request.env.get(&NameOrTag::Tag(FIELD_MESH_LIFECYCLE_ACTION)),
+                    Some(&json!("unfreeze"))
+                );
+                let reply = crate::wire::response_ok(request.id.unwrap(), json!({}));
+                stream.send_fval_record(&reply, &[]).await.unwrap();
+            }
         });
 
-        let reply = notify(
-            &socket,
-            &LifecycleEvent {
-                action: LifecycleAction::Unfreeze,
-                cause: LifecycleCause::External,
-                observed: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(reply.success);
+        for target in [&socket, &fval_socket] {
+            let reply = notify(
+                target,
+                &LifecycleEvent {
+                    action: LifecycleAction::Unfreeze,
+                    cause: LifecycleCause::External,
+                    observed: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(reply.success);
+        }
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn prepare_freeze_reads_ready_and_busy_replies() {
-        let bodies: &[(&[u8], Option<FreezeRequestReply>)] = &[
+        let bodies: &[(serde_json::Value, Option<FreezeRequestReply>)] = &[
             (
-                b"{\"jsonrpc\":\"2.0\",\"id\":\"mesh-init-lifecycle\",\"result\":{\"freeze\":\"ready\",\"epoch\":7}}\n",
+                json!({"freeze": "ready", "epoch": 7}),
                 Some(FreezeRequestReply::Ready),
             ),
             (
-                b"{\"jsonrpc\":\"2.0\",\"id\":\"mesh-init-lifecycle\",\"result\":{\"freeze\":\"busy\",\"epoch\":7}}\n",
+                json!({"freeze": "busy", "epoch": 7}),
                 Some(FreezeRequestReply::Busy),
             ),
-            (
-                b"{\"jsonrpc\":\"2.0\",\"id\":\"mesh-init-lifecycle\",\"result\":{}}\n",
-                None,
-            ),
+            (json!({}), None),
         ];
         for (body, expected) in bodies {
+            let body = body.clone();
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("mesh.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let fval_socket = dir.path().join("mesh.sock.fval");
+            let listener = crate::seqpacket::UnixSeqpacketListener::bind(&fval_socket).unwrap();
             let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (read, mut write) = stream.into_split();
-                let mut line = String::new();
-                BufReader::new(read).read_line(&mut line).await.unwrap();
-                let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                assert_eq!(request["method"], "mesh.lifecycle");
-                // Externally-tagged enum serializes data fields under the
-                // variant key rather than as a string.
-                assert_eq!(request["params"]["action"]["prepare_freeze"]["epoch"], 7);
-                write.write_all(*body).await.unwrap();
+                let stream = listener.accept().await.unwrap();
+                let (request, _) = stream.recv_fval_record().await.unwrap().unwrap();
+                assert_eq!(request.component, NameOrTag::Tag(COMPONENT_MESH));
+                assert_eq!(request.method, NameOrTag::Tag(METHOD_MESH_LIFECYCLE));
+                assert_eq!(
+                    request
+                        .env
+                        .get(&NameOrTag::Tag(FIELD_MESH_LIFECYCLE_ACTION))
+                        .and_then(|v| v.get("prepare_freeze"))
+                        .and_then(|v| v.get("epoch")),
+                    Some(&json!(7))
+                );
+                let reply = crate::wire::response_ok(request.id.unwrap(), body);
+                stream.send_fval_record(&reply, &[]).await.unwrap();
             });
             let reply = notify(
                 &socket,
@@ -272,18 +305,13 @@ mod tests {
     async fn reject_pares_down_to_error_reply() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mesh.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fval_socket = dir.path().join("mesh.sock.fval");
+        let listener = crate::seqpacket::UnixSeqpacketListener::bind(&fval_socket).unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut line = String::new();
-            BufReader::new(read).read_line(&mut line).await.unwrap();
-            write
-                .write_all(
-                    b"{\"jsonrpc\":\"2.0\",\"id\":\"mesh-init-lifecycle\",\"error\":{\"message\":\"busy\"}}\n",
-                )
-                .await
-                .unwrap();
+            let stream = listener.accept().await.unwrap();
+            let (request, _) = stream.recv_fval_record().await.unwrap().unwrap();
+            let reply = crate::wire::response_error(request.id.unwrap(), json!({"message": "busy"}));
+            stream.send_fval_record(&reply, &[]).await.unwrap();
         });
         let reply = notify(
             &socket,
@@ -297,6 +325,43 @@ mod tests {
         .unwrap();
         assert!(!reply.success);
         assert_eq!(reply.error.as_deref(), Some("busy"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notify_falls_back_to_cbor_unix_stream_when_fval_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mesh.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = crate::wire::read_cbor_record(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.component, NameOrTag::Tag(COMPONENT_MESH));
+            assert_eq!(request.method, NameOrTag::Tag(METHOD_MESH_LIFECYCLE));
+            assert_eq!(
+                request.env.get(&NameOrTag::Tag(FIELD_MESH_LIFECYCLE_ACTION)),
+                Some(&json!("unfreeze"))
+            );
+            let reply = crate::wire::response_ok(request.id.unwrap(), json!({}));
+            crate::wire::write_cbor_record(&mut stream, &reply)
+                .await
+                .unwrap();
+        });
+
+        let reply = notify(
+            &socket,
+            &LifecycleEvent {
+                action: LifecycleAction::Unfreeze,
+                cause: LifecycleCause::External,
+                observed: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reply.success);
         server.await.unwrap();
     }
 }

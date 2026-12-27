@@ -470,17 +470,17 @@ rules = [
 #[cfg(feature = "advanced-hooks")]
 #[tokio::test]
 async fn net_event_and_register_namespace_invoke_local_mesh_call_rpc() {
-    use mesh::seqpacket::UnixSeqpacketListener;
+    use mesh::seqpacket::{UnixSeqpacketListener, serve_seqpacket_connection};
     use mesh::tagged::NameOrTag;
-    use mesh::wire::{TaggedRecordHandler, response_ok, serve_line_session};
+    use mesh::wire::{TaggedRecordHandler, response_ok};
     use mesh_init::protocol::NamespaceKind;
     use std::os::fd::OwnedFd;
     use std::sync::Mutex;
-    use tokio::net::UnixListener;
 
     let dir = tempfile::tempdir().unwrap();
     let nft_cbor_sock = dir.path().join("nft-policy.sock.fval");
-    let iface_json_sock = dir.path().join("iface-ctrl.sock");
+    let iface_ctrl_sock = dir.path().join("iface-ctrl.sock");
+    let iface_ctrl_seq_sock = dir.path().join("iface-ctrl.sock.fval");
 
     fn name_str(nt: &NameOrTag) -> &str {
         match nt {
@@ -521,7 +521,7 @@ async fn net_event_and_register_namespace_invoke_local_mesh_call_rpc() {
         }
     });
 
-    // 2. Mock SOCK_STREAM JSON-RPC service (simulating interface / VM netns configurator).
+    // 2. Mock SOCK_SEQPACKET FVal4 service (simulating interface / VM netns configurator).
     struct CaptureHandler(Arc<Mutex<Vec<serde_json::Value>>>);
 
     #[async_trait::async_trait]
@@ -563,11 +563,11 @@ async fn net_event_and_register_namespace_invoke_local_mesh_call_rpc() {
 
     let iface_received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let iface_received_srv = Arc::clone(&iface_received);
-    let stream_listener = UnixListener::bind(&iface_json_sock).unwrap();
+    let iface_listener = UnixSeqpacketListener::bind(&iface_ctrl_seq_sock).unwrap();
     let stream_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = stream_listener.accept().await {
+        if let Ok(stream) = iface_listener.accept().await {
             let handler = CaptureHandler(iface_received_srv);
-            let _ = serve_line_session(&mut stream, &handler, None).await;
+            let _ = serve_seqpacket_connection(&stream, &handler).await;
         }
     });
 
@@ -591,7 +591,7 @@ rules = [
 ]
 "#,
         nft = nft_cbor_sock.display(),
-        iface = iface_json_sock.display(),
+        iface = iface_ctrl_sock.display(),
     );
     fs::write(dir.path().join("vm0.toml"), vm_toml).unwrap();
 

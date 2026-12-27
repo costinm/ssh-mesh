@@ -9,15 +9,18 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "jsonl")]
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(feature = "jsonl")]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::cbor::{MAX_RECORD_LEN, decode_record, encode_record};
+#[cfg(feature = "jsonl")]
 use crate::message::{TextRecord, format_text_response, quote_text_value};
-use crate::tagged::{
-    RecordKind, TaggedCatalog, TaggedRecord, record_from_json, record_from_value_translated,
-    to_json, to_text,
-};
+use crate::tagged::{RecordKind, TaggedCatalog, TaggedRecord};
+#[cfg(feature = "jsonl")]
+use crate::tagged::{record_from_json, record_from_value_translated, to_json, to_text};
 
 /// Restores bytes consumed only to choose a connection codec.
 ///
@@ -463,6 +466,7 @@ where
     Ok(())
 }
 
+#[cfg(feature = "jsonl")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LineReplyEncoding {
     JsonRpc,
@@ -470,6 +474,7 @@ enum LineReplyEncoding {
     Text,
 }
 
+#[cfg(feature = "jsonl")]
 fn text_scalar_string(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -477,6 +482,7 @@ fn text_scalar_string(value: &Value) -> String {
     }
 }
 
+#[cfg(feature = "jsonl")]
 fn parse_text_scalar(value: &str) -> Value {
     if value == "true" {
         return Value::Bool(true);
@@ -506,6 +512,7 @@ fn parse_text_scalar(value: &str) -> Value {
 /// Format a tagged request into a single structured-text command line
 /// (`component.method key=value ...\n`), resolving numeric IDs through
 /// `catalog` when available.
+#[cfg(feature = "jsonl")]
 pub fn format_text_request_line(record: &TaggedRecord, catalog: Option<&TaggedCatalog>) -> String {
     let projected = to_json(record, catalog);
     let Some(object) = projected.as_object() else {
@@ -535,6 +542,7 @@ pub fn format_text_request_line(record: &TaggedRecord, catalog: Option<&TaggedCa
 
 /// Parse one structured-text reply line (`response ...` or `error ...`) into
 /// a correlated [`TaggedRecord`].
+#[cfg(feature = "jsonl")]
 pub fn parse_text_response_line(line: &str, id: Value) -> Result<TaggedRecord> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -568,10 +576,12 @@ pub fn parse_text_response_line(line: &str, id: Value) -> Result<TaggedRecord> {
     bail!("unexpected structured-text reply kind {:?}", text.kind)
 }
 
+#[cfg(feature = "jsonl")]
 fn json_args_value(args: &[String]) -> Value {
     Value::Array(args.iter().map(|arg| parse_text_scalar(arg)).collect())
 }
 
+#[cfg(feature = "jsonl")]
 fn format_text_reply_line(response: &TaggedRecord, catalog: Option<&TaggedCatalog>) -> String {
     let projected = catalog.map(|cat| cat.to_jsonl(response));
     let projected_result = projected
@@ -609,6 +619,7 @@ fn format_text_reply_line(response: &TaggedRecord, catalog: Option<&TaggedCatalo
     }
 }
 
+#[cfg(feature = "jsonl")]
 fn parse_line_request(
     trimmed: &str,
     catalog: Option<&TaggedCatalog>,
@@ -719,6 +730,7 @@ fn parse_line_request(
     Ok((record, LineReplyEncoding::Text, synthetic_id))
 }
 
+#[cfg(feature = "jsonl")]
 fn format_line_reply(
     response: &TaggedRecord,
     encoding: LineReplyEncoding,
@@ -746,6 +758,7 @@ fn format_line_reply(
 
 /// Serve a newline-delimited JSON-RPC / JSONL / structured-text session on
 /// non-CBOR control ports and gateway listeners.
+#[cfg(feature = "jsonl")]
 pub async fn serve_line_session<S, H>(
     stream: &mut S,
     handler: &H,
@@ -989,8 +1002,10 @@ mod tests {
         assert_eq!(response.result, Some(json!({"1": "hello"})));
     }
 
+    #[cfg(feature = "jsonl")]
     struct CaptureLineEcho;
 
+    #[cfg(feature = "jsonl")]
     #[async_trait::async_trait]
     impl TaggedRecordHandler for CaptureLineEcho {
         async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
@@ -1008,6 +1023,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jsonl")]
     #[tokio::test]
     async fn line_session_handles_jsonrpc_jsonl_and_structured_text() {
         let (client, mut server) = tokio::io::duplex(8192);

@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 advanced = [
+    "dep:frpc",
     "mesh/advanced-hooks",
     "micro-cel/program-host",
     "dep:parking_lot",
@@ -19,6 +20,7 @@ advanced = [
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+frpc = { workspace = true, optional = true }
 fval = { workspace = true, features = ["alloc"] }
 mesh = { path = "../mesh" }
 micro-cel = { workspace = true, features = ["translate"] }

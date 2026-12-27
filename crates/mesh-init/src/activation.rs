@@ -15,6 +15,7 @@
 //!   Unix socket using SCM_RIGHTS.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{IoSlice, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -695,7 +696,7 @@ async fn forward_accepted_fd(
     }
 
     if let Some(stream) = stream_cache.as_mut() {
-        if mesh::jsonl::send_json_with_fd(stream, &message, &client_fd).is_ok() {
+        if send_fd_with_header(stream, &message, &client_fd).is_ok() {
             return Ok(());
         }
     }
@@ -708,8 +709,27 @@ async fn forward_accepted_fd(
     *stream_cache = None;
     let mut stream =
         connect_or_start_activation_socket(service_name, activation_socket, daemon).await?;
-    mesh::jsonl::send_json_with_fd(&mut stream, &message, &client_fd)?;
+    send_fd_with_header(&mut stream, &message, &client_fd)?;
     *stream_cache = Some(stream);
+    Ok(())
+}
+
+fn send_fd_with_header(
+    stream: &mut StdUnixStream,
+    message: &serde_json::Value,
+    fd: &OwnedFd,
+) -> anyhow::Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+
+    let line = serde_json::to_vec(message)?;
+    stream.write_all(&line)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let iov = [IoSlice::new(b"F")];
+    let fds = [fd.as_raw_fd()];
+    let cmsg = [ControlMessage::ScmRights(&fds)];
+    sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)?;
     Ok(())
 }
 
