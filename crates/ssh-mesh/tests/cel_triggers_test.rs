@@ -696,7 +696,8 @@ fn default_policy_mode_rejects_advanced_schema_and_active_calls() {
     let table = Arc::new(RouteTable::new());
     let clients = Arc::new(Mutex::new(HashMap::new()));
     let services = MeshServiceRegistry::default();
-    let node = MeshNode::new(None, None);
+    let keys = tempfile::tempdir().unwrap();
+    let node = MeshNode::new(Some(keys.path().to_path_buf()), None);
 
     for expr in [
         "node.routes({}).count >= 1",

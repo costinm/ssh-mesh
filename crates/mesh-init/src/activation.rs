@@ -11,11 +11,11 @@
 //! - **Inetd-style (Accept=true)** - accepts the connection in mesh-init
 //!   and passes the connected client socket as stdin/stdout/stderr.
 //! - **Hybrid activation (service activation_mode=hybrid)** - accepts the
-//!   connection in mesh-init and forwards the accepted fd to a service JSONL
-//!   Unix socket using SCM_RIGHTS.
+//!   connection in mesh-init and delivers the accepted fd to the service's
+//!   FVal4 `SOCK_SEQPACKET` Unix socket (`.fval`) via `mesh.accepted_fd`
+//!   `(2000, 4)` with `SCM_RIGHTS`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{IoSlice, Write};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -674,30 +674,124 @@ fn lookup_gid_by_name(name: &str) -> Option<u32> {
     Some(entry.gr_gid)
 }
 
+static NEXT_ACCEPTED_FD_REQ_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+enum SendFdError {
+    Transport(anyhow::Error),
+    Rejected(String),
+}
+
+async fn send_accepted_fd(
+    stream: &mut mesh::seqpacket::UnixSeqpacket,
+    record: &mesh::tagged::TaggedRecord,
+    fd: &OwnedFd,
+) -> Result<(), SendFdError> {
+    let exchange = async {
+        stream
+            .send_fval_record(record, &[fd.as_raw_fd()])
+            .await
+            .map_err(SendFdError::Transport)?;
+        let Some((reply, returned_fds)) = stream
+            .recv_fval_record()
+            .await
+            .map_err(SendFdError::Transport)?
+        else {
+            return Err(SendFdError::Transport(anyhow::anyhow!(
+                "activation seqpacket socket closed before reply"
+            )));
+        };
+        if !returned_fds.is_empty() {
+            return Err(SendFdError::Transport(anyhow::anyhow!(
+                "unexpected file descriptors in accepted_fd reply"
+            )));
+        }
+        if reply.id != record.id {
+            return Err(SendFdError::Transport(anyhow::anyhow!(
+                "accepted_fd reply id mismatch"
+            )));
+        }
+        if let Some(err) = reply.error {
+            let msg = err
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            return Err(SendFdError::Rejected(msg));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+        .await
+        .map_err(|_| SendFdError::Transport(anyhow::anyhow!("accepted_fd reply timed out")))?
+}
+
 async fn forward_accepted_fd(
     service_name: &str,
     activation_socket: &str,
     client_fd: OwnedFd,
-    stream_cache: &mut Option<StdUnixStream>,
+    context: Option<&mesh::protocol::ActivationContext>,
+    stream_cache: &mut Option<mesh::seqpacket::UnixSeqpacket>,
     daemon: Arc<Daemon>,
 ) -> anyhow::Result<()> {
-    let message = serde_json::json!({
-        "method": "accepted_fd",
-        "service": service_name,
-        "activation_socket": activation_socket,
-        "peer_uid": get_peer_uid(client_fd.as_raw_fd()),
-    });
+    use mesh::generated_api_ids::{
+        COMPONENT_MESH, FIELD_MESH_ACCEPTED_FD_CONTEXT, FIELD_MESH_ACCEPTED_FD_PEER_UID,
+        FIELD_MESH_ACCEPTED_FD_SERVICE, FIELD_MESH_ACCEPTED_FD_SOCKET, METHOD_MESH_ACCEPTED_FD,
+    };
+    use mesh::tagged::{NameOrTag, TaggedRecord};
 
+    let req_id = NEXT_ACCEPTED_FD_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut env = BTreeMap::new();
+    env.insert(
+        NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_SERVICE),
+        serde_json::Value::String(service_name.to_owned()),
+    );
+    env.insert(
+        NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_SOCKET),
+        serde_json::Value::String(activation_socket.to_owned()),
+    );
+    if let Some(peer_uid) = get_peer_uid(client_fd.as_raw_fd()) {
+        env.insert(
+            NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_PEER_UID),
+            serde_json::json!(peer_uid),
+        );
+    }
+    if let Some(ctx) = context
+        && let Ok(ctx_val) = serde_json::to_value(ctx)
+    {
+        env.insert(NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_CONTEXT), ctx_val);
+    }
+    let record = TaggedRecord {
+        component: NameOrTag::Tag(COMPONENT_MESH),
+        method: NameOrTag::Tag(METHOD_MESH_ACCEPTED_FD),
+        id: Some(serde_json::json!(req_id)),
+        env,
+        ..Default::default()
+    };
+
+    let had_cached = stream_cache.is_some();
     if stream_cache.is_none() {
         *stream_cache = Some(
-            connect_or_start_activation_socket(service_name, activation_socket, daemon.clone())
-                .await?,
+            connect_or_start_activation_socket(
+                service_name,
+                activation_socket,
+                context,
+                daemon.clone(),
+            )
+            .await?,
         );
     }
 
     if let Some(stream) = stream_cache.as_mut() {
-        if send_fd_with_header(stream, &message, &client_fd).is_ok() {
-            return Ok(());
+        match send_accepted_fd(stream, &record, &client_fd).await {
+            Ok(()) => return Ok(()),
+            Err(SendFdError::Rejected(msg)) => {
+                anyhow::bail!("service rejected accepted_fd: {msg}");
+            }
+            Err(SendFdError::Transport(err)) if !had_cached => {
+                *stream_cache = None;
+                return Err(err);
+            }
+            Err(SendFdError::Transport(_)) => {}
         }
     }
 
@@ -708,37 +802,28 @@ async fn forward_accepted_fd(
     );
     *stream_cache = None;
     let mut stream =
-        connect_or_start_activation_socket(service_name, activation_socket, daemon).await?;
-    send_fd_with_header(&mut stream, &message, &client_fd)?;
-    *stream_cache = Some(stream);
-    Ok(())
-}
-
-fn send_fd_with_header(
-    stream: &mut StdUnixStream,
-    message: &serde_json::Value,
-    fd: &OwnedFd,
-) -> anyhow::Result<()> {
-    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
-
-    let line = serde_json::to_vec(message)?;
-    stream.write_all(&line)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-
-    let iov = [IoSlice::new(b"F")];
-    let fds = [fd.as_raw_fd()];
-    let cmsg = [ControlMessage::ScmRights(&fds)];
-    sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)?;
-    Ok(())
+        connect_or_start_activation_socket(service_name, activation_socket, context, daemon)
+            .await?;
+    match send_accepted_fd(&mut stream, &record, &client_fd).await {
+        Ok(()) => {
+            *stream_cache = Some(stream);
+            Ok(())
+        }
+        Err(SendFdError::Rejected(msg)) => {
+            *stream_cache = Some(stream);
+            anyhow::bail!("service rejected accepted_fd: {msg}");
+        }
+        Err(SendFdError::Transport(err)) => Err(err),
+    }
 }
 
 async fn connect_or_start_activation_socket(
     service_name: &str,
     activation_socket: &str,
+    context: Option<&mesh::protocol::ActivationContext>,
     daemon: Arc<Daemon>,
-) -> anyhow::Result<StdUnixStream> {
-    match StdUnixStream::connect(activation_socket) {
+) -> anyhow::Result<mesh::seqpacket::UnixSeqpacket> {
+    match mesh::seqpacket::UnixSeqpacket::connect(activation_socket).await {
         Ok(stream) => Ok(stream),
         Err(first_error) => {
             debug!(
@@ -747,7 +832,8 @@ async fn connect_or_start_activation_socket(
                 error = %first_error,
                 "activation_socket_not_ready_starting_target"
             );
-            start_activation_socket_target(service_name, activation_socket, daemon).await?;
+            start_activation_socket_target(service_name, activation_socket, context, daemon)
+                .await?;
             connect_activation_socket(activation_socket).await
         }
     }
@@ -756,6 +842,7 @@ async fn connect_or_start_activation_socket(
 async fn start_activation_socket_target(
     service_name: &str,
     activation_socket: &str,
+    context: Option<&mesh::protocol::ActivationContext>,
     daemon: Arc<Daemon>,
 ) -> anyhow::Result<()> {
     let already_running = {
@@ -779,8 +866,7 @@ async fn start_activation_socket_target(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("missing service config for {}", service_name))?;
 
-    let context = daemon.take_activation_context(service_name);
-    apply_activation_context_env(&mut config, context);
+    apply_activation_context_env(&mut config, context.cloned());
 
     let listener = bind_activation_socket(activation_socket)?;
     let daemon_uid = unsafe { libc::geteuid() };
@@ -804,10 +890,7 @@ fn bind_activation_socket(path: &str) -> anyhow::Result<OwnedFd> {
     if let Some(parent) = path_ref.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(path_ref);
-
-    let listener = std::os::unix::net::UnixListener::bind(path_ref)?;
-    listener.set_nonblocking(true)?;
+    let fd = mesh::seqpacket::bind_seqpacket_fd_replacing_stale(path_ref)?;
 
     if let Ok(metadata) = std::fs::metadata(path_ref) {
         let mut perms = metadata.permissions();
@@ -815,14 +898,17 @@ fn bind_activation_socket(path: &str) -> anyhow::Result<OwnedFd> {
         let _ = std::fs::set_permissions(path_ref, perms);
     }
 
-    Ok(listener.into())
+    Ok(fd)
 }
 
 fn activation_socket_for_service(config: &AppConfig, service_name: &str) -> String {
-    config
+    let raw = config
         .activation_socket
         .clone()
-        .unwrap_or_else(|| default_activation_socket(service_name))
+        .unwrap_or_else(|| default_activation_socket(service_name));
+    mesh::seqpacket::seqpacket_path(std::path::Path::new(&raw))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn default_activation_socket(service_name: &str) -> String {
@@ -832,10 +918,10 @@ fn default_activation_socket(service_name: &str) -> String {
         .into_owned()
 }
 
-async fn connect_activation_socket(path: &str) -> anyhow::Result<StdUnixStream> {
+async fn connect_activation_socket(path: &str) -> anyhow::Result<mesh::seqpacket::UnixSeqpacket> {
     let mut last_error = None;
     for _ in 0..40 {
-        match StdUnixStream::connect(path) {
+        match mesh::seqpacket::UnixSeqpacket::connect(path).await {
             Ok(stream) => return Ok(stream),
             Err(e) => {
                 last_error = Some(e);
@@ -844,9 +930,7 @@ async fn connect_activation_socket(path: &str) -> anyhow::Result<StdUnixStream> 
         }
     }
 
-    Err(last_error
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to {}", path)))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to connect to {}", path)))
 }
 
 // ============================================================================
@@ -1475,7 +1559,7 @@ async fn handle_listener(
             return;
         }
     };
-    let mut activation_stream: Option<StdUnixStream> = None;
+    let mut activation_stream: Option<mesh::seqpacket::UnixSeqpacket> = None;
 
     loop {
         let mut guard = match async_fd.readable().await {
@@ -1543,7 +1627,7 @@ async fn handle_listener(
                 }
 
                 let context = daemon.take_activation_context(&service_name);
-                apply_activation_context_env(&mut config, context);
+                apply_activation_context_env(&mut config, context.clone());
 
                 let mut fds = service_listener_fds(&service_name);
                 if fds.is_empty()
@@ -1590,7 +1674,7 @@ async fn handle_listener(
             let config_opt = daemon.configs.lock().get(&service_name).cloned();
             if let Some(mut config) = config_opt {
                 let context = daemon.take_activation_context(&service_name);
-                apply_activation_context_env(&mut config, context);
+                apply_activation_context_env(&mut config, context.clone());
 
                 // UDS peer auth check
                 if let Some(ref auth) = config.auth {
@@ -1633,6 +1717,7 @@ async fn handle_listener(
                         &service_name,
                         &activation_socket,
                         client_owned,
+                        context.as_ref(),
                         &mut activation_stream,
                         daemon.clone(),
                     )
@@ -1767,5 +1852,179 @@ mod tests {
         let fd = bind_unix_socket(path.to_str().unwrap(), true).unwrap();
         assert_eq!(get_sock_type(fd.as_raw_fd()), SocketKind::Datagram);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn activation_socket_for_service_appends_fval_without_doubling() {
+        let cfg_sock = AppConfig {
+            activation_socket: Some("/run/demo/control.sock".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activation_socket_for_service(&cfg_sock, "demo"),
+            "/run/demo/control.sock.fval"
+        );
+        let cfg_fval = AppConfig {
+            activation_socket: Some("/run/demo/control.sock.fval".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activation_socket_for_service(&cfg_fval, "demo"),
+            "/run/demo/control.sock.fval"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_forward_accepted_fd_delivers_fval4_seqpacket_with_scm_rights_and_recovers_on_close()
+    {
+        use mesh::generated_api_ids::{
+            COMPONENT_MESH, FIELD_MESH_ACCEPTED_FD_CONTEXT, FIELD_MESH_ACCEPTED_FD_PEER_UID,
+            FIELD_MESH_ACCEPTED_FD_SERVICE, FIELD_MESH_ACCEPTED_FD_SOCKET, METHOD_MESH_ACCEPTED_FD,
+        };
+        use mesh::tagged::NameOrTag;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("control.sock.fval");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&sock_path).unwrap();
+        let expected_uid = unsafe { libc::getuid() };
+        let sock_str_srv = sock_str.clone();
+
+        let worker_task = tokio::spawn(async move {
+            // Connection 1: verify metadata + working FD I/O, then drop connection.
+            let conn1 = listener.accept().await.unwrap();
+            let (rec1, mut fds1) = conn1.recv_fval_record().await.unwrap().unwrap();
+            assert_eq!(rec1.component, NameOrTag::Tag(COMPONENT_MESH));
+            assert_eq!(rec1.method, NameOrTag::Tag(METHOD_MESH_ACCEPTED_FD));
+            assert_eq!(
+                rec1.env
+                    .get(&NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_SERVICE))
+                    .and_then(|v| v.as_str()),
+                Some("demo-svc")
+            );
+            assert_eq!(
+                rec1.env
+                    .get(&NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_SOCKET))
+                    .and_then(|v| v.as_str()),
+                Some(sock_str_srv.as_str())
+            );
+            assert_eq!(
+                rec1.env
+                    .get(&NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_PEER_UID))
+                    .and_then(|v| v.as_u64()),
+                Some(u64::from(expected_uid))
+            );
+            assert_eq!(
+                rec1.env
+                    .get(&NameOrTag::Tag(FIELD_MESH_ACCEPTED_FD_CONTEXT))
+                    .and_then(|v| v.get("user"))
+                    .and_then(|v| v.as_str()),
+                Some("alice")
+            );
+            assert_eq!(fds1.len(), 1);
+            let std_fd1 = StdUnixStream::from(fds1.pop().unwrap());
+            std_fd1.set_nonblocking(true).unwrap();
+            let mut stream1 = tokio::net::UnixStream::from_std(std_fd1).unwrap();
+            let mut buf = [0u8; 4];
+            stream1.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            stream1.write_all(b"pong").await.unwrap();
+            let reply1 = mesh::wire::response_ok(rec1.id.unwrap(), serde_json::json!({}));
+            conn1.send_fval_record(&reply1, &[]).await.unwrap();
+            drop(conn1);
+
+            // Connection 2: accept after reconnect and verify second FD I/O.
+            let conn2 = listener.accept().await.unwrap();
+            let (rec2, mut fds2) = conn2.recv_fval_record().await.unwrap().unwrap();
+            assert_eq!(rec2.component, NameOrTag::Tag(COMPONENT_MESH));
+            assert_eq!(rec2.method, NameOrTag::Tag(METHOD_MESH_ACCEPTED_FD));
+            assert_eq!(fds2.len(), 1);
+            let std_fd2 = StdUnixStream::from(fds2.pop().unwrap());
+            std_fd2.set_nonblocking(true).unwrap();
+            let mut stream2 = tokio::net::UnixStream::from_std(std_fd2).unwrap();
+            let mut buf2 = [0u8; 4];
+            stream2.read_exact(&mut buf2).await.unwrap();
+            assert_eq!(&buf2, b"two!");
+            stream2.write_all(b"ok!!").await.unwrap();
+            let reply2 = mesh::wire::response_ok(rec2.id.unwrap(), serde_json::json!({}));
+            conn2.send_fval_record(&reply2, &[]).await.unwrap();
+        });
+
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: dir.path().join("mesh.sock").to_string_lossy().into_owned(),
+        });
+        let mut cache = None;
+        let ctx = mesh::protocol::ActivationContext {
+            kind: "ssh".to_owned(),
+            user: "alice".to_owned(),
+            ..Default::default()
+        };
+
+        let (mut client1, server1) = tokio::net::UnixStream::pair().unwrap();
+        client1.write_all(b"ping").await.unwrap();
+        let fd1: OwnedFd = server1.into_std().unwrap().into();
+        forward_accepted_fd("demo-svc", &sock_str, fd1, Some(&ctx), &mut cache, daemon.clone())
+            .await
+            .unwrap();
+        let mut resp1 = [0u8; 4];
+        client1.read_exact(&mut resp1).await.unwrap();
+        assert_eq!(&resp1, b"pong");
+
+        let (mut client2, server2) = tokio::net::UnixStream::pair().unwrap();
+        client2.write_all(b"two!").await.unwrap();
+        let fd2: OwnedFd = server2.into_std().unwrap().into();
+        forward_accepted_fd("demo-svc", &sock_str, fd2, None, &mut cache, daemon)
+            .await
+            .unwrap();
+        let mut resp2 = [0u8; 4];
+        client2.read_exact(&mut resp2).await.unwrap();
+        assert_eq!(&resp2, b"ok!!");
+
+        worker_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hybrid_forward_accepted_fd_does_not_retry_explicit_worker_rejection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("reject.sock.fval");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let listener = mesh::seqpacket::UnixSeqpacketListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let worker_task = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (rec, _fds) = conn.recv_fval_record().await.unwrap().unwrap();
+            let reply = mesh::wire::response_error(rec.id.unwrap(), "overloaded".into());
+            conn.send_fval_record(&reply, &[]).await.unwrap();
+            // Wait briefly so any erroneous retry accept would be observed.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                listener.accept(),
+            )
+            .await
+            .map(|_| {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        let daemon = Daemon::new(crate::daemon::DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: dir.path().join("mesh.sock").to_string_lossy().into_owned(),
+        });
+        let mut cache = None;
+        let (_client, server) = tokio::net::UnixStream::pair().unwrap();
+        let fd: OwnedFd = server.into_std().unwrap().into();
+        let err = forward_accepted_fd("demo-svc", &sock_str, fd, None, &mut cache, daemon)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overloaded"), "unexpected error: {err}");
+        worker_task.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 }

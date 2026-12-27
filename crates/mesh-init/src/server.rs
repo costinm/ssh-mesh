@@ -284,9 +284,114 @@ const MESH_INIT_METHODS: &[(u32, &str, &[(u32, &str)])] = &[
     ),
 ];
 
-/// File-backed `mesh.*` / `trace.*` registry resolving `tools.json` dynamically.
-fn control_registry() -> mesh::registry::ServiceRegistry {
-    mesh::registry::ServiceRegistry::new("mesh-init")
+/// Dispatch common `mesh.*` / `trace.*` methods directly as FVal4 without
+/// loading `tools.json` or constructing a `ServiceRegistry`.
+fn dispatch_common_record(
+    method: &str,
+    record: &TaggedRecord,
+    id: serde_json::Value,
+) -> Option<TaggedRecord> {
+    let reply = match method {
+        "mesh.initialize" | "initialize" => response_ok(
+            id,
+            serde_json::json!({
+                "1": "mesh-init",
+                "2": env!("CARGO_PKG_VERSION"),
+            }),
+        ),
+        "mesh.tools" | "tools" => {
+            let tools: Vec<serde_json::Value> = MESH_INIT_METHODS
+                .iter()
+                .map(|(method_id, method_name, fields)| {
+                    let mut props = serde_json::Map::new();
+                    for (field_id, field_name) in *fields {
+                        props.insert(
+                            (*field_name).to_owned(),
+                            serde_json::json!({ "x-protobuf-index": field_id }),
+                        );
+                    }
+                    serde_json::json!({
+                        "name": format!("mesh-init.{method_name}"),
+                        "x-component-index": COMPONENT_MESH_INIT,
+                        "x-method-index": method_id,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": props,
+                        },
+                    })
+                })
+                .collect();
+            response_ok(id, serde_json::json!({ "1": tools }))
+        }
+        "mesh.lifecycle" | "lifecycle" => {
+            let mut fields = serde_json::Map::new();
+            for (name, tag) in [("action", 1_u32), ("cause", 2_u32), ("observed", 3_u32)] {
+                if let Some(value) = record
+                    .env
+                    .get(&NameOrTag::Tag(tag))
+                    .or_else(|| record.env.get(&NameOrTag::Name(name.to_owned())))
+                {
+                    fields.insert(name.to_owned(), value.clone());
+                }
+            }
+            match serde_json::from_value::<mesh::lifecycle::LifecycleEvent>(
+                serde_json::Value::Object(fields),
+            ) {
+                Ok(event) => response_ok(
+                    id,
+                    serde_json::json!({ "1": mesh::lifecycle::publish(event) }),
+                ),
+                Err(error) => {
+                    response_error(id, format!("invalid mesh.lifecycle event: {error}").into())
+                }
+            }
+        }
+        "trace.subscribe" | "subscribe" => response_ok(
+            id,
+            serde_json::json!({
+                "1": true,
+                "2": "mesh-init",
+            }),
+        ),
+        "trace.set_level" | "set_level" | "set_trace_level" | "set_source_level" => {
+            let level = record
+                .env
+                .get(&NameOrTag::Tag(1))
+                .or_else(|| record.env.get(&NameOrTag::Name("level".to_owned())))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("info");
+            let request = mesh::local_trace::TraceLevelRequest {
+                level: level.to_owned(),
+            };
+            match mesh::local_trace::set_trace_level(&request) {
+                Ok(resp) => {
+                    let mut data = serde_json::Map::new();
+                    data.insert("1".to_owned(), serde_json::Value::String(resp.level));
+                    if let Some(msg) = resp.message {
+                        data.insert("2".to_owned(), serde_json::Value::String(msg));
+                    }
+                    response_ok(id, serde_json::Value::Object(data))
+                }
+                Err(resp) => response_error(
+                    id,
+                    resp.message
+                        .unwrap_or_else(|| "Failed to set trace level".to_owned())
+                        .into(),
+                ),
+            }
+        }
+        "trace.get_level" | "get_level" | "get_trace_level" => {
+            let resp = mesh::local_trace::get_trace_level();
+            let mut data = serde_json::Map::new();
+            data.insert("1".to_owned(), serde_json::Value::String(resp.level));
+            if let Some(msg) = resp.message {
+                data.insert("2".to_owned(), serde_json::Value::String(msg));
+            }
+            response_ok(id, serde_json::Value::Object(data))
+        }
+        _ => return None,
+    };
+    Some(reply)
 }
 
 /// Resolve the configured maximum number of concurrent control-socket
@@ -497,7 +602,7 @@ async fn dispatch_control_record(
                 false,
             ));
         }
-        if let Some(response) = control_registry().dispatch_tagged(&record).await? {
+        if let Some(response) = dispatch_common_record(&method, &record, id.clone()) {
             return Ok((response, false));
         }
     }
@@ -1700,23 +1805,6 @@ mod tests {
 
     #[test]
     fn seqpacket_control_dispatches_common_mesh_and_trace_rpcs() {
-        struct ResDirGuard(Option<std::ffi::OsString>);
-
-        impl Drop for ResDirGuard {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(prev) => unsafe { std::env::set_var("MESH_RES_DIR", prev) },
-                    None => unsafe { std::env::remove_var("MESH_RES_DIR") },
-                }
-            }
-        }
-
-        let _guard = crate::env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var_os("MESH_RES_DIR");
-        let res_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
-        unsafe { std::env::set_var("MESH_RES_DIR", &res_dir) };
-        let _res_guard = ResDirGuard(prev);
-
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1778,9 +1866,13 @@ mod tests {
             .unwrap();
         let (tools_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
         assert_eq!(tools_resp.id, Some(json!(62)));
-        let tools = tools_resp.result.unwrap()["1"]
+        assert!(tools_resp.error.is_none(), "unexpected error: {:?}", tools_resp.error);
+        let tools_arr = tools_resp.result.unwrap()["1"]
             .as_array()
-            .unwrap()
+            .expect("tools array")
+            .clone();
+        assert_eq!(tools_arr.len(), MESH_INIT_METHODS.len());
+        let tools = tools_arr
             .iter()
             .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
             .map(str::to_owned)

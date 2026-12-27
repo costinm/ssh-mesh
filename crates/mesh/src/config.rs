@@ -164,13 +164,14 @@ pub struct ServiceSection {
     #[serde(default, rename = "ExecReload", deserialize_with = "string_or_vec")]
     pub exec_reload: Vec<String>,
     /// How mesh-init handles Accept=true socket-unit activations for this
-    /// service. `stdio` is classic inetd. `hybrid` starts the service with a
-    /// systemd-style JSONL listener first, then forwards accepted connection
-    /// FDs to that JSONL socket.
+    /// service. `stdio` is classic inetd. `hybrid` starts the service with an
+    /// FVal4 `SOCK_SEQPACKET` listener (`.fval`) first, then delivers accepted
+    /// client FDs via `mesh.accepted_fd` `(2000, 4)` with `SCM_RIGHTS`.
     #[serde(default, rename = "MeshActivationMode")]
     pub activation_mode: ServiceActivationMode,
-    /// JSONL Unix socket used by hybrid activation. Defaults to
-    /// `/home/<service>/run/<service>/control.sock` when omitted.
+    /// FVal4 `SOCK_SEQPACKET` Unix socket used by hybrid activation (`.fval`
+    /// is appended if omitted). Defaults to the service's default control
+    /// socket `.fval` path under its `run_dir` when omitted.
     #[serde(rename = "MeshActivationSocket")]
     pub activation_socket: Option<String>,
     /// What mesh-init does after the idleFreezeSec window elapses while the
@@ -404,8 +405,9 @@ pub enum ServiceActivationMode {
     /// Classic inetd: accepted socket becomes child stdin/stdout/stderr.
     #[default]
     Stdio,
-    /// Hybrid: service receives its JSONL listener first, then accepted FDs
-    /// are sent to that socket with SCM_RIGHTS.
+    /// Hybrid: service receives its FVal4 `SOCK_SEQPACKET` listener (`.fval`)
+    /// first, then accepted client FDs are delivered via `mesh.accepted_fd`
+    /// `(2000, 4)` with `SCM_RIGHTS`.
     Hybrid,
     /// Fixed template instantiated by start_terminal with a passed stream.
     Managed,

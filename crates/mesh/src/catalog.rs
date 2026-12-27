@@ -4,13 +4,14 @@
 //!
 //! 1. `MESH_SCHEMA_DIR` (optional, colon-separated) — replaces the default
 //!    roots when set and non-empty;
-//! 2. `$HOME/var/schemas` — caller-private writable schema cache;
-//! 3. `/var/schemas` — machine-wide read-only/operator-managed schema cache.
+//! 2. `$HOME/opt/*/share/mesh/schemas`, then `/opt/*/share/mesh/schemas`;
+//! 3. `$HOME/var/schemas` and `/var/schemas` — fallback caches.
 //!
 //! Inside each root, schemas live under `<component>/<version>/` (or directly
 //! under `<component>/` when no version subdirectories contain schemas):
 //!
-//! - `api.cbor`: canonical `fval-schema/1` integer-tagged FVal4 format (preferred when present; legacy `mesh-api/2` / `mesh-api/1` accepted on read)
+//! - `schema.fval`: preferred binary catalog
+//! - `api.cbor`: compatibility catalog (legacy `mesh-api/2` / `mesh-api/1` accepted on read)
 //! - `api.json`: optional `fval-schema/1` (or legacy `mesh-api/2` / `mesh-api/1`) JSON form
 //! - `tools.json`: optional MCP/form projection (fallback if `api.*` is absent)
 //! - `API.md`, `schema.json`: optional documentation / inspection artifacts
@@ -38,7 +39,7 @@ use serde_json::Value;
 
 use crate::{
     api_schema::{SCHEMA_FORMAT, SchemaDoc},
-    tagged::TaggedSchema,
+    tagged::{NameOrTag, TaggedRecord, TaggedSchema},
 };
 
 /// Maximum accepted size (4 MiB) for an imported or cached schema artifact.
@@ -284,6 +285,44 @@ impl CatalogResolver {
             }
         }
         None
+    }
+
+    /// Resolve the catalog matching a numeric `record.component` tag, using
+    /// `record.method` to disambiguate component IDs shared across multiple
+    /// catalogs (such as component 4). Falls back to the first catalog declaring
+    /// the component ID when no catalog matches the method.
+    pub fn resolve_by_record(
+        &self,
+        record: &TaggedRecord,
+    ) -> Option<Result<Arc<ResolvedCatalog>>> {
+        self.resolve_by_record_with(record, |key| std::env::var_os(key))
+    }
+
+    fn resolve_by_record_with<F>(
+        &self,
+        record: &TaggedRecord,
+        mut env: F,
+    ) -> Option<Result<Arc<ResolvedCatalog>>>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let NameOrTag::Tag(component_id) = &record.component else {
+            return None;
+        };
+        let mut fallback: Option<Arc<ResolvedCatalog>> = None;
+        for component in self.list_components_with(&mut env) {
+            if let Some(Ok(resolved)) = self.resolve_with(&component, None, &mut env)
+                && catalog_has_component_id(&resolved, *component_id)
+            {
+                if resolved.catalog.method_name(record).is_some() {
+                    return Some(Ok(resolved));
+                }
+                if fallback.is_none() {
+                    fallback = Some(resolved);
+                }
+            }
+        }
+        fallback.map(Ok)
     }
 
     /// List unique valid component names across active schema roots.
@@ -811,12 +850,43 @@ pub fn validate_version(version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Active schema cache roots in lookup order (`MESH_SCHEMA_DIR`, or `[$HOME/var/schemas, /var/schemas]`).
+/// Active schema roots. Installed packages precede stale imported copies.
 pub fn schema_roots() -> Vec<PathBuf> {
     schema_roots_with(&mut |key| std::env::var_os(key))
 }
 
 fn schema_roots_with<F>(env: &mut F) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    schema_roots_under(env, Path::new("/opt"))
+}
+
+fn schema_roots_under<F>(env: &mut F, system_opt: &Path) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let caches = cache_roots_with(env);
+    if env("MESH_SCHEMA_DIR").is_some_and(|v| std::env::split_paths(&v).any(|p| !p.as_os_str().is_empty())) {
+        return caches;
+    }
+    let user_opt = env("HOME").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("opt"));
+    let mut roots = Vec::new();
+    for opt in user_opt.iter().map(PathBuf::as_path).chain([system_opt]) {
+        if let Ok(entries) = fs::read_dir(opt) {
+            let mut packages: Vec<_> = entries.flatten()
+                .map(|e| e.path().join("share/mesh/schemas"))
+                .filter(|dir| dir.is_dir())
+                .collect();
+            packages.sort();
+            roots.extend(packages);
+        }
+    }
+    roots.extend(caches);
+    roots
+}
+
+fn cache_roots_with<F>(env: &mut F) -> Vec<PathBuf>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
@@ -1050,7 +1120,8 @@ pub fn load_cache_config(root: &Path) -> Result<Option<SchemaCacheConfig>> {
 /// Load every `config.toml` present across active schema roots, in priority order.
 pub fn load_active_configs() -> Result<Vec<(PathBuf, SchemaCacheConfig)>> {
     let mut configs = Vec::new();
-    for root in schema_roots() {
+    // Package schemas are passive data, never configuration sources.
+    for root in cache_roots_with(&mut |key| std::env::var_os(key)) {
         if let Some(cfg) = load_cache_config(&root)? {
             configs.push((root, cfg));
         }
@@ -1529,28 +1600,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn schema_roots_use_env_override_or_home_var_and_system_var() {
+    fn package_roots_precede_caches_and_respect_explicit_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let opt = tmp.path().join("opt");
+        let private = home.join("opt/example/share/mesh/schemas");
+        let system = opt.join("sample/share/mesh/schemas");
+        for path in [&private, &system] {
+            fs::create_dir_all(path).unwrap();
+        }
         assert_eq!(
-            schema_roots_with(&mut |key| match key {
+            schema_roots_under(&mut |key| match key {
                 "MESH_SCHEMA_DIR" => Some(OsString::from("/custom/a:/custom/b")),
-                "HOME" => Some(OsString::from("/home/client")),
+                "HOME" => Some(home.clone().into_os_string()),
                 _ => None,
-            }),
+            }, &opt),
             vec![PathBuf::from("/custom/a"), PathBuf::from("/custom/b")]
         );
         assert_eq!(
-            schema_roots_with(&mut |key| match key {
-                "HOME" => Some(OsString::from("/home/client")),
+            schema_roots_under(&mut |key| match key {
+                "HOME" => Some(home.clone().into_os_string()),
                 _ => None,
-            }),
+            }, &opt),
             vec![
-                PathBuf::from("/home/client/var/schemas"),
+                private, system.clone(), home.join("var/schemas"),
                 PathBuf::from("/var/schemas"),
             ]
         );
         assert_eq!(
-            schema_roots_with(&mut |_| None),
-            vec![PathBuf::from("/var/schemas")]
+            schema_roots_under(&mut |_| None, &opt),
+            vec![system, PathBuf::from("/var/schemas")]
         );
     }
 
@@ -2014,5 +2093,46 @@ match = "xip-*"
             .parse_argv("demo.check", &["code=ERR_IO".into()])
             .unwrap();
         assert_eq!(rec.env.get(&crate::tagged::NameOrTag::Tag(1)), Some(&json!(-2)));
+    }
+
+    #[test]
+    fn resolve_by_record_disambiguates_shared_component_id_by_method() {
+        let temp = tempfile::tempdir().unwrap();
+        let alpha = temp.path().join("alpha/1");
+        let zeta = temp.path().join("zeta/1");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&zeta).unwrap();
+        fs::write(
+            alpha.join("tools.json"),
+            r#"[{"name":"alpha.one","x-component-index":4,"x-method-index":2}]"#,
+        )
+        .unwrap();
+        fs::write(
+            zeta.join("tools.json"),
+            r#"[{"name":"zeta.two","x-component-index":4,"x-method-index":8}]"#,
+        )
+        .unwrap();
+
+        let resolver = CatalogResolver::default();
+        let env = |key: &str| match key {
+            "MESH_SCHEMA_DIR" => Some(temp.path().as_os_str().to_os_string()),
+            _ => None,
+        };
+
+        let zeta_req = TaggedRecord {
+            component: NameOrTag::Tag(4),
+            method: NameOrTag::Tag(8),
+            ..Default::default()
+        };
+        let resolved_zeta = resolver.resolve_by_record_with(&zeta_req, env).unwrap().unwrap();
+        assert_eq!(resolved_zeta.component, "zeta");
+
+        let alpha_req = TaggedRecord {
+            component: NameOrTag::Tag(4),
+            method: NameOrTag::Tag(2),
+            ..Default::default()
+        };
+        let resolved_alpha = resolver.resolve_by_record_with(&alpha_req, env).unwrap().unwrap();
+        assert_eq!(resolved_alpha.component, "alpha");
     }
 }

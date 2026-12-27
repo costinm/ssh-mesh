@@ -1354,12 +1354,16 @@ MeshGID = 1000
 
     #[test]
     fn test_parse_acme_defaults() {
-        let service = parse_service(include_str!("../defaults/acme.toml"), Some("acme")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let acme = std::fs::read_to_string(manifest_dir.join("defaults/acme.toml")).unwrap();
+        let service = parse_service(&acme, Some("acme")).unwrap();
         assert_eq!(service.name, "acme");
         assert_eq!(service.uid, Some(151));
         assert_eq!(service.gid, Some(150));
 
-        let job = parse_service(include_str!("../defaults/jobs/acme.toml"), Some("acme")).unwrap();
+        let acme_job =
+            std::fs::read_to_string(manifest_dir.join("defaults/jobs/acme.toml")).unwrap();
+        let job = parse_service(&acme_job, Some("acme")).unwrap();
         assert_eq!(job.name, "acme");
         assert_eq!(job.schedule.as_ref().unwrap().periodic_secs, Some(43200));
         assert_eq!(job.backoff.max_retries, Some(5));
@@ -1367,8 +1371,11 @@ MeshGID = 1000
 
     #[test]
     fn test_parse_all_fields_example() {
-        let toml = include_str!("../examples/all-fields.toml");
-        let config = parse_service(toml, Some("all-fields")).unwrap();
+        let toml = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/all-fields.toml"),
+        )
+        .unwrap();
+        let config = parse_service(&toml, Some("all-fields")).unwrap();
         assert_eq!(config.name, "all-fields");
         assert_eq!(config.uid, Some(1000));
         assert_eq!(config.gid, Some(1000));

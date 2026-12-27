@@ -427,9 +427,7 @@ async fn call_local_service_rpc(
     };
 
     let socket_path = match &endpoint.transport {
-        mesh::rpc::RpcTransport::UdsSeqpacket(p)
-        | mesh::rpc::RpcTransport::UdsStream(p)
-        | mesh::rpc::RpcTransport::QuicMuxUds(p) => p,
+        mesh::rpc::RpcTransport::UdsSeqpacket(p) | mesh::rpc::RpcTransport::UdsStream(p) => p,
         _ => return Err(format!("unsupported handler transport for {service:?}")),
     };
     if !daemon.config.socket_path.is_empty() {
@@ -478,50 +476,76 @@ async fn call_local_service_rpc(
     let catalog = mesh::rpc::resolve_catalog_for_target(service, Some(&full_method))
         .ok()
         .flatten();
-    let reply = if let mesh::rpc::RpcTransport::UdsStream(p) = &endpoint.transport {
-        let fval = mesh::seqpacket::seqpacket_path(p);
-        let call_fut = async {
-            match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
-                Ok(sock) => {
-                    let wire_record = catalog
-                        .as_deref()
-                        .map(|cat| cat.prepare_cbor_record(&record))
-                        .unwrap_or_else(|| record.clone());
-                    sock.send_fval_record(&wire_record, &[]).await?;
-                    let Some((reply, fds)) = sock.recv_fval_record().await? else {
-                        anyhow::bail!("seqpacket endpoint {} closed without a response", fval.display());
-                    };
-                    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
-                    Ok::<_, anyhow::Error>(Some(reply))
-                }
-                Err(seq_err) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
-                    Err(seq_err).map_err(|_| {
-                        anyhow::anyhow!("unsupported text RPC encoding for {service:?}")
-                    })
-                }
-                Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
-                    Ok(stream) => {
-                        mesh::rpc::call_stream(
-                            stream,
-                            &record,
-                            catalog.as_deref(),
-                            &mesh::rpc::RpcEncoding::TaggedCbor,
-                        )
-                        .await
+    let reply = match &endpoint.transport {
+        mesh::rpc::RpcTransport::UdsSeqpacket(p) => {
+            let call_fut = async {
+                let sock = mesh::seqpacket::UnixSeqpacket::connect(p).await?;
+                let wire_record = catalog
+                    .as_deref()
+                    .map(|cat| cat.prepare_cbor_record(&record))
+                    .unwrap_or_else(|| record.clone());
+                sock.send_fval_record(&wire_record, &[]).await?;
+                let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                    anyhow::bail!(
+                        "seqpacket endpoint {} closed without a response",
+                        p.display()
+                    );
+                };
+                anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
+                Ok::<_, anyhow::Error>(Some(reply))
+            };
+            tokio::time::timeout(CALL_TIMEOUT, call_fut)
+                .await
+                .map_err(|_| format!("RPC call {full_method} to {service}: timed out"))?
+                .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
+        }
+        mesh::rpc::RpcTransport::UdsStream(p) => {
+            let fval = mesh::seqpacket::seqpacket_path(p);
+            let call_fut = async {
+                match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
+                    Ok(sock) => {
+                        let wire_record = catalog
+                            .as_deref()
+                            .map(|cat| cat.prepare_cbor_record(&record))
+                            .unwrap_or_else(|| record.clone());
+                        sock.send_fval_record(&wire_record, &[]).await?;
+                        let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                            anyhow::bail!(
+                                "seqpacket endpoint {} closed without a response",
+                                fval.display()
+                            );
+                        };
+                        anyhow::ensure!(
+                            fds.is_empty(),
+                            "unexpected file descriptors in FVal4 reply"
+                        );
+                        Ok::<_, anyhow::Error>(Some(reply))
                     }
-                    Err(_) => Err(seq_err),
-                },
-            }
-        };
-        tokio::time::timeout(CALL_TIMEOUT, call_fut)
-            .await
-            .map_err(|_| format!("RPC call {full_method} to {service}: timed out"))?
-            .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
-    } else {
-        mesh::rpc::RpcRegistry::default()
-            .call(&endpoint, &record, catalog.as_deref(), CALL_TIMEOUT)
-            .await
-            .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
+                    Err(seq_err) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
+                        Err(seq_err).map_err(|_| {
+                            anyhow::anyhow!("unsupported text RPC encoding for {service:?}")
+                        })
+                    }
+                    Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
+                        Ok(stream) => {
+                            mesh::rpc::call_stream(
+                                stream,
+                                &record,
+                                catalog.as_deref(),
+                                &mesh::rpc::RpcEncoding::TaggedCbor,
+                            )
+                            .await
+                        }
+                        Err(_) => Err(seq_err),
+                    },
+                }
+            };
+            tokio::time::timeout(CALL_TIMEOUT, call_fut)
+                .await
+                .map_err(|_| format!("RPC call {full_method} to {service}: timed out"))?
+                .map_err(|e| format!("RPC call {full_method} to {service}: {e}"))?
+        }
+        _ => return Err(format!("unsupported handler transport for {service:?}")),
     };
     if let Some(rec) = reply {
         mesh::rpc::unwrap_rpc_result(&rec)

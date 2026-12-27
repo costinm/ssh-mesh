@@ -85,14 +85,14 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     // Create MeshNode instance
-    let ssh_server = Arc::new(MeshNode::try_new(Some(base_dir.clone()), Some(cfg))?);
+    let mut ssh_server = MeshNode::try_new(Some(base_dir.clone()), Some(cfg))?;
 
     if env::var("SSH_MESH_TRUSTED_STDIO")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
     {
         info!("Starting trusted SSH transport on stdin/stdout");
-        ssh_mesh::trusted_transport::run_trusted_server_stdio((*ssh_server).clone()).await?;
+        ssh_mesh::trusted_transport::run_trusted_server_stdio(ssh_server.clone()).await?;
         return Ok(());
     }
 
@@ -119,30 +119,34 @@ async fn main() -> Result<(), anyhow::Error> {
         None
     };
 
+    let ssh_client_manager = Arc::new(
+        ssh_mesh::sshc::SshClientManager::new_with_certificate(
+            ssh_server.private_key().clone(),
+            (*ssh_server.ca_keys).clone(),
+            {
+                // Default: base_dir/config (i.e. ~/.ssh/config).
+                // Override with SSH_CONFIG env var.
+                let config_path = env::var("SSH_CONFIG")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| base_dir.join("config"));
+                if config_path.exists() {
+                    Some(config_path)
+                } else {
+                    None
+                }
+            },
+            env::var("SSH_MUX").ok().map(PathBuf::from),
+            user_certificate,
+        )
+        .with_discovery_dir(Some(base_dir.clone())),
+    );
+    ssh_server.route_client_manager = ssh_client_manager.clone();
+    let ssh_server = Arc::new(ssh_server);
+
     let app_state = AppState {
         ssh_server: ssh_server.clone(),
         target_http_address: std::env::var("APP_HTTP_PORT").ok(),
-        ssh_client_manager: Arc::new(
-            ssh_mesh::sshc::SshClientManager::new_with_certificate(
-                ssh_server.private_key().clone(),
-                (*ssh_server.ca_keys).clone(),
-                {
-                    // Default: base_dir/config (i.e. ~/.ssh/config).
-                    // Override with SSH_CONFIG env var.
-                    let config_path = env::var("SSH_CONFIG")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|_| base_dir.join("config"));
-                    if config_path.exists() {
-                        Some(config_path)
-                    } else {
-                        None
-                    }
-                },
-                env::var("SSH_MUX").ok().map(PathBuf::from),
-                user_certificate,
-            )
-            .with_discovery_dir(Some(base_dir.clone())),
-        ),
+        ssh_client_manager,
         web_root: std::env::var_os("MESH_HTTP_WEB_DIR").map(std::path::PathBuf::from),
     };
 
@@ -701,7 +705,7 @@ async fn handle_jsonl_stream(
     }
     let prefixed = mesh::wire::PrefixedStream::new(first[0], stream);
     if mesh::wire::is_wire_record_prefix(first[0]) {
-        return ssh_mesh::quic::handle_gateway_cbor_stream_as(
+        return ssh_mesh::gateway::handle_gateway_cbor_stream_as(
             (*node).clone(),
             prefixed,
             Some(mesh::auth::PeerIdentity {
@@ -1350,7 +1354,7 @@ mod tests {
             .await
             .unwrap();
         let peer_addr = peer_listener.local_addr().unwrap().to_string();
-        let peer_task = tokio::spawn(ssh_mesh::quic::serve_records_listener(
+        let peer_task = tokio::spawn(ssh_mesh::gateway::serve_records_listener(
             peer_listener,
             Arc::new(LocalEcho),
         ));

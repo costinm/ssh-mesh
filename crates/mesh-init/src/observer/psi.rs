@@ -3,7 +3,6 @@
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::Mutex;
-use schemars::JsonSchema;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -27,7 +26,7 @@ const DEFAULT_THRESHOLD_US: u64 = 10000000;
 
 /// Parsed PSI pressure data from /proc/pressure or cgroup memory.pressure files.
 /// Format: "some avg10=X.XX avg60=X.XX avg300=X.XX total=N"
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PressureData {
     /// Average percentage of time stalled in the last 10 seconds
     pub avg10: f64,

@@ -82,3 +82,52 @@ async fn ssh_route_forwards_record_over_direct_tcpip() -> Result<()> {
     assert_eq!(response.result, Some(json!({"echo": "ssh-remote"})));
     Ok(())
 }
+
+#[tokio::test]
+async fn gateway_handler_forwards_ssh_destination_over_direct_tcpip() -> Result<()> {
+    let setup = setup_test_environment(None, false).await?;
+    let ssh_port = setup.ssh_port;
+    let manager = manager_from_setup(&setup);
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let service_port = find_free_port()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", service_port)).await?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = serve_cbor_session(&mut stream, &EchoHandler).await;
+            });
+        }
+    });
+
+    let id = manager
+        .connect("127.0.0.1", ssh_port, "testuser", "")
+        .await?;
+    assert!(id > 0);
+
+    let mut node = (*setup.mesh_node).clone();
+    node.route_client_manager = manager;
+
+    let response = ssh_mesh::gateway::GatewayHandler::new(node)
+        .with_ingress(ssh_mesh::router::Ingress::Http, false)
+        .dispatch_for_service(
+            None,
+            mesh::tagged::TaggedRecord {
+                component: NameOrTag::Name("telemetry".to_owned()),
+                method: NameOrTag::Name("status".to_owned()),
+                id: Some(json!(22)),
+                to: Some(Value::String(format!("ssh://127.0.0.1:{service_port}"))),
+                ..Default::default()
+            },
+        )
+        .await?
+        .context("expected gateway SSH response")?;
+
+    assert_eq!(response.id, Some(json!(22)));
+    assert_eq!(response.result, Some(json!({"echo": "ssh-remote"})));
+    Ok(())
+}

@@ -38,16 +38,43 @@ arm() {
         RELEASE="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release" build "$@"
 }
 
+find_fval_gen() {
+    if [[ -n ${FVAL_GEN:-} && -x $FVAL_GEN ]]; then
+        printf '%s\n' "$FVAL_GEN"; return 0
+    fi
+    if command -v fval-gen >/dev/null 2>&1; then
+        command -v fval-gen; return 0
+    fi
+    local p
+    for p in "${HOME:-}/opt/ssh-mesh-dev/bin/fval-gen" "/opt/ssh-mesh-dev/bin/fval-gen"; do
+        if [[ -x $p ]]; then printf '%s\n' "$p"; return 0; fi
+    done
+    return 1
+}
+
 dist() {
-    local dest="${1:-target/dist/opt/ssh-mesh}" name
+    local dest="${1:-target/dist/opt/ssh-mesh}" name fval_gen="" tmp_schema=""
     rm -rf "$dest"
     install -Dm755 -t "$dest/bin" "${BIN_TARGETS[@]/#/$RELEASE/}" bin/run_bwrap.sh bin/run_podman.sh
     mkdir -p "$dest/share/mesh-init/defaults"
     cp -a crates/mesh-init/defaults/. "$dest/share/mesh-init/defaults/"
-    install -Dm644 crates/ssh-mesh/resources/schema.fval "$dest/share/mesh/schemas/ssh-mesh/1/schema.fval"
+    fval_gen="$(find_fval_gen || true)"
     for name in mesh-init ssh-mesh; do
         install -Dm644 -t "$dest/share/mesh/schemas/$name/1" \
             "crates/$name/resources/schema.json" "crates/$name/resources/tools.json"
+        if [[ -n $fval_gen && -f "proto/$name.proto" ]]; then
+            tmp_schema="$(mktemp)"
+            "$fval_gen" --proto "proto/$name.proto" \
+                --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+            chmod 644 "$tmp_schema"
+            mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
+        elif [[ -x "$RELEASE/mesh-schema" ]]; then
+            tmp_schema="$(mktemp)"
+            "$RELEASE/mesh-schema" export --dir "$dest/share/mesh/schemas" \
+                --format cbor "$name" > "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+            chmod 644 "$tmp_schema"
+            mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
+        fi
     done
 }
 

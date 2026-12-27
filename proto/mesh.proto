@@ -24,6 +24,17 @@ message MeshToolsResponse {
   bytes tools = 1 [(fval.type) = "array"];
 }
 
+message MeshAcceptedFdRequest {
+  // Managed service name
+  string service = 1;
+  // Activation seqpacket socket path
+  string socket = 2;
+  // Connected peer UID from `SO_PEERCRED` when available
+  uint32 peer_uid = 3;
+  // Optional queued activation context metadata
+  bytes context = 4 [(fval.type) = "object"];
+}
+
 message Empty {}
 
 // Core methods supplied by `mesh::registry::ServiceRegistry`. They are common
@@ -39,7 +50,7 @@ message Empty {}
 // is `resources/tools.json` and can be adapted by any gateway (CLI, HTTP, RPC or MCP)
 // without changing these handlers.
 //
-// `mesh.lifecycle` is private supervisor-to-service traffic. Services that need
+// `mesh.lifecycle` and `mesh.accepted_fd` are private supervisor-to-service traffic. Services that need
 // to react call `mesh::lifecycle::subscribe()` before accepting requests. Public
 // `mesh.initialize` returns common identity and metadata, while `mesh.tools`
 // returns the generated method catalog.
@@ -50,6 +61,13 @@ service Mesh {
   rpc Lifecycle(MeshLifecycleRequest) returns (MeshLifecycleResponse) {
     option (fval.method) = "lifecycle";
     option (fval.method_id) = 3;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+  }
+  // Receive a supervisor-accepted client socket FD via SCM_RIGHTS
+  rpc AcceptedFd(MeshAcceptedFdRequest) returns (Empty) {
+    option (fval.method) = "accepted_fd";
+    option (fval.method_id) = 4;
     option (fval.visibility) = "private";
     option (fval.tier) = "internal";
   }

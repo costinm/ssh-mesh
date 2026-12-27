@@ -2017,11 +2017,11 @@ mod tests {
 
     #[test]
     fn ssh_mesh_default_has_a_non_root_identity_and_inherits_its_home() {
-        let config = crate::config::parse_service(
-            include_str!("../defaults/ssh-mesh.toml"),
-            Some("ssh-mesh"),
+        let toml = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults/ssh-mesh.toml"),
         )
         .unwrap();
+        let config = crate::config::parse_service(&toml, Some("ssh-mesh")).unwrap();
         assert_eq!(config.uid, Some(150));
         assert_eq!(config.gid, Some(150));
         assert!(!config.env.contains_key("HOME"));

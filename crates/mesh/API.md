@@ -13,7 +13,7 @@ optional body) are defined in its
 is `resources/tools.json` and can be adapted by any gateway (CLI, HTTP, RPC or MCP)
 without changing these handlers.
 
-`mesh.lifecycle` is private supervisor-to-service traffic. Services that need
+`mesh.lifecycle` and `mesh.accepted_fd` are private supervisor-to-service traffic. Services that need
 to react call `mesh::lifecycle::subscribe()` before accepting requests. Public
 `mesh.initialize` returns common identity and metadata, while `mesh.tools`
 returns the generated method catalog.
@@ -37,6 +37,25 @@ returns the generated method catalog.
 | Tag | Field | Type | Description |
 |---:|---|---|---|
 | 1 | `subscribers` | `u64` | |
+
+## 4. `accepted_fd` — Receive a supervisor-accepted client socket FD via SCM_RIGHTS
+
+**Visibility:** private
+
+**Tier:** internal
+
+Delivered by `mesh-init` in `MeshActivationMode = "hybrid"` over the service's
+FVal4 `SOCK_SEQPACKET` socket (`mesh.sock.fval` or `MeshActivationSocket`) with
+1 accepted client socket FD attached via `SCM_RIGHTS`.
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `service` | `string` | Managed service name |
+| 2 | `socket` | `string` | Activation seqpacket socket path |
+| 3 | `peer_uid` | `u32` | Connected peer UID from `SO_PEERCRED` when available |
+| 4 | `context` | `object` | Optional queued activation context metadata |
 
 ## 1. `initialize` — Return common service identity and descriptive metadata
 

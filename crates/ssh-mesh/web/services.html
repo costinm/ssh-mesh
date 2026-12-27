@@ -5,121 +5,951 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mesh Services</title>
   <style>
-    :root { color-scheme: light; --bg:#f6f8fb; --panel:#fff; --text:#172033; --muted:#667085; --border:#d8dee8; --accent:#1466cc; }
-    * { box-sizing: border-box; } body { margin:0; font:14px system-ui,sans-serif; color:var(--text); background:var(--bg); }
-    header, main { max-width:900px; margin:auto; } header { padding:20px; } main { padding:0 20px 28px; }
-    section { border:1px solid var(--border); border-radius:8px; background:var(--panel); padding:14px; } h1,h2 { margin:0 0 12px; } h1 { font-size:22px; } h2 { font-size:15px; }
-    button, select, input, textarea { font:inherit; } button { padding:7px 10px; border:1px solid var(--border); border-radius:5px; background:#fff; cursor:pointer; } button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-    .muted { color:var(--muted); } label { display:grid; gap:4px; margin:10px 0; }
-    textarea { min-height:220px; width:100%; resize:vertical; border:1px solid var(--border); border-radius:5px; padding:8px; font-family:ui-monospace,monospace; }
-    pre { white-space:pre-wrap; overflow:auto; background:#f8fafc; border:1px solid var(--border); padding:10px; border-radius:5px; min-height:80px; }
-    .row { display:flex; gap:8px; align-items:end; flex-wrap:wrap; } .row label { min-width:180px; flex:1; }
+    :root {
+      color-scheme: light;
+      --bg: #f6f8fb;
+      --panel: #ffffff;
+      --text: #172033;
+      --muted: #667085;
+      --border: #d8dee8;
+      --accent: #1466cc;
+      --accent-soft: #edf5ff;
+      --accent-dark: #07478d;
+      --ok-bg: #e9f8f3;
+      --ok-text: #126049;
+      --err-text: #a42b21;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.45;
+    }
+    header, main { max-width: 980px; margin: 0 auto; }
+    header {
+      padding: 20px;
+      display: flex;
+      gap: 12px;
+      align-items: baseline;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 22px; font-weight: 650; }
+    header a { color: var(--accent); text-decoration: none; }
+    header a:hover { text-decoration: underline; }
+    main { padding: 0 20px 28px; display: grid; gap: 14px; }
+    section {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 16px;
+    }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    h3 { margin: 14px 0 6px; font-size: 14px; }
+    button, select, input, textarea { font: inherit; }
+    button {
+      padding: 7px 12px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled), summary:hover {
+      color: var(--accent-dark);
+      background: var(--accent-soft);
+    }
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-dark);
+      color: #fff;
+    }
+    button:disabled { opacity: .55; cursor: default; }
+    .muted { color: var(--muted); }
+    label { display: grid; gap: 4px; margin: 8px 0; font-size: 13px; }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: end;
+      flex-wrap: wrap;
+      margin: 8px 0;
+    }
+    .row label { min-width: 180px; flex: 1; margin: 0; }
+    .checkbox-label {
+      display: inline-flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+      padding: 7px 0;
+    }
+    input, select, textarea {
+      min-width: 0;
+      max-width: 100%;
+      padding: 7px 9px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: #fff;
+      color: inherit;
+    }
+    textarea {
+      min-height: 180px;
+      width: 100%;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow: auto;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      padding: 10px;
+      border-radius: 5px;
+      min-height: 60px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+    .scroll, #rows { overflow: auto; }
+    table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 13px; }
+    th, td {
+      padding: 7px 8px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th { background: #f8fafc; font-weight: 600; }
+    .grid-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      padding: 14px;
+      border-radius: 8px;
+      background: #f2f7ff;
+      margin: 10px 0;
+    }
+    .grid-cards dt { color: #536783; font-size: 12px; }
+    .grid-cards dd { margin: 4px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+    #response-schema dl {
+      display: grid;
+      grid-template-columns: minmax(140px, max-content) 1fr;
+      gap: 4px 12px;
+      margin: 6px 0;
+      font-size: 13px;
+    }
+    #response-schema dt { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    #response-schema dd { margin: 0; color: var(--muted); }
+    #wifi, #methods, #inventory-panel {
+      margin-top: 14px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+    #wifi tr.current { background: var(--ok-bg); color: var(--ok-text); }
+    #wifi-note { min-height: 1.4em; color: #315882; margin: 8px 0; }
+    #wifi-note[role="alert"] { color: var(--err-text); }
+    #status[data-error="true"] { color: var(--err-text); }
+    #inventory details {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 10px;
+      margin: 6px 0;
+      background: #fbfcfe;
+    }
+    small.muted { font-size: 12px; }
   </style>
 </head>
 <body>
-    <header><h1>SSH-Mesh Services</h1><p class="muted">Browse locally registered ssh-mesh services. Show all includes legacy, debug, protocol, and service-specific tagged methods; policy still controls every call.</p><div id="status" class="muted">Loading service registry…</div></header>
-  <main><section>
-      <h2 id="title">Service methods</h2><p id="service-name" class="muted">Loading service…</p>
-      <div id="catalog-panel" hidden>
-        <div class="row"><label>Method<select id="method"></select></label><label><input id="show-all" type="checkbox"> Show all tagged methods</label></div>
-        <p id="view-note" class="muted">Showing the intended public interface.</p>
-        <div id="arguments"></div>
-        <div class="row"><button id="call" class="primary">Call method</button></div>
+  <header>
+    <h1>Mesh Services</h1>
+    <a href="./">Console home</a>
+    <span id="status" class="muted" role="status">Loading service registry…</span>
+  </header>
+  <main>
+    <section>
+      <div class="row">
+        <label>Service
+          <select id="service"></select>
+        </label>
+        <label>Destination
+          <select id="target-node">
+            <option value="">This server</option>
+          </select>
+        </label>
+        <label>Other target
+          <input id="target-route" type="text" placeholder="[IPv6]:port, udp://…, or ssh://alias//run/mesh/…">
+        </label>
+        <button id="apply-target" type="button">Use target</button>
+        <button id="clear-target" type="button">This server</button>
       </div>
-      <details><summary>Advanced raw tagged-record JSON</summary><label>Tagged-record JSON<textarea id="record">{
+      <p id="target" class="muted"></p>
+      <p id="provider" class="muted"></p>
+
+      <details id="inventory-panel" hidden>
+        <summary id="inventory-label">Configured hosts &amp; local discovery</summary>
+        <div class="row">
+          <button id="refresh-nodes" type="button">Refresh discovery</button>
+        </div>
+        <div id="inventory"></div>
+      </details>
+
+      <div id="wifi" hidden>
+        <div class="row">
+          <h2 style="margin:0;margin-right:auto;">Wi-Fi</h2>
+          <button id="link-refresh" type="button">Refresh status</button>
+        </div>
+        <dl id="link-info" class="grid-cards"></dl>
+        <details>
+          <summary>Advanced status</summary>
+          <dl id="link-extra" class="grid-cards"></dl>
+        </details>
+        <div class="row">
+          <button class="primary" id="scan" type="button">Scan nearby</button>
+          <button id="cached" type="button">Cached networks</button>
+          <button id="best" type="button">Check best access point</button>
+        </div>
+        <p id="wifi-note" role="status"></p>
+        <div class="scroll">
+          <table id="networks" hidden>
+            <thead>
+              <tr>
+                <th>Network</th>
+                <th>Signal</th>
+                <th>Channel</th>
+                <th>Access point</th>
+                <th>Connection</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="muted">Connect uses a saved Wi-Fi profile on the selected device. Checking access points never switches the connection.</p>
+      </div>
+
+      <details id="methods">
+        <summary>Methods &amp; raw records</summary>
+        <p id="service-name" class="muted">Loading service…</p>
+        <div id="catalog-panel" hidden>
+          <div class="row">
+            <label>Method
+              <select id="method"></select>
+            </label>
+            <label class="checkbox-label">
+              <input id="show-all" type="checkbox">
+              Show all tagged methods
+            </label>
+          </div>
+          <p id="view-note" class="muted"></p>
+          <p id="description"></p>
+          <div id="arguments"></div>
+          <details id="response-schema" hidden>
+            <summary>Response fields</summary>
+            <dl></dl>
+          </details>
+          <div class="row">
+            <button id="call" class="primary" type="button">Call method</button>
+          </div>
+        </div>
+        <details>
+          <summary>Advanced raw tagged-record JSON</summary>
+          <label>Tagged-record JSON
+            <textarea id="record">{
   "component": 0,
   "method": 0,
   "id": 1,
   "env": {"1": 4}
-}</textarea></label>
-      <div class="row"><button id="send">Send raw record</button></div></details>
-      <h2>Result</h2><pre id="result"></pre>
-  </section></main>
+}</textarea>
+          </label>
+          <div class="row">
+            <button id="send" type="button">Send raw record</button>
+          </div>
+        </details>
+        <h2>Result</h2>
+        <div id="rows"></div>
+        <pre id="result"></pre>
+      </details>
+    </section>
+  </main>
   <script>
     const base = new URL('../mesh/', location.href);
     const pageQuery = new URL(location.href).searchParams;
     const apiKey = pageQuery.get('apikey');
-    const resultEl = document.querySelector('#result');
-    const statusEl = document.querySelector('#status');
-    let service; let catalog = []; let nextId = 1;
-    const showAll = document.querySelector('#show-all');
-    const viewNote = document.querySelector('#view-note');
+    let target = pageQuery.get('to') || '';
+    const targetName = pageQuery.get('node') || '';
+    let service = pageQuery.get('service') || '';
+    let services = [];
+    let catalog = [];
+    let nextId = 1;
+    let link = null;
+    let wifiBusy = false;
+
+    const byId = id => document.getElementById(id);
+    const statusEl = byId('status');
+    const resultEl = byId('result');
+    const serviceSelect = byId('service');
+    const targetSelect = byId('target-node');
+    const targetInput = byId('target-route');
+    const showAll = byId('show-all');
+    const viewNote = byId('view-note');
+
     showAll.checked = pageQuery.get('view') === 'all';
-    function selectedView() { return showAll.checked ? 'all' : 'default'; }
-    function renderViewNote() { viewNote.textContent = showAll.checked ? 'Showing every registered tagged method, including masked compatibility, debug, protocol, and service-specific methods.' : 'Showing the intended public interface.'; }
-    renderViewNote();
-    // A valid query key is persisted by the REST endpoint as an HttpOnly
-    // cookie. Keep sending it on this first page load; later navigation needs
-    // only the cookie and can omit it.
-    const url = path => { const value = new URL(path, base); if (apiKey) value.searchParams.set('apikey', apiKey); return value.toString(); };
-    function show(value) { resultEl.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); }
-    async function fetchJson(path, options) { const response = await fetch(url(path), options); const value = await response.json().catch(() => ({})); if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`); return value; }
-    async function load() {
+    targetInput.value = target;
+
+    function setStatus(message, isError = false) {
+      statusEl.textContent = message;
+      statusEl.dataset.error = isError ? 'true' : 'false';
+    }
+
+    function selectedView() {
+      return showAll.checked ? 'all' : 'default';
+    }
+
+    function renderViewNote() {
+      viewNote.textContent = showAll.checked
+        ? 'Showing every registered tagged method, including masked compatibility, debug, protocol, and service-specific methods.'
+        : 'Showing the intended public interface.';
+    }
+
+    function url(path, root = base) {
+      const value = new URL(path, root);
+      if (apiKey) value.searchParams.set('apikey', apiKey);
+      return value.toString();
+    }
+
+    function callPath(path) {
+      const value = new URL(path, base);
+      if (target) value.searchParams.set('to', target);
+      if (apiKey) value.searchParams.set('apikey', apiKey);
+      return `${value.pathname}${value.search}`;
+    }
+
+    function syncUrl() {
+      const next = new URL(location.href);
+      if (service) next.searchParams.set('service', service);
+      else next.searchParams.delete('service');
+      if (showAll.checked) next.searchParams.set('view', 'all');
+      else next.searchParams.delete('view');
+      if (target) next.searchParams.set('to', target);
+      else next.searchParams.delete('to');
+      if (apiKey) next.searchParams.set('apikey', apiKey);
+      history.replaceState(null, '', next.toString());
+    }
+
+    function navigateTarget(value) {
+      const next = new URL(location.href);
+      if (value) next.searchParams.set('to', value);
+      else next.searchParams.delete('to');
+      if (value !== target) next.searchParams.delete('node');
+      if (service) next.searchParams.set('service', service);
+      if (showAll.checked) next.searchParams.set('view', 'all');
+      else next.searchParams.delete('view');
+      if (apiKey) next.searchParams.set('apikey', apiKey);
+      location.assign(next.toString());
+    }
+
+    function targetLabel() {
+      const option = [...targetSelect.options].find(opt => opt.value === target);
+      return targetName || option?.textContent || target;
+    }
+
+    function renderTarget() {
+      byId('target').textContent = target
+        ? `Target: ${targetLabel()} (${target}). Calls are directed through the selected mesh next hop.`
+        : 'Target: local service backend.';
+    }
+
+    function show(value, tool) {
+      resultEl.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      const root = byId('rows');
+      root.replaceChildren();
+      for (const [field, schema] of Object.entries(tool?.outputSchema?.properties || {})) {
+        const rows = (value?.result ?? value)?.[field];
+        if (!Array.isArray(rows) || !rows.length || !schema.items?.properties) continue;
+        const table = document.createElement('table');
+        const header = table.createTHead().insertRow();
+        const columns = Object.entries(schema.items.properties);
+        for (const [name, spec] of columns) {
+          const th = document.createElement('th');
+          th.textContent = name;
+          th.title = spec.description || '';
+          header.append(th);
+        }
+        const body = table.createTBody();
+        for (const row of rows.slice(0, 100)) {
+          const tr = body.insertRow();
+          for (const [name] of columns) {
+            const cell = row?.[name];
+            tr.insertCell().textContent = cell === undefined || cell === null ? '—' : typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
+          }
+        }
+        table.createCaption().textContent = `${field} · ${body.rows.length} of ${rows.length}`;
+        root.append(table);
+      }
+    }
+
+    async function fetchJson(path, options, root = base) {
+      const response = await fetch(url(path, root), options);
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = typeof value.error === 'string' ? value.error : value.error?.message || `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+      return value;
+    }
+
+    function toolsArray(value) {
+      return Array.isArray(value) ? value : (Array.isArray(value.tools) ? value.tools : []);
+    }
+
+    function nodeList(value) {
+      const data = value?.result ?? value ?? {};
+      return data.devices || data.nodes || data.discovered_devices || data.peers || [];
+    }
+
+    function nodeAddress(node) {
+      const announce = node.announce || node;
+      return announce.udp_link_local_v6 || announce.sta_link_local_v6 || announce.ap_link_local_v6 || '';
+    }
+
+    function nodeName(node) {
+      const announce = node.announce || node;
+      return node.fqdn || announce.device_name || node.device_name || node.name || node.id || node.device_id || 'Unnamed node';
+    }
+
+    function nodeTarget(node) {
+      const announce = node.announce || node;
+      const address = nodeAddress(node);
+      if (!address) return null;
+      const port = announce.udp_port || 3339;
+      return `udp://${address.includes(':') ? `[${address}]` : address}:${port}`;
+    }
+
+    function addInventoryGroup(nodes, source) {
+      const root = byId('inventory');
+      const heading = document.createElement('h3');
+      heading.textContent = `${source} · ${nodes.length}`;
+      root.append(heading);
+      for (const node of nodes) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = [nodeName(node), node.hostname, node.ssh_session ? 'SSH session open' : ''].filter(Boolean).join(' · ');
+        const pre = document.createElement('pre');
+        pre.textContent = JSON.stringify(node, null, 2);
+        details.append(summary, pre);
+        root.append(details);
+      }
+    }
+
+    function describeSelectedService() {
+      const entry = services.find(item => item.name === service);
+      if (!entry) {
+        byId('service-name').textContent = service || 'No service selected';
+        return;
+      }
+      const encoding = entry.encoding === 'tagged-cbor'
+        ? ({ 'uds-stream': 'fval2', 'uds-seqpacket': 'fval4' }[entry.backend] || entry.encoding)
+        : entry.encoding;
+      byId('service-name').textContent = [entry.name, entry.backend, encoding].filter(Boolean).join(' · ');
+    }
+
+    function renderServiceOptions() {
+      serviceSelect.replaceChildren();
+      for (const entry of services) {
+        const encoding = entry.encoding === 'tagged-cbor'
+          ? ({ 'uds-stream': 'fval2', 'uds-seqpacket': 'fval4' }[entry.backend] || entry.encoding)
+          : entry.encoding;
+        const label = [entry.name, entry.backend, encoding].filter(Boolean).join(' · ');
+        serviceSelect.add(new Option(label, entry.name, false, entry.name === service));
+      }
+    }
+
+    async function loadServices() {
       try {
         const registry = await fetchJson('services');
-        const services = registry.services || [];
-        const selected = services.find(entry => entry.name === 'ssh-mesh') || services[0];
-        if (!selected) { statusEl.textContent = 'No services registered'; return; }
-        service = selected.name;
-        document.querySelector('#service-name').textContent = `${service} (${selected.backend})`;
-        statusEl.textContent = 'Ready.';
+        services = registry.services || [];
+        if (!services.length) {
+          service = '';
+          renderServiceOptions();
+          setStatus('No services registered');
+          return;
+        }
+        if (!services.some(entry => entry.name === service)) {
+          const preferred = services.find(entry => entry.name === 'lmesh')
+            || services.find(entry => entry.name === 'net')
+            || services[0];
+          service = preferred.name;
+        }
+        renderServiceOptions();
+        describeSelectedService();
+        setStatus('Ready.');
         await loadTools();
-      } catch (error) { statusEl.textContent = `Registry error: ${error.message}`; }
+      } catch (error) {
+        setStatus(`Registry error: ${error.message}`, true);
+      }
     }
-    function toolsArray(value) { return Array.isArray(value) ? value : (Array.isArray(value.tools) ? value.tools : []); }
+
+    async function loadTargets() {
+      targetSelect.length = 1;
+      byId('inventory').replaceChildren();
+      const panel = byId('inventory-panel');
+      let foundAny = false;
+      let hasDiscovery = false;
+
+      // Feature-detect ssh-mesh's existing SSH client config/connection REST routes.
+      try {
+        const [hostsRaw, connsRaw] = await Promise.all([
+          fetchJson('../api/sshc/config/hosts', undefined, location.href),
+          fetchJson('../api/sshc/connections', undefined, location.href).catch(() => []),
+        ]);
+        const hosts = Array.isArray(hostsRaw) ? hostsRaw : (hostsRaw?.hosts || []);
+        const connections = Array.isArray(connsRaw) ? connsRaw : (connsRaw?.connections || []);
+        if (hosts.length) {
+          foundAny = true;
+          for (const node of hosts) {
+            if (!node?.name) continue;
+            node.ssh_session = connections.some(c =>
+              (c.host === node.hostname || c.host === node.name)
+              && (!node.port || c.port === node.port)
+              && (!node.user || c.user === node.user)
+            );
+            const route = `ssh://${node.name}//run/mesh/ssh-mesh/mesh.sock`;
+            const label = `SSH · ${nodeName(node)}${node.ssh_session ? ' · session open' : ''}`;
+            const opt = new Option(label, route, false, route === target);
+            if (node.inferred_fqdn) opt.dataset.inferred = node.inferred_fqdn;
+            targetSelect.add(opt);
+          }
+          addInventoryGroup(hosts, 'Configured SSH hosts');
+        }
+      } catch (_) {
+        // Standalone or Android hosts may not expose SSH client REST endpoints.
+      }
+
+      // Feature-detect discovery.nodes in the active service's catalog.
+      const inventoryTool = catalog.find(tool => tool.name === 'discovery.nodes');
+      if (inventoryTool && service) {
+        hasDiscovery = true;
+        try {
+          const path = callPath(`services/${encodeURIComponent(service)}/call/${encodeURIComponent(inventoryTool.name)}`);
+          const response = await fetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: nextId++, active: false, retained: true, duration_ms: 100 }),
+          });
+          if (response.ok) {
+            const nodes = nodeList(await response.json());
+            if (nodes.length) {
+              foundAny = true;
+              const gateway = target.match(/^ssh:\/\/[^/]+/)?.[0] || '';
+              addInventoryGroup(nodes, `Discovered nodes (${gateway || service})`);
+              for (const node of nodes) {
+                const route = nodeTarget(node);
+                if (!route) continue;
+                const address = nodeAddress(node);
+                const dest = (gateway && !/^[a-z][a-z0-9+.-]*:\/\//i.test(route))
+                  ? `${gateway}/${route}`
+                  : route;
+                targetSelect.add(new Option(`Observed · ${nodeName(node)} · ${address}`, dest, false, dest === target));
+              }
+            }
+          }
+        } catch (_) {
+          // Discovery may be absent or unreachable for the selected target.
+        }
+      }
+
+      byId('refresh-nodes').hidden = !hasDiscovery;
+      panel.hidden = !foundAny && !hasDiscovery;
+      renderTarget();
+    }
+
     async function loadTools() {
-      const panel = document.querySelector('#catalog-panel'); const select = document.querySelector('#method');
-      panel.hidden = true; select.replaceChildren(); catalog = [];
+      const panel = byId('catalog-panel');
+      const select = byId('method');
+      const previous = select.value || pageQuery.get('method') || 'net.status';
+      panel.hidden = true;
+      select.replaceChildren();
+      catalog = [];
+      link = null;
+      byId('wifi').hidden = true;
+      byId('networks').hidden = true;
+
+      if (!service) {
+        byId('methods').open = true;
+        return;
+      }
+
       try {
         const view = selectedView();
         catalog = toolsArray(await fetchJson(`services/${encodeURIComponent(service)}/tools?view=${view}`));
-        for (const tool of catalog) { const option = document.createElement('option'); option.value = tool.name; option.textContent = tool.title ? `${tool.title} (${tool.name})` : tool.name; select.append(option); }
-        if (catalog.length) { panel.hidden = false; renderArguments(); }
-      } catch (error) { if (!String(error.message).includes('204')) show(`Catalog unavailable: ${error.message}`); }
-    }
-    function renderArguments() {
-      const tool = catalog.find(tool => tool.name === document.querySelector('#method').value); const root = document.querySelector('#arguments'); root.replaceChildren();
-      const properties = tool?.inputSchema?.properties || {}; const required = new Set(tool?.inputSchema?.required || []);
-      for (const [name, schema] of Object.entries(properties)) {
-        const label = document.createElement('label'); label.textContent = schema.title || name; label.dataset.name = name; label.dataset.required = required.has(name);
-        const type = Array.isArray(schema.type) ? schema.type.find(type => type !== 'null') : schema.type;
-        const input = schema.enum ? document.createElement('select') : document.createElement('input');
-        if (schema.enum) for (const value of schema.enum) { const option = document.createElement('option'); option.value = value; option.textContent = value; input.append(option); }
-        else if (type === 'boolean') { input.type = 'checkbox'; input.checked = Boolean(schema.default); }
-        else { input.type = type === 'integer' || type === 'number' ? 'number' : 'text'; if (schema.default !== undefined) input.value = schema.default; }
-        input.dataset.type = type || 'string'; label.append(input); root.append(label);
+        for (const tool of catalog) {
+          const label = tool.title ? `${tool.title} (${tool.name})` : tool.name;
+          select.add(new Option(label, tool.name));
+        }
+        if (catalog.some(tool => tool.name === previous)) select.value = previous;
+        const wifiSupported = ['net.status', 'wifi.scan', 'net.bssid_check', 'net.bssid_switch']
+          .every(name => catalog.some(tool => tool.name === name));
+        byId('wifi').hidden = !wifiSupported;
+        if (!wifiSupported || pageQuery.has('method') || showAll.checked) {
+          byId('methods').open = true;
+        }
+        if (catalog.length) {
+          panel.hidden = false;
+          renderArguments();
+        }
+        await loadTargets();
+        if (wifiSupported) await wifiAction('status');
+      } catch (error) {
+        byId('methods').open = true;
+        if (!String(error.message).includes('204')) show(`Catalog unavailable: ${error.message}`);
+        await loadTargets();
       }
     }
+
+    const signal = n => n === null || n === undefined ? '—' : `${n} dBm`;
+    const reason = s => (s || 'No decision').replaceAll('_', ' ');
+
+    function mac(value) {
+      if (typeof value !== 'string') return '';
+      if (/^base64:[a-z0-9+/]{8}$/i.test(value)) {
+        return Array.from(atob(value.slice(7)), c => c.charCodeAt(0).toString(16).padStart(2, '0')).join(':');
+      }
+      const hex = value.replace(/^hex:/, '').replaceAll(':', '');
+      return /^[a-f0-9]{12}$/i.test(hex) ? hex.toLowerCase().match(/../g).join(':') : '';
+    }
+
+    function facts(id, values) {
+      const root = byId(id);
+      root.replaceChildren();
+      for (const [label, value] of Object.entries(values)) {
+        const pair = document.createElement('div');
+        const term = document.createElement('dt');
+        term.textContent = label;
+        const detail = document.createElement('dd');
+        detail.textContent = typeof value === 'boolean' ? (value ? 'On' : 'Off') : (value ?? '—');
+        pair.append(term, detail);
+        root.append(pair);
+      }
+    }
+
+    function showLink(data) {
+      link = data;
+      facts('link-info', {
+        Network: data.ssid || 'No network',
+        Mode: data.state ? String(data.state).toUpperCase() : '—',
+        Signal: signal(data.rssi_dbm),
+        IPv4: data.ipv4,
+      });
+      facts('link-extra', {
+        Host: data.hostname,
+        Interface: data.iface,
+        'Access point': data.bssid,
+        Channel: data.channel,
+        'Frequency (MHz)': data.freq_mhz,
+        Gateway: data.gateway_v4,
+        'IPv6 link-local': data.link_local_v6,
+        'Power saving': data.power_save,
+        Roaming: data.roam_enabled,
+        'Last roam check': reason(data.last_roam_reason),
+        Fallback: data.fallback_active,
+        'AP interface': data.ap_iface,
+      });
+      byId('networks').hidden = true;
+    }
+
+    function networks(rows, recommended) {
+      const table = byId('networks');
+      const body = table.tBodies[0];
+      body.replaceChildren();
+      table.hidden = !rows.length;
+      for (const ap of rows) {
+        const bssid = mac(ap.bssid);
+        const tr = body.insertRow();
+        for (const value of [ap.ssid || 'Hidden network', signal(ap.signal_dbm ?? ap.rssi_dbm), ap.channel, bssid || '—']) {
+          tr.insertCell().textContent = value ?? '—';
+        }
+        const action = tr.insertCell();
+        if (bssid && link?.state === 'sta' && bssid === mac(link.bssid)) {
+          tr.className = 'current';
+          action.textContent = 'Connected';
+        } else if (bssid && typeof ap.ssid === 'string' && ap.ssid && !/^(base64|hex):|[\x00-\x1f]/.test(ap.ssid)) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = bssid === recommended ? 'Connect · recommended' : 'Connect';
+          button.onclick = () => wifiAction('connect', { ssid: ap.ssid, bssid });
+          action.append(button);
+        } else {
+          action.textContent = 'Unavailable';
+        }
+      }
+    }
+
+    async function wifiCall(method, args = {}) {
+      const response = await fetch(callPath(`services/${encodeURIComponent(service)}/call/${encodeURIComponent(method)}`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...args, id: nextId++ }),
+      });
+      const reply = await response.json().catch(() => ({}));
+      if (!response.ok || reply.error) {
+        const err = reply.error;
+        throw new Error(typeof err === 'string' ? err : err?.message || `HTTP ${response.status}`);
+      }
+      return reply.result ?? reply;
+    }
+
+    async function wifiAction(action, ap) {
+      if (wifiBusy) return;
+      if (ap && !confirm(`Connect ${target || 'this device'} to ${ap.ssid} (${ap.bssid})? Remote access may be interrupted.`)) {
+        return;
+      }
+      wifiBusy = true;
+      const note = byId('wifi-note');
+      note.setAttribute('role', 'status');
+      note.textContent = 'Working…';
+      byId('wifi').querySelectorAll('button').forEach(b => { b.disabled = true; });
+      try {
+        if (action === 'connect') {
+          const result = await wifiCall('net.bssid_switch', { ...ap, pin: false });
+          if (result.ok !== true) throw new Error('Switch was not confirmed.');
+        }
+        showLink(await wifiCall('net.status'));
+        if (action === 'status') {
+          note.textContent = `Updated ${new Date().toLocaleTimeString()} · ${link.hostname || target || 'Local'} · ${link.iface || '—'}`;
+        } else if (action === 'connect') {
+          if (link.state !== 'sta' || mac(link.bssid) !== ap.bssid || link.ssid !== ap.ssid) {
+            throw new Error('Requested connection not verified.');
+          }
+          note.textContent = `Connected to ${ap.ssid} · ${ap.bssid}`;
+        } else if (action === 'best') {
+          const r = await wifiCall('net.bssid_check', { fresh: true, apply: false });
+          networks(r.candidates || [], r.should_switch ? mac(r.best_bssid) : '');
+          note.textContent = `${r.ssid} · ${reason(r.reason)} · Current ${signal(r.current_rssi_dbm)} / best ${signal(r.best_rssi_dbm)}`;
+        } else {
+          const r = await wifiCall('wifi.scan', action === 'cached' ? { last_results: true } : { fresh: true, last_results: false });
+          networks(r.entries || []);
+          note.textContent = `${r.fresh ? 'New scan' : 'Cached'} · ${r.entries?.length || 0} of ${r.total_aps ?? 0} access points`
+            + (r.entries?.length && r.age_ms != null ? ` · newest ${Math.round(r.age_ms / 1000)} s ago` : '');
+        }
+      } catch (error) {
+        note.setAttribute('role', 'alert');
+        note.textContent = `${error.message}${ap ? ' Refresh status before retrying.' : ''}`;
+      } finally {
+        wifiBusy = false;
+        byId('wifi').querySelectorAll('button').forEach(b => { b.disabled = false; });
+      }
+    }
+
+    function renderArguments() {
+      const tool = catalog.find(item => item.name === byId('method').value);
+      const root = byId('arguments');
+      root.replaceChildren();
+      byId('description').textContent = tool?.description || '';
+
+      const fields = byId('response-schema').querySelector('dl');
+      fields.replaceChildren();
+      for (const [name, schema] of Object.entries(tool?.outputSchema?.properties || {})) {
+        const term = document.createElement('dt');
+        const detail = document.createElement('dd');
+        const type = Array.isArray(schema.type) ? schema.type.join(' | ') : (schema.type || 'value');
+        term.textContent = `${name} · ${type}`;
+        detail.textContent = schema.description || '';
+        fields.append(term, detail);
+      }
+      byId('response-schema').hidden = !fields.childElementCount;
+
+      const properties = tool?.inputSchema?.properties || {};
+      const required = new Set(tool?.inputSchema?.required || []);
+      for (const [name, schema] of Object.entries(properties)) {
+        const label = document.createElement('label');
+        const type = Array.isArray(schema.type) ? schema.type.find(t => t !== 'null') : schema.type;
+        label.dataset.name = name;
+        label.dataset.required = String(required.has(name));
+        label.textContent = `${schema.title || name} · ${type || 'string'}${required.has(name) ? ' (required)' : ''}`;
+
+        const choices = schema.enum || (type === 'boolean' ? [true, false] : null);
+        const input = document.createElement(choices ? 'select' : 'input');
+        const hint = schema.default === undefined ? 'Server default' : `Default: ${schema.default}`;
+        if (choices) {
+          input.add(new Option(required.has(name) ? 'Choose…' : hint, ''));
+          for (const value of choices) {
+            input.add(new Option(String(value), String(value)));
+          }
+          if (schema.default !== undefined && !required.has(name)) {
+            input.value = String(schema.default);
+          }
+        } else {
+          input.type = type === 'integer' || type === 'number' ? 'number' : 'text';
+          if (type === 'number') input.step = 'any';
+          if (schema.default !== undefined) input.placeholder = hint;
+          if (schema.minimum !== undefined) input.min = String(schema.minimum);
+          if (schema.maximum !== undefined) input.max = String(schema.maximum);
+        }
+        input.required = required.has(name);
+        input.dataset.type = type || 'string';
+        label.append(input);
+        if (schema.description) {
+          const help = document.createElement('small');
+          help.className = 'muted';
+          help.textContent = schema.description;
+          label.append(help);
+        }
+        root.append(label);
+      }
+
+      if (tool?.name === 'wifi.scan') {
+        const cached = root.querySelector('[data-name="last_results"] select');
+        if (cached) cached.value = 'true';
+      }
+
+      if (tool?.name === 'transport.set') {
+        const presets = document.createElement('div');
+        presets.className = 'row';
+        const note = document.createElement('span');
+        note.className = 'muted';
+        note.textContent = 'ESP NAN profiles:';
+        presets.append(note);
+        for (const [label, profile] of [
+          ['Sleepy NAN only', { kind: 6, nan_dw_interval: 8, now: 2, ap: 0 }],
+          ['Awake NAN + NOW', { kind: 6, nan_dw_interval: 1, now: 1, ap: 0 }],
+        ]) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = label;
+          button.title = 'Sets the intended ESP transport profile; send it to a reachable target.';
+          button.onclick = () => {
+            for (const [key, value] of Object.entries(profile)) {
+              const input = root.querySelector(`label[data-name="${key}"] input, label[data-name="${key}"] select`);
+              if (input) input.value = String(value);
+            }
+          };
+          presets.append(button);
+        }
+        root.append(presets);
+      }
+    }
+
     function callArguments() {
       const values = {};
       for (const label of document.querySelectorAll('#arguments label')) {
-        const input = label.querySelector('input,select'); const name = label.dataset.name; const type = input.dataset.type;
-        if (type === 'boolean') values[name] = input.checked;
-        else if (input.value || label.dataset.required === 'true') values[name] = type === 'integer' ? Number.parseInt(input.value, 10) : type === 'number' ? Number.parseFloat(input.value) : input.value;
+        const input = label.querySelector('input, select');
+        const name = label.dataset.name;
+        const type = input.dataset.type;
+        if (!input.reportValidity()) throw new Error(`Invalid ${name}`);
+        if (input.value === '') continue;
+        if (type === 'integer') {
+          const parsed = Number(input.value);
+          if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid or unsafe integer: ${name}`);
+          values[name] = parsed;
+        } else if (type === 'number') {
+          values[name] = Number(input.value);
+        } else if (type === 'boolean') {
+          values[name] = input.value === 'true';
+        } else {
+          values[name] = input.value;
+        }
       }
       return values;
     }
-    document.querySelector('#send').onclick = async () => {
+
+    serviceSelect.onchange = async () => {
+      service = serviceSelect.value;
+      describeSelectedService();
+      syncUrl();
+      await loadTools();
+    };
+
+    targetSelect.onchange = () => {
+      if (targetSelect.value) targetInput.value = '';
+    };
+
+    byId('apply-target').onclick = () => {
+      const raw = targetInput.value.trim() || targetSelect.value;
+      const needle = raw.replace(/^ssh:\/\//, '').replace(/\.$/, '').toLowerCase();
+      const matches = [...targetSelect.options].filter(opt =>
+        opt.value.toLowerCase() === `ssh://${needle}//run/mesh/ssh-mesh/mesh.sock`
+        || opt.value.toLowerCase() === `ssh://${needle}`
+        || (opt.dataset.inferred && opt.dataset.inferred.toLowerCase() === needle)
+      );
+      if (matches.length > 1) {
+        setStatus('Ambiguous host. Use a unique SSH alias.', true);
+        return;
+      }
+      const normalized = matches[0]?.value || (/^ssh:\/\/[^/:]+$/.test(raw) ? `${raw}//run/mesh/ssh-mesh/mesh.sock` : raw);
+      navigateTarget(normalized);
+    };
+
+    byId('clear-target').onclick = () => navigateTarget('');
+    byId('refresh-nodes').onclick = loadTargets;
+    byId('link-refresh').onclick = () => wifiAction('status');
+    for (const id of ['scan', 'cached', 'best']) {
+      byId(id).onclick = () => wifiAction(id);
+    }
+
+    showAll.onchange = () => {
+      renderViewNote();
+      syncUrl();
+      if (service) loadTools();
+    };
+
+    byId('method').onchange = renderArguments;
+
+    byId('call').onclick = async () => {
       if (!service) return show('No service is registered.');
       try {
-        const body = document.querySelector('#record').value;
+        const method = byId('method').value;
+        const args = callArguments();
+        args.id = nextId++;
+        if (
+          method.startsWith('net.')
+          && method !== 'net.status'
+          && (method !== 'net.bssid_check' || args.apply === true)
+          && !confirm(`Run ${method} on ${target || 'the local service backend'}? This can interrupt connectivity.`)
+        ) {
+          return;
+        }
+        const response = await fetch(callPath(`services/${encodeURIComponent(service)}/call/${encodeURIComponent(method)}`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args),
+        });
+        const reply = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+        if (method === 'net.status') {
+          const data = reply.result ?? reply;
+          if (!reply.error && !wifiBusy && !byId('wifi').hidden) showLink(data);
+          byId('provider').textContent = data.hostname
+            ? `Last status: ${data.hostname} · ${data.iface || '—'} · ${data.state || '—'}${data.rssi_dbm == null ? '' : ` · ${data.rssi_dbm} dBm`}`
+            : '';
+        }
+        show(reply, catalog.find(tool => tool.name === method));
+      } catch (error) {
+        show(`Error: ${error.message}`);
+      }
+    };
+
+    byId('send').onclick = async () => {
+      if (!service) return show('No service is registered.');
+      try {
+        const body = byId('record').value;
         if (!body) throw new Error('Enter a tagged record.');
-        const response = await fetch(url(`services/${encodeURIComponent(service)}/records`), { method:'POST', headers:{'Content-Type':'application/json','Accept':'application/json'}, body });
-        show(await response.json().catch(() => ({error:`HTTP ${response.status}`})));
-      } catch (error) { show(`Error: ${error.message}`); }
+        const response = await fetch(callPath(`services/${encodeURIComponent(service)}/records`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body,
+        });
+        show(await response.json().catch(() => ({ error: `HTTP ${response.status}` })));
+      } catch (error) {
+        show(`Error: ${error.message}`);
+      }
     };
-    showAll.onchange = () => { renderViewNote(); if (service) loadTools(); };
-    document.querySelector('#method').onchange = renderArguments;
-    document.querySelector('#call').onclick = async () => {
-      if (!service) return show('No service is registered.');
-      try {
-        const method = document.querySelector('#method').value;
-        const arguments = callArguments(); arguments.id = nextId++;
-        const response = await fetch(url(`services/${encodeURIComponent(service)}/call/${encodeURIComponent(method)}`), { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(arguments) });
-        show(await response.json().catch(() => ({error:`HTTP ${response.status}`})));
-      } catch (error) { show(`Error: ${error.message}`); }
-    };
-    load();
+
+    renderViewNote();
+    renderTarget();
+    loadServices();
   </script>
 </body>
 </html>

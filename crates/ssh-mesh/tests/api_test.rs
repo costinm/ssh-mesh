@@ -114,10 +114,12 @@ async fn test_client_api_over_http2() -> Result<()> {
         // Use the h2t binary built by cargo
 
         let h2t_binary = env!("CARGO_BIN_EXE_h2t");
+        let logs = tempfile::tempdir()?;
 
         let proxy_command = format!("{} http://127.0.0.1:{}/_m/_ssh", h2t_binary, http_port);
 
         let mut ssh_client_process = Command::new("ssh")
+            .env("MESH_LOG_FILE", logs.path().join("h2t.log"))
             .arg("-v")
             .arg("-o")
             .arg("StrictHostKeyChecking=no")

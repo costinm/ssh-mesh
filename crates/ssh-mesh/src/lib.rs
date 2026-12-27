@@ -28,6 +28,7 @@ pub mod certs;
 pub mod config_provider;
 pub mod discovery;
 pub mod files;
+pub mod gateway;
 pub mod generic_proxy;
 pub mod handlers;
 pub mod hooks;

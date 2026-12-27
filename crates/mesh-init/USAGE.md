@@ -122,15 +122,16 @@ Type = "stream"
 Address = "14022"
 ```
 
-Hybrid activation also uses `.toml` files, but accepted sockets are forwarded
-to the service's JSONL Unix socket with `SCM_RIGHTS`.
+Hybrid activation also uses `.toml` files, but accepted sockets are delivered
+to the service's FVal4 `SOCK_SEQPACKET` socket (`.fval`) via `mesh.accepted_fd`
+`(2000, 4)` with `SCM_RIGHTS`.
 
 ```toml
 # hybrid_svc.toml
 [Service]
 ExecStart = "/opt/ssh-mesh/bin/hybrid_svc"
 MeshActivationMode = "hybrid"
-MeshActivationSocket = "/run/hybrid_svc/control.sock"
+MeshActivationSocket = "/run/hybrid_svc/control.sock.fval"
 
 [Socket]
 Accept = true

@@ -820,7 +820,7 @@ async fn call_files_rpc(
 ) -> Result<TaggedRecord> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut stream =
-            crate::quic::open_egress_stream_for_discovery(node, server, record).await?;
+            crate::gateway::open_egress_stream_for_discovery(node, server, record).await?;
         mesh::rpc::call_stream(
             &mut stream,
             record,

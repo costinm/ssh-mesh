@@ -103,12 +103,19 @@
               for app in ssh-mesh mesh-init; do
                 if [ -d "${./crates}/$app/resources" ]; then
                   mkdir -p "$out/share/mesh/schemas/$app/1"
-                  for schema in schema.fval tools.json schema.json; do
+                  for schema in tools.json schema.json; do
                     if [ -f "${./crates}/$app/resources/$schema" ]; then
                       cp -L "${./crates}/$app/resources/$schema" \
                         "$out/share/mesh/schemas/$app/1/$schema"
                     fi
                   done
+                  if [ -x "$out/bin/mesh-schema" ] && [ -f "$out/share/mesh/schemas/$app/1/tools.json" ]; then
+                    tmp_schema="$(mktemp)"
+                    "$out/bin/mesh-schema" export --dir "$out/share/mesh/schemas" \
+                      --format cbor "$app" > "$tmp_schema"
+                    chmod 644 "$tmp_schema"
+                    mv "$tmp_schema" "$out/share/mesh/schemas/$app/1/schema.fval"
+                  fi
                 fi
               done
               chmod -R +w "$out"

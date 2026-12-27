@@ -296,10 +296,12 @@ mesh-init extension fields:
   Stopped slots are reusable. `MESH_INIT_MAX_ACTIVATION_CHILDREN` bounds
   slots per template (default 64). No per-instance notify socket is created.
 - Other `MeshActivationMode` values: `stdio` or `hybrid`. `stdio` passes accepted
-  sockets as stdin/stdout/stderr. `hybrid` forwards accepted sockets to the
-  service JSONL Unix socket.
-- `MeshActivationSocket` (string): Unix socket path used by `hybrid` activation.
-  If omitted, mesh-init uses the service's default JSONL socket path.
+  sockets as stdin/stdout/stderr. `hybrid` delivers accepted sockets to the
+  service's FVal4 `SOCK_SEQPACKET` socket (`.fval`) via `mesh.accepted_fd`
+  `(2000, 4)` with `SCM_RIGHTS`.
+- `MeshActivationSocket` (string): Unix socket path used by `hybrid` activation
+  (`.fval` is appended if omitted). If omitted, mesh-init uses the service's
+  default control socket `.fval` path.
 
 Removed fields: `MeshName`, `MeshArgs`, `MeshPriority`, and `MeshOneshot`.
 Use the filename, `ExecStart`, `OOMScoreAdjust`, and `Type = "oneshot"`.

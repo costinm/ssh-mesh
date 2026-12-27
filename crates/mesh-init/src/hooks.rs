@@ -491,9 +491,7 @@ async fn invoke_local_mesh_call(
     };
 
     let socket_path = match &endpoint.transport {
-        mesh::rpc::RpcTransport::UdsSeqpacket(p)
-        | mesh::rpc::RpcTransport::UdsStream(p)
-        | mesh::rpc::RpcTransport::QuicMuxUds(p) => p,
+        mesh::rpc::RpcTransport::UdsSeqpacket(p) | mesh::rpc::RpcTransport::UdsStream(p) => p,
         _ => return Err(HookError::Unsupported),
     };
 
@@ -538,56 +536,27 @@ async fn invoke_local_mesh_call(
         .ok()
         .flatten();
 
-    let reply = if let mesh::rpc::RpcTransport::UdsStream(p) = &endpoint.transport {
-        let fval = mesh::seqpacket::seqpacket_path(p);
-        let call_fut = async {
-            match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
-                Ok(sock) => {
-                    let wire_record = catalog
-                        .as_deref()
-                        .map(|cat| cat.prepare_cbor_record(&record))
-                        .unwrap_or_else(|| record.clone());
-                    sock.send_fval_record(&wire_record, &[]).await?;
-                    let Some((reply, fds)) = sock.recv_fval_record().await? else {
-                        anyhow::bail!("seqpacket endpoint {} closed without a response", fval.display());
-                    };
-                    anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
-                    Ok::<_, anyhow::Error>(Some(reply))
-                }
-                Err(_) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
-                    Err(anyhow::anyhow!("unsupported text RPC encoding"))
-                }
-                Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
-                    Ok(stream) => {
-                        mesh::rpc::call_stream(
-                            stream,
-                            &record,
-                            catalog.as_deref(),
-                            &mesh::rpc::RpcEncoding::TaggedCbor,
-                        )
-                        .await
-                    }
-                    Err(_) => Err(seq_err.into()),
-                },
-            }
-        };
-        tokio::time::timeout(timeout, call_fut)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    target = target_hint,
-                    method = %full_method,
-                    %error,
-                    "cel_mesh_call_failed"
-                );
-                HookError::Invoke(-1)
-            })?
-            .map_err(|error| {
-                if endpoint.encoding == mesh::rpc::RpcEncoding::Text
-                    && error.to_string().contains("unsupported text")
-                {
-                    HookError::Unsupported
-                } else {
+    let reply = match &endpoint.transport {
+        mesh::rpc::RpcTransport::UdsSeqpacket(p) => {
+            let call_fut = async {
+                let sock = mesh::seqpacket::UnixSeqpacket::connect(p).await?;
+                let wire_record = catalog
+                    .as_deref()
+                    .map(|cat| cat.prepare_cbor_record(&record))
+                    .unwrap_or_else(|| record.clone());
+                sock.send_fval_record(&wire_record, &[]).await?;
+                let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                    anyhow::bail!(
+                        "seqpacket endpoint {} closed without a response",
+                        p.display()
+                    );
+                };
+                anyhow::ensure!(fds.is_empty(), "unexpected file descriptors in FVal4 reply");
+                Ok::<_, anyhow::Error>(Some(reply))
+            };
+            tokio::time::timeout(timeout, call_fut)
+                .await
+                .map_err(|error| {
                     tracing::warn!(
                         target = target_hint,
                         method = %full_method,
@@ -595,21 +564,84 @@ async fn invoke_local_mesh_call(
                         "cel_mesh_call_failed"
                     );
                     HookError::Invoke(-1)
+                })?
+                .map_err(|error| {
+                    tracing::warn!(
+                        target = target_hint,
+                        method = %full_method,
+                        %error,
+                        "cel_mesh_call_failed"
+                    );
+                    HookError::Invoke(-1)
+                })?
+        }
+        mesh::rpc::RpcTransport::UdsStream(p) => {
+            let fval = mesh::seqpacket::seqpacket_path(p);
+            let call_fut = async {
+                match mesh::seqpacket::UnixSeqpacket::connect(&fval).await {
+                    Ok(sock) => {
+                        let wire_record = catalog
+                            .as_deref()
+                            .map(|cat| cat.prepare_cbor_record(&record))
+                            .unwrap_or_else(|| record.clone());
+                        sock.send_fval_record(&wire_record, &[]).await?;
+                        let Some((reply, fds)) = sock.recv_fval_record().await? else {
+                            anyhow::bail!(
+                                "seqpacket endpoint {} closed without a response",
+                                fval.display()
+                            );
+                        };
+                        anyhow::ensure!(
+                            fds.is_empty(),
+                            "unexpected file descriptors in FVal4 reply"
+                        );
+                        Ok::<_, anyhow::Error>(Some(reply))
+                    }
+                    Err(_) if endpoint.encoding == mesh::rpc::RpcEncoding::Text => {
+                        Err(anyhow::anyhow!("unsupported text RPC encoding"))
+                    }
+                    Err(seq_err) => match tokio::net::UnixStream::connect(p).await {
+                        Ok(stream) => {
+                            mesh::rpc::call_stream(
+                                stream,
+                                &record,
+                                catalog.as_deref(),
+                                &mesh::rpc::RpcEncoding::TaggedCbor,
+                            )
+                            .await
+                        }
+                        Err(_) => Err(seq_err.into()),
+                    },
                 }
-            })?
-    } else {
-        mesh::rpc::RpcRegistry::default()
-            .call(&endpoint, &record, catalog.as_deref(), timeout)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    target = target_hint,
-                    method = %full_method,
-                    %error,
-                    "cel_mesh_call_failed"
-                );
-                HookError::Invoke(-1)
-            })?
+            };
+            tokio::time::timeout(timeout, call_fut)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        target = target_hint,
+                        method = %full_method,
+                        %error,
+                        "cel_mesh_call_failed"
+                    );
+                    HookError::Invoke(-1)
+                })?
+                .map_err(|error| {
+                    if endpoint.encoding == mesh::rpc::RpcEncoding::Text
+                        && error.to_string().contains("unsupported text")
+                    {
+                        HookError::Unsupported
+                    } else {
+                        tracing::warn!(
+                            target = target_hint,
+                            method = %full_method,
+                            %error,
+                            "cel_mesh_call_failed"
+                        );
+                        HookError::Invoke(-1)
+                    }
+                })?
+        }
+        _ => return Err(HookError::Unsupported),
     };
     let val = match reply {
         Some(rec) => mesh::rpc::unwrap_rpc_result(&rec).map_err(|error| {

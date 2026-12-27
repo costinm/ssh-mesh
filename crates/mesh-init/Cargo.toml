@@ -29,7 +29,6 @@ nix = { version = "0.29", features = ["signal", "process", "sched", "user", "soc
 thiserror = "2.0"
 parking_lot = "0.12"
 mio = { version = "0.8", features = ["os-poll", "os-ext"] }
-schemars = "0.8"
 users = "0.11"
 
 [dev-dependencies]

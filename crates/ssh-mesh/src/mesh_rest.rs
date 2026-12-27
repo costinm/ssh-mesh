@@ -232,7 +232,10 @@ impl MeshServiceRegistry {
 
     /// Resolve a numeric component tag to a registered service name by checking
     /// installed catalogs associated with registered services.
-    pub(crate) fn find_service_by_component_tag(&self, tag: u32) -> Option<(String, MeshService)> {
+    pub(crate) fn find_service_by_record(
+        &self,
+        record: &TaggedRecord,
+    ) -> Option<(String, MeshService)> {
         let entries: Vec<(String, MeshService)> = self
             .services
             .read()
@@ -242,12 +245,9 @@ impl MeshServiceRegistry {
             .collect();
         for (name, svc) in entries {
             if let Ok(Some(resolved)) = self.catalog(&svc) {
-                let matches_tag = resolved.catalog.method_names().any(|method| {
+                // Component 4 is shared by multiple catalogs. Match the method too.
+                let matches_tag = resolved.catalog.method_name(record).is_some_and(|method| {
                     method.split_once('.').is_some_and(|(comp, _)| comp == name)
-                        && resolved
-                            .catalog
-                            .method(method)
-                            .is_some_and(|m| m.component == mesh::tagged::NameOrTag::Tag(tag))
                 });
                 if matches_tag {
                     return Some((name, svc));
@@ -355,7 +355,11 @@ impl MeshServiceRegistry {
                         MeshServiceBackend::UdsSeqpacket(_) => "uds-seqpacket",
                         MeshServiceBackend::QuicUdp(_) => "quic-udp",
                     },
-                    "encoding": service.encoding.as_str(),
+                    "encoding": match (&service.encoding, &service.backend) {
+                        (MeshServiceEncoding::TaggedCbor, MeshServiceBackend::UdsSeqpacket(_)) => "fval4",
+                        (MeshServiceEncoding::TaggedCbor, MeshServiceBackend::UdsStream(_) | MeshServiceBackend::QuicUdp(_)) => "fval2",
+                        _ => service.encoding.as_str(),
+                    },
                     "catalog_component": service.component,
                 })
             })
@@ -625,9 +629,18 @@ pub(crate) async fn dispatch(
             mesh::rpc::call_endpoint(&endpoint, &record, catalog).await
         }
         MeshServiceBackend::QuicUdp(addr) => {
-            crate::quic::call_quic_stream(addr, &record, catalog, &service.encoding).await
+            crate::gateway::call_quic_stream(addr, &record, catalog, &service.encoding).await
         }
     }
+}
+
+fn gateway_for_http(
+    state: &AppState,
+    caller: mesh::auth::PeerIdentity,
+) -> crate::gateway::GatewayHandler {
+    crate::gateway::GatewayHandler::new((*state.ssh_server).clone())
+        .with_caller(Some(caller))
+        .with_ingress(crate::router::Ingress::Http, false)
 }
 
 pub(crate) fn resolved_http_caller(
@@ -702,9 +715,10 @@ async fn post_record(
             record.to = Some(Value::String(to.clone()));
         }
         let one_way = prepare_delivery(state.mesh_services(), &query, &mut record)?;
-        record.from = Some(caller);
-        let service = state.mesh_services().service(&service_name)?;
-        let response = dispatch(&service, record.clone()).await?;
+        record.from = Some(caller.clone());
+        let response = gateway_for_http(&state, caller)
+            .dispatch_for_service(Some(&service_name), record.clone())
+            .await?;
         if one_way {
             if response.is_some() {
                 bail!("oneway handler unexpectedly returned a response")
@@ -779,11 +793,20 @@ async fn post_call(
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
     let result = async {
-        let service = state.mesh_services().service(&service_name)?;
-        let resolved = state
-            .mesh_services()
-            .catalog(&service)?
-            .ok_or_else(|| anyhow::anyhow!("service has no catalog; use records"))?;
+        let registered = state.mesh_services().service(&service_name).ok();
+        let resolved = match &registered {
+            Some(service) => state.mesh_services().catalog(service)?,
+            None => match service_catalog_resolver()
+                .resolve(&service_name)
+                .transpose()?
+            {
+                Some(found) => Some(found),
+                None => service_catalog_resolver()
+                    .resolve_method(&method)
+                    .transpose()?,
+            },
+        }
+        .ok_or_else(|| anyhow::anyhow!("service has no catalog; use records"))?;
         let catalog = resolved.catalog.as_ref();
         let arguments: Value =
             serde_json::from_slice(&body).context("decode JSON call arguments")?;
@@ -798,8 +821,10 @@ async fn post_call(
             record.to = Some(Value::String(to.clone()));
         }
         let one_way = prepare_delivery(state.mesh_services(), &query, &mut record)?;
-        record.from = Some(caller);
-        let response = dispatch(&service, record.clone()).await?;
+        record.from = Some(caller.clone());
+        let response = gateway_for_http(&state, caller)
+            .dispatch_for_service(Some(&service_name), record.clone())
+            .await?;
         if one_way {
             if response.is_some() {
                 bail!("oneway handler unexpectedly returned a response")
@@ -1085,9 +1110,27 @@ async fn dispatch_json_rpc_inner(
     query: Option<&DeliveryQuery>,
 ) -> Result<Value> {
     let rpc_id = id.clone().unwrap_or(Value::Null);
-    let (service_name, service, method_name) =
-        lookup_service_for_method(state.mesh_services(), method.trim())?;
-    let resolved_catalog = state.mesh_services().catalog(&service)?;
+    let (service_name, registered_service, method_name, resolved_catalog) =
+        match lookup_service_for_method(state.mesh_services(), method.trim()) {
+            Ok((svc_name, svc, meth_name)) => {
+                let cat = state.mesh_services().catalog(&svc)?;
+                (svc_name.clone(), Some(svc_name), meth_name, cat)
+            }
+            Err(_) => {
+                let trimmed = method.trim();
+                let (comp, meth) = trimmed
+                    .split_once('.')
+                    .map(|(c, m)| (c.to_owned(), m.to_owned()))
+                    .unwrap_or_else(|| (trimmed.to_owned(), trimmed.to_owned()));
+                let cat = match service_catalog_resolver().resolve(&comp).transpose()? {
+                    Some(found) => Some(found),
+                    None => service_catalog_resolver()
+                        .resolve_method(trimmed)
+                        .transpose()?,
+                };
+                (comp, None, meth, cat)
+            }
+        };
     let catalog = resolved_catalog.as_ref().map(|c| c.catalog.as_ref());
     let (params_obj, positional) = match params {
         Value::Object(map) => (Value::Object(map), Vec::new()),
@@ -1136,8 +1179,10 @@ async fn dispatch_json_rpc_inner(
             state.mesh_services().assign_request_id(&mut record);
         }
     }
-    record.from = Some(caller);
-    let response = dispatch(&service, record.clone()).await?;
+    record.from = Some(caller.clone());
+    let response = gateway_for_http(state, caller)
+        .dispatch_for_service(registered_service.as_deref(), record.clone())
+        .await?;
     if one_way {
         return Ok(json!({
             "jsonrpc": "2.0",
@@ -2165,6 +2210,222 @@ mod tests {
         assert_eq!(
             *captured.lock().unwrap(),
             Some(mesh::auth::PeerIdentity::from_name("alice@example.com"))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_record_forwards_via_gateway_including_oneway() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("remote.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let (oneway_tx, oneway_rx) = tokio::sync::oneshot::channel::<TaggedRecord>();
+        let server_task = tokio::spawn(async move {
+            // Request/response connection
+            let (mut req_stream, _) = listener.accept().await.unwrap();
+            let req = mesh::wire::read_cbor_record(&mut req_stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(req.to.is_none());
+            let reply = response_ok(req.id.unwrap(), json!({"forwarded": true}));
+            mesh::wire::write_cbor_record(&mut req_stream, &reply)
+                .await
+                .unwrap();
+
+            // One-way message connection
+            let (mut ow_stream, _) = listener.accept().await.unwrap();
+            let ow = mesh::wire::read_cbor_record(&mut ow_stream)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = oneway_tx.send(ow);
+        });
+
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.set_api_key(None);
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+        let to = format!("uds://{}", sock_path.display());
+
+        let mut cbor_headers = HeaderMap::new();
+        cbor_headers.insert(header::CONTENT_TYPE, "application/cbor".parse().unwrap());
+
+        let req_record = TaggedRecord {
+            component: NameOrTag::Name("remote".into()),
+            method: NameOrTag::Name("ping".into()),
+            id: Some(json!(5)),
+            ..Default::default()
+        };
+        let resp = post_record(
+            State(state.clone()),
+            Path("unregistered".to_owned()),
+            Query(DeliveryQuery {
+                to: Some(to.clone()),
+                ..Default::default()
+            }),
+            cbor_headers.clone(),
+            None,
+            Bytes::from(encode_record(&req_record).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["result"]["forwarded"], true);
+
+        let ow_record = TaggedRecord {
+            component: NameOrTag::Name("remote".into()),
+            method: NameOrTag::Name("notify".into()),
+            id: None,
+            ..Default::default()
+        };
+        let ow_resp = post_record(
+            State(state),
+            Path("unregistered".to_owned()),
+            Query(DeliveryQuery {
+                to: Some(to),
+                mode: Some("oneway".to_owned()),
+                ..Default::default()
+            }),
+            cbor_headers,
+            None,
+            Bytes::from(encode_record(&ow_record).unwrap()),
+        )
+        .await;
+        assert_eq!(ow_resp.status(), StatusCode::ACCEPTED);
+        let ow_received = oneway_rx.await.unwrap();
+        assert!(ow_received.id.is_none());
+        assert!(ow_received.to.is_none());
+        assert_eq!(ow_received.method.text(), "notify");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_record_and_json_rpc_dispatch_unregistered_gateway_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.set_api_key(None);
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let mut cbor_headers = HeaderMap::new();
+        cbor_headers.insert(header::CONTENT_TYPE, "application/cbor".parse().unwrap());
+        let record = TaggedRecord {
+            component: NameOrTag::Name("files".into()),
+            method: NameOrTag::Name("list".into()),
+            id: Some(json!(1)),
+            ..Default::default()
+        };
+        let resp = post_record(
+            State(state.clone()),
+            Path("files".to_owned()),
+            Query(DeliveryQuery::default()),
+            cbor_headers,
+            None,
+            Bytes::from(encode_record(&record).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed["result"]["entries"].is_array(), "{parsed}");
+
+        let rpc_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "files.list",
+                "params": {}
+            }))
+            .unwrap(),
+        );
+        let rpc_resp = post_json_rpc(
+            State(state),
+            Query(DeliveryQuery::default()),
+            HeaderMap::new(),
+            None,
+            rpc_body,
+        )
+        .await;
+        assert_eq!(rpc_resp.status(), StatusCode::OK);
+        let rpc_bytes = axum::body::to_bytes(rpc_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rpc_parsed: Value = serde_json::from_slice(&rpc_bytes).unwrap();
+        assert!(rpc_parsed["result"]["entries"].is_array(), "{rpc_parsed}");
+    }
+
+    #[tokio::test]
+    async fn post_record_preserves_registered_service_precedence_for_bearer_to() {
+        struct CaptureTo(Arc<std::sync::Mutex<Option<Value>>>);
+
+        #[async_trait]
+        impl TaggedRecordHandler for CaptureTo {
+            async fn handle_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+                *self.0.lock().unwrap() = record.to.clone();
+                Ok(Some(response_ok(record.id.unwrap(), json!({"ok": true}))))
+            }
+
+            async fn forward_record(&self, record: TaggedRecord) -> Result<Option<TaggedRecord>> {
+                self.handle_record(record).await
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
+        node.mesh_services.set_api_key(None);
+        node.mesh_services.register(
+            "lmesh",
+            MeshService {
+                backend: MeshServiceBackend::Direct(Arc::new(CaptureTo(captured.clone()))),
+                encoding: MeshServiceEncoding::TaggedCbor,
+                component: "lmesh".to_owned(),
+            },
+        );
+        let state = AppState {
+            ssh_client_manager: node.route_client_manager.clone(),
+            ssh_server: node,
+            target_http_address: None,
+            web_root: None,
+        };
+
+        let mut cbor_headers = HeaderMap::new();
+        cbor_headers.insert(header::CONTENT_TYPE, "application/cbor".parse().unwrap());
+        let record = TaggedRecord {
+            component: NameOrTag::Name("discovery".into()),
+            method: NameOrTag::Name("nodes".into()),
+            id: Some(json!(3)),
+            ..Default::default()
+        };
+        let resp = post_record(
+            State(state),
+            Path("lmesh".to_owned()),
+            Query(DeliveryQuery {
+                to: Some("espnow://aa:bb:cc:dd:ee:01".to_owned()),
+                ..Default::default()
+            }),
+            cbor_headers,
+            None,
+            Bytes::from(encode_record(&record).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(Value::String("espnow://aa:bb:cc:dd:ee:01".to_owned()))
         );
     }
 }

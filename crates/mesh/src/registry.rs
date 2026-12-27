@@ -476,6 +476,14 @@ pub const COMMON_METHODS: &[(u64, u64, &str)] = &[
         crate::generated_api_ids::METHOD_MESH_LIFECYCLE as u64,
         "mesh.lifecycle",
     ),
+    // Carries an accepted client socket FD via SCM_RIGHTS, so
+    // `ServiceRegistry::dispatch` leaves it `NotHandled` for the seqpacket
+    // accept loop.
+    (
+        crate::generated_api_ids::COMPONENT_MESH as u64,
+        crate::generated_api_ids::METHOD_MESH_ACCEPTED_FD as u64,
+        "mesh.accepted_fd",
+    ),
     (
         crate::generated_api_ids::COMPONENT_TRACE as u64,
         crate::generated_api_ids::METHOD_TRACE_SUBSCRIBE as u64,

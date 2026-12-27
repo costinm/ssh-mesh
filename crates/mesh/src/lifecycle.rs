@@ -105,7 +105,7 @@ pub fn subscribe() -> broadcast::Receiver<LifecycleEvent> {
     lifecycle_bus().subscribe()
 }
 
-pub(crate) fn publish(event: LifecycleEvent) -> usize {
+pub fn publish(event: LifecycleEvent) -> usize {
     lifecycle_bus().send(event).unwrap_or(0)
 }
 

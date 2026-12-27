@@ -1690,7 +1690,7 @@ async fn call_discovery_rpc(
                 .context("discovery server returned no response");
         }
         let mut stream =
-            crate::quic::open_egress_stream_for_discovery(node, server, record).await?;
+            crate::gateway::open_egress_stream_for_discovery(node, server, record).await?;
         mesh::rpc::call_stream(
             &mut stream,
             record,
@@ -1793,7 +1793,7 @@ async fn sync_discovery_server(
             ..Default::default()
         };
         let mut stream =
-            crate::quic::open_egress_stream_for_discovery(node, server, &dummy_record).await?;
+            crate::gateway::open_egress_stream_for_discovery(node, server, &dummy_record).await?;
         tokio::io::AsyncWriteExt::write_all(&mut stream, &req_bytes).await?;
         tokio::io::AsyncWriteExt::shutdown(&mut stream).await?;
         let mut raw = Vec::new();

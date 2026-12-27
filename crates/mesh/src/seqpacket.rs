@@ -29,9 +29,12 @@ pub fn seqpacket_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Bind a `SOCK_SEQPACKET` listener at `path`, removing an existing stale
+/// Bind a `SOCK_SEQPACKET` listener socket at `path`, removing an existing stale
 /// socket file first while refusing to replace non-socket paths.
-pub fn bind_seqpacket_replacing_stale(path: &Path) -> Result<UnixSeqpacketListener> {
+///
+/// Returns the raw non-blocking `OwnedFd` without registering it on a Tokio
+/// reactor (suitable for passing to a child process via `LISTEN_FDS`).
+pub fn bind_seqpacket_fd_replacing_stale(path: &Path) -> Result<OwnedFd> {
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -50,7 +53,13 @@ pub fn bind_seqpacket_replacing_stale(path: &Path) -> Result<UnixSeqpacketListen
                 .with_context(|| format!("stat seqpacket socket path {}", path.display()));
         }
     }
-    UnixSeqpacketListener::bind(path)
+    bind_seqpacket_fd(path)
+}
+
+/// Bind a `SOCK_SEQPACKET` listener at `path`, removing an existing stale
+/// socket file first while refusing to replace non-socket paths.
+pub fn bind_seqpacket_replacing_stale(path: &Path) -> Result<UnixSeqpacketListener> {
+    UnixSeqpacketListener::from_owned_fd(bind_seqpacket_fd_replacing_stale(path)?)
 }
 
 pub const MAX_FDS_PER_PACKET: usize = 16;
@@ -100,28 +109,39 @@ fn new_socket() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+fn bind_seqpacket_fd(path: &Path) -> Result<OwnedFd> {
+    let fd = new_socket()?;
+    let (addr, len) = socket_addr(path)?;
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            len,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("bind seqpacket socket {}", path.display()));
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 32) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("listen on seqpacket socket");
+    }
+    Ok(fd)
+}
+
 impl UnixSeqpacketListener {
     pub fn bind(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let fd = new_socket()?;
-        let (addr, len) = socket_addr(path)?;
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                len,
-            )
-        } < 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("bind seqpacket socket {}", path.display()));
-        }
-        if unsafe { libc::listen(fd.as_raw_fd(), 32) } < 0 {
-            return Err(std::io::Error::last_os_error()).context("listen on seqpacket socket");
-        }
+        Self::from_owned_fd(bind_seqpacket_fd(path.as_ref())?)
+    }
+
+    pub fn from_owned_fd(fd: OwnedFd) -> Result<Self> {
         Ok(Self {
             inner: AsyncFd::new(fd)?,
         })
+    }
+
+    pub fn into_owned_fd(self) -> OwnedFd {
+        self.inner.into_inner()
     }
 
     pub async fn accept(&self) -> Result<UnixSeqpacket> {

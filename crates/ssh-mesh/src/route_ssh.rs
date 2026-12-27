@@ -62,10 +62,17 @@ pub fn ssh_destination(to: &Value) -> Option<SshEndpoint> {
         Some(path) if path.starts_with('/') => SshService::Uds {
             path: path.to_owned(),
         },
-        // `ssh://node/host:port`: explicit remote TCP target.
+        // `ssh://node/host:port` or `ssh://node/[ipv6]:port`: explicit remote TCP target.
         Some(target) => {
             let (host, port) = target.rsplit_once(':')?;
             let port: u16 = port.parse().ok()?;
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            if host.is_empty() {
+                return None;
+            }
             SshService::Tcp {
                 host: host.to_owned(),
                 port,
@@ -193,6 +200,16 @@ mod tests {
             parsed.service,
             SshService::Tcp {
                 host: "10.0.0.1".into(),
+                port: 18981
+            }
+        );
+
+        let parsed =
+            ssh_destination(&Value::String("ssh://e7/[::1]:18981".into())).expect("ipv6 explicit");
+        assert_eq!(
+            parsed.service,
+            SshService::Tcp {
+                host: "::1".into(),
                 port: 18981
             }
         );
