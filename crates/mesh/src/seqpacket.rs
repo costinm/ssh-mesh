@@ -233,6 +233,29 @@ impl UnixSeqpacket {
         Ok((cred.uid, cred.gid))
     }
 
+    /// Half-close the write direction (`SHUT_WR`) so the peer receives EOF while
+    /// the read direction stays open for response or streaming packets.
+    pub fn shutdown_write(&self) -> Result<()> {
+        let rc = unsafe { libc::shutdown(self.inner.get_ref().as_raw_fd(), libc::SHUT_WR) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOTCONN) {
+                return Err(err).context("shutdown seqpacket write half");
+            }
+        }
+        Ok(())
+    }
+
+    /// Send raw body bytes as ordered `SOCK_SEQPACKET` chunks up to [`MAX_RECORD_LEN`].
+    pub async fn send_body_packets(&self, body: &[u8]) -> Result<()> {
+        for chunk in body.chunks(MAX_RECORD_LEN) {
+            if !chunk.is_empty() {
+                self.send_packet(chunk, &[]).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn send_packet(&self, bytes: &[u8], fds: &[RawFd]) -> Result<()> {
         if bytes.is_empty() || bytes.len() > MAX_RECORD_LEN {
             bail!("invalid seqpacket payload length {}", bytes.len());
@@ -581,5 +604,28 @@ mod tests {
                 "mode {mode}: expected {expected:?}, got {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_write_signals_eof_while_keeping_reply_direction_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("halfclose.sock.fval");
+        let listener = bind_seqpacket_replacing_stale(&path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let first = conn.recv_packet().await.unwrap().unwrap();
+            assert_eq!(first.bytes, b"hello");
+            assert!(conn.recv_packet().await.unwrap().is_none());
+            conn.send_body_packets(b"world").await.unwrap();
+            conn.shutdown_write().unwrap();
+        });
+
+        let client = UnixSeqpacket::connect(&path).await.unwrap();
+        client.send_body_packets(b"hello").await.unwrap();
+        client.shutdown_write().unwrap();
+        let reply = client.recv_packet().await.unwrap().unwrap();
+        assert_eq!(reply.bytes, b"world");
+        assert!(client.recv_packet().await.unwrap().is_none());
+        server_task.await.unwrap();
     }
 }

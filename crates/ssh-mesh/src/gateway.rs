@@ -23,12 +23,24 @@ use mesh::{
 };
 use quic_link::AssocCryptoConfig;
 
+const SSH_MESH_COMPONENT: u32 = 4;
+const METHOD_SSH_MESH_JSONL_CALL: u32 = 1;
+const METHOD_SSH_MESH_CERTS_RELOAD: u32 = 2;
+const METHOD_SSH_MESH_SSHC_CONNECT: u32 = 3;
+
+#[derive(Clone)]
+struct SshMeshAdmin {
+    manager: Arc<crate::sshc::SshClientManager>,
+    certificates: Arc<crate::certs::ReloadableCertificates>,
+}
+
 /// [`TaggedRecordHandler`] backed by a [`MeshNode`]'s service registry and router.
 pub struct GatewayHandler {
     node: MeshNode,
     caller: Option<mesh::auth::PeerIdentity>,
     ingress: Ingress,
     local: bool,
+    admin: Option<SshMeshAdmin>,
 }
 
 impl GatewayHandler {
@@ -38,6 +50,7 @@ impl GatewayHandler {
             caller: None,
             ingress: Ingress::Uds,
             local: false,
+            admin: None,
         }
     }
 
@@ -49,6 +62,20 @@ impl GatewayHandler {
     pub fn with_ingress(mut self, ingress: Ingress, local: bool) -> Self {
         self.ingress = ingress;
         self.local = local;
+        self
+    }
+
+    /// Enable local `ssh-mesh` admin RPC methods (`certs/reload`, `sshc/connect`).
+    /// Attach only on local peer-UID-authorized IPC listeners.
+    pub fn with_admin(
+        mut self,
+        manager: Arc<crate::sshc::SshClientManager>,
+        certificates: Arc<crate::certs::ReloadableCertificates>,
+    ) -> Self {
+        self.admin = Some(SshMeshAdmin {
+            manager,
+            certificates,
+        });
         self
     }
 
@@ -118,9 +145,182 @@ impl GatewayHandler {
         }
     }
 
+    async fn dispatch_admin_and_common(
+        &self,
+        record: &TaggedRecord,
+    ) -> Result<Option<Option<TaggedRecord>>> {
+        let one_way = matches!(record.kind()?, RecordKind::Message);
+        let req_id = record.id.clone().unwrap_or_else(|| serde_json::json!(1));
+
+        let is_mesh_comp = match &record.component {
+            NameOrTag::Name(c) => {
+                c == "mesh"
+                    || (c.is_empty()
+                        && matches!(&record.method, NameOrTag::Name(m) if m.starts_with("mesh.")))
+            }
+            NameOrTag::Tag(t) => *t == mesh::generated_api_ids::COMPONENT_MESH,
+        };
+        if is_mesh_comp {
+            let is_init = match &record.method {
+                NameOrTag::Name(m) => m == "initialize" || m == "mesh.initialize",
+                NameOrTag::Tag(t) => *t == mesh::generated_api_ids::METHOD_MESH_INITIALIZE,
+            };
+            if is_init {
+                return Ok(Some((!one_way).then(|| {
+                    mesh::wire::response_ok(
+                        req_id,
+                        serde_json::json!({
+                            "name": "ssh-mesh",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }),
+                    )
+                })));
+            }
+            let is_tools = match &record.method {
+                NameOrTag::Name(m) => m == "tools" || m == "mesh.tools",
+                NameOrTag::Tag(t) => *t == mesh::generated_api_ids::METHOD_MESH_TOOLS,
+            };
+            if is_tools {
+                return Ok(Some((!one_way).then(|| {
+                    mesh::wire::response_ok(
+                        req_id,
+                        serde_json::json!({ "tools": ssh_mesh_compile_time_tools() }),
+                    )
+                })));
+            }
+            let is_lifecycle = match &record.method {
+                NameOrTag::Name(m) => m == "lifecycle" || m == "mesh.lifecycle",
+                NameOrTag::Tag(t) => *t == mesh::generated_api_ids::METHOD_MESH_LIFECYCLE,
+            };
+            if is_lifecycle {
+                let mut fields = serde_json::Map::new();
+                for (name, tag) in [("action", 1_u32), ("cause", 2_u32), ("observed", 3_u32)] {
+                    if let Some(value) = probe_field(record, tag, name) {
+                        fields.insert(name.to_owned(), value.clone());
+                    }
+                }
+                let reply = match serde_json::from_value::<mesh::lifecycle::LifecycleEvent>(
+                    Value::Object(fields),
+                ) {
+                    Ok(event) => mesh::wire::response_ok(
+                        req_id,
+                        serde_json::json!({ "1": mesh::lifecycle::publish(event) }),
+                    ),
+                    Err(error) => mesh::wire::response_error(
+                        req_id,
+                        serde_json::json!({ "error": format!("invalid mesh.lifecycle event: {error}") }),
+                    ),
+                };
+                return Ok(Some((!one_way).then_some(reply)));
+            }
+        }
+
+        let Some(admin) = &self.admin else {
+            return Ok(None);
+        };
+        let is_ssh_mesh_comp = match &record.component {
+            NameOrTag::Name(c) => c.is_empty() || c == "ssh-mesh",
+            NameOrTag::Tag(t) => *t == SSH_MESH_COMPONENT,
+        };
+        if !is_ssh_mesh_comp {
+            return Ok(None);
+        }
+        let is_certs_reload = match &record.method {
+            NameOrTag::Name(m) => m == "certs/reload" || m == "ssh-mesh.certs/reload",
+            NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_CERTS_RELOAD,
+        };
+        if is_certs_reload {
+            let certs = match probe_field(record, 1, "certificates") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let mut paths = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            return Ok(Some((!one_way).then(|| {
+                                mesh::wire::response_error(
+                                    req_id,
+                                    serde_json::json!({"error": "certificates entries must be strings"}),
+                                )
+                            })));
+                        };
+                        paths.push(std::path::PathBuf::from(s));
+                    }
+                    Some(paths)
+                }
+                Some(_) => {
+                    return Ok(Some((!one_way).then(|| {
+                        mesh::wire::response_error(
+                            req_id,
+                            serde_json::json!({"error": "certificates must be an array of strings"}),
+                        )
+                    })));
+                }
+            };
+            let certificates = admin.certificates.clone();
+            let outcome = tokio::task::spawn_blocking(move || certificates.reload(certs)).await;
+            let reply = match outcome {
+                Ok(Ok(loaded)) => {
+                    mesh::wire::response_ok(req_id, serde_json::json!({ "loaded": loaded }))
+                }
+                Ok(Err(e)) => {
+                    mesh::wire::response_error(req_id, serde_json::json!({ "error": e.to_string() }))
+                }
+                Err(e) => {
+                    mesh::wire::response_error(req_id, serde_json::json!({ "error": e.to_string() }))
+                }
+            };
+            return Ok(Some((!one_way).then_some(reply)));
+        }
+
+        let is_sshc_connect = match &record.method {
+            NameOrTag::Name(m) => m == "sshc/connect" || m == "ssh-mesh.sshc/connect",
+            NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_SSHC_CONNECT,
+        };
+        if is_sshc_connect {
+            let host = match probe_str(record, 1, "host") {
+                Some(h) => h.to_owned(),
+                None => {
+                    return Ok(Some((!one_way).then(|| {
+                        mesh::wire::response_error(
+                            req_id,
+                            serde_json::json!({"error": "sshc/connect requires `host`"}),
+                        )
+                    })));
+                }
+            };
+            let port = match probe_u64(record, 2, "port")
+                .and_then(|v| v.map(u16::try_from).transpose().context("port exceeds u16"))
+            {
+                Ok(p) => p.unwrap_or(0),
+                Err(e) => {
+                    return Ok(Some((!one_way).then(|| {
+                        mesh::wire::response_error(
+                            req_id,
+                            serde_json::json!({"error": e.to_string()}),
+                        )
+                    })));
+                }
+            };
+            let user = probe_str(record, 3, "user").unwrap_or("");
+            let server_key = probe_str(record, 4, "server_key").unwrap_or("");
+            let reply = match admin.manager.connect(&host, port, user, server_key).await {
+                Ok(id) => mesh::wire::response_ok(req_id, serde_json::json!({ "id": id })),
+                Err(e) => {
+                    mesh::wire::response_error(req_id, serde_json::json!({ "error": e.to_string() }))
+                }
+            };
+            return Ok(Some((!one_way).then_some(reply)));
+        }
+
+        Ok(None)
+    }
+
     async fn dispatch_local(&self, mut record: TaggedRecord) -> Result<Option<TaggedRecord>> {
         // Never trust a caller identity supplied in the wire envelope.
         record.from = self.caller.clone();
+        if let Some(reply) = self.dispatch_admin_and_common(&record).await? {
+            return Ok(reply);
+        }
         if is_probe_start_record(&record) {
             return Ok(handle_probe_start(&self.node, &record, &self.router_caller()).await);
         }
@@ -700,6 +900,197 @@ where
     }
 }
 
+async fn try_serve_files_seqpacket(
+    node: &MeshNode,
+    record: &TaggedRecord,
+    stream: &mesh::seqpacket::UnixSeqpacket,
+) -> Result<bool> {
+    if !is_files_component(&record.component) || record.to.is_some() {
+        return Ok(false);
+    }
+    let Some(method) = files_method_name(&record.method) else {
+        return Ok(false);
+    };
+    if method != "read" && method != "write" {
+        return Ok(false);
+    }
+    let req_id = record.id.clone().unwrap_or_else(|| serde_json::json!(1));
+    let namespace = probe_u64(record, 16, "namespace")?
+        .map(u8::try_from)
+        .transpose()
+        .context("invalid namespace")?
+        .unwrap_or(crate::files::NS_DISK);
+
+    match method {
+        "read" => {
+            let name = files_name_arg(record)?;
+            let expect = probe_u64(record, 5, "expect")?
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid expect")?;
+            let offset = probe_u64(record, 6, "offset")?.unwrap_or(0);
+            let len = probe_u64(record, 7, "len")?.map(|v| v as usize);
+            match node.files.get(namespace, &name, expect, offset, len) {
+                Ok(read) => {
+                    let hdr = mesh::wire::response_ok(
+                        req_id,
+                        serde_json::json!({
+                            "name": read.meta.name,
+                            "version": read.meta.version,
+                            "total_size": read.meta.size,
+                            "kind": read.meta.kind,
+                            "cache": read.meta.cache,
+                            "body_size": read.data.len(),
+                            "offset": read.offset,
+                            "mtime_ms": read.meta.mtime_ms,
+                            "sha256": read.meta.sha256,
+                            "origin": read.meta.origin,
+                        }),
+                    );
+                    stream.send_fval_record(&hdr, &[]).await?;
+                    stream.send_body_packets(&read.data).await?;
+                    let _ = stream.shutdown_write();
+                }
+                Err(err) => {
+                    stream
+                        .send_fval_record(&files_error_reply(req_id, err), &[])
+                        .await?;
+                    let _ = stream.shutdown_write();
+                }
+            }
+            Ok(true)
+        }
+        "write" => {
+            let name = files_name_arg(record)?;
+            let declared_size = probe_u64(record, 2, "size")?.map(|v| v as usize);
+            let kind = probe_u64(record, 3, "kind")?
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid kind")?;
+            let cache = probe_bool(record, 4, "cache")?;
+            let expect = probe_u64(record, 5, "expect")?
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid expect")?;
+            let version = probe_u64(record, 9, "version")?
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid version")?;
+            let origin = probe_str(record, 19, "origin").map(str::to_owned);
+            let mtime_ms = probe_u64(record, 20, "mtime_ms")?;
+
+            let mut body = Vec::new();
+            while let Some(pkt) = stream.recv_packet().await? {
+                anyhow::ensure!(
+                    pkt.fds.is_empty(),
+                    "unexpected file descriptors in files.write body packet"
+                );
+                body.extend_from_slice(&pkt.bytes);
+                if let Some(size) = declared_size
+                    && body.len() >= size
+                {
+                    body.truncate(size);
+                    break;
+                }
+            }
+            if let Some(size) = declared_size
+                && body.len() < size
+            {
+                bail!(
+                    "files.write body truncated: expected {size} bytes, got {}",
+                    body.len()
+                );
+            }
+
+            let reply = match node.files.put(
+                namespace,
+                &name,
+                &body,
+                crate::files::PutOptions {
+                    kind,
+                    cache,
+                    expect,
+                    version,
+                    origin,
+                    mtime_ms,
+                },
+            ) {
+                Ok(meta) => {
+                    if namespace == crate::files::NS_DISK && meta.name.starts_with("discovery/") {
+                        let _ = node.discovery.reload_from_disk();
+                    }
+                    mesh::wire::response_ok(req_id, meta.to_json())
+                }
+                Err(err) => files_error_reply(req_id, err),
+            };
+            stream.send_fval_record(&reply, &[]).await?;
+            let _ = stream.shutdown_write();
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn ssh_mesh_compile_time_tools() -> Vec<Value> {
+    serde_json::json!([
+        {
+            "name": "ssh-mesh.jsonl_call",
+            "x-component-index": SSH_MESH_COMPONENT,
+            "x-method-index": METHOD_SSH_MESH_JSONL_CALL,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "socket_path": { "type": "string", "x-protobuf-index": 1 },
+                    "method_name": { "type": "string", "x-protobuf-index": 2 },
+                    "params": { "type": "object", "x-protobuf-index": 3 }
+                }
+            }
+        },
+        {
+            "name": "ssh-mesh.certs/reload",
+            "x-component-index": SSH_MESH_COMPONENT,
+            "x-method-index": METHOD_SSH_MESH_CERTS_RELOAD,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "certificates": { "type": "array", "x-protobuf-index": 1 }
+                }
+            }
+        },
+        {
+            "name": "ssh-mesh.sshc/connect",
+            "x-component-index": SSH_MESH_COMPONENT,
+            "x-method-index": METHOD_SSH_MESH_SSHC_CONNECT,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "x-protobuf-index": 1 },
+                    "port": { "type": "integer", "x-protobuf-index": 2 },
+                    "user": { "type": "string", "x-protobuf-index": 3 },
+                    "server_key": { "type": "string", "x-protobuf-index": 4 }
+                }
+            }
+        }
+    ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn seqpacket_target_path(target: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = target.strip_prefix("seqpacket://") {
+        return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
+    }
+    let path = target
+        .strip_prefix("uds://")
+        .or_else(|| target.starts_with('/').then_some(target))?;
+    if path.ends_with(".fval") || mesh::paths::seqpacket_is_connectable(std::path::Path::new(path))
+    {
+        return Some(std::path::PathBuf::from(path));
+    }
+    None
+}
+
 async fn handle_discovery_record(
     node: &MeshNode,
     record: &TaggedRecord,
@@ -908,6 +1299,7 @@ fn has_explicit_transport_scheme(to: &str) -> bool {
         || to.starts_with("qmux://")
         || to.starts_with("mux+unix://")
         || to.starts_with("uds://")
+        || to.starts_with("seqpacket://")
         || to.starts_with("tcp://")
         || to.starts_with("http://")
         || to.starts_with("https://")
@@ -1221,12 +1613,10 @@ struct OpenedForward {
     encoding: Option<RpcEncoding>,
 }
 
-async fn open_forward_target(
+async fn resolve_forward_target_with_discovery(
     node: &MeshNode,
     to: &str,
-    record: &TaggedRecord,
-    caller: &Caller,
-) -> Result<OpenedForward> {
+) -> Result<ResolvedForwardTarget> {
     let mut resolved = resolve_forward_target(node, to)?;
     if node.discovery.config().auto_discover_on_miss
         && !has_explicit_transport_scheme(to)
@@ -1246,6 +1636,16 @@ async fn open_forward_target(
         .await;
         resolved = resolve_forward_target(node, to)?;
     }
+    Ok(resolved)
+}
+
+async fn open_forward_target(
+    node: &MeshNode,
+    to: &str,
+    record: &TaggedRecord,
+    caller: &Caller,
+) -> Result<OpenedForward> {
+    let resolved = resolve_forward_target_with_discovery(node, to).await?;
     open_resolved_target(node, to, resolved, record, caller).await
 }
 
@@ -1257,7 +1657,7 @@ async fn open_resolved_target(
     caller: &Caller,
 ) -> Result<OpenedForward> {
     let target = resolved.target;
-    let encoding = resolved
+    let mut encoding = resolved
         .encoding
         .as_deref()
         .map(RpcEncoding::parse)
@@ -1309,6 +1709,9 @@ async fn open_resolved_target(
         .strip_prefix("uds://")
         .or_else(|| target.starts_with('/').then_some(target.as_str()))
     {
+        if encoding.is_none() && (uds_path.ends_with(".text") || uds_path.ends_with(".txt")) {
+            encoding = Some(RpcEncoding::Text);
+        }
         let stream = mesh::route::UdsClient
             .open_stream(&MeshTarget::node(uds_path))
             .await?;
@@ -1498,13 +1901,25 @@ where
     Ok(true)
 }
 
-/// Serve one bidirectional QUIC/`quic-mux` stream: handles `probe.handler`
-/// directly and rewinds any other envelope into [`mesh::wire::serve_cbor_session`].
-pub async fn serve_mux_stream<S, H>(handler: Arc<H>, stream: S) -> Result<()>
+/// Serve one bidirectional QUIC/`quic-mux` stream: dispatches line-based
+/// JSON-RPC/JSONL/structured-text sessions via [`mesh::wire::serve_line_session`],
+/// handles `probe.handler` directly, and rewinds any other envelope into
+/// [`mesh::wire::serve_cbor_session`].
+pub async fn serve_mux_stream<S, H>(handler: Arc<H>, mut stream: S) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
     H: TaggedRecordHandler + 'static,
 {
+    let mut first = [0_u8; 1];
+    match tokio::io::AsyncReadExt::read_exact(&mut stream, &mut first).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut stream = mesh::wire::PrefixedStream::new(first[0], stream);
+    if !mesh::wire::is_wire_record_prefix(first[0]) {
+        return mesh::wire::serve_line_session(&mut stream, handler.as_ref(), None).await;
+    }
     let (envelope, mut framed) = mesh::read_envelope_prefix(stream).await?;
     if try_serve_probe_handler_envelope(&envelope, &mut framed).await? {
         return Ok(());
@@ -1562,8 +1977,22 @@ impl TaggedRecordHandler for GatewayHandler {
             return Ok(Some(reply));
         }
 
+        let resolved = resolve_forward_target_with_discovery(&self.node, &to).await?;
+        if let Some(path) = seqpacket_target_path(&resolved.target) {
+            record.to = None;
+            let outcome = call_seqpacket_record(&path, &record).await?;
+            if one_way {
+                return Ok(None);
+            }
+            let reply = outcome.context("forwarded seqpacket peer closed without response")?;
+            if reply.id != req_id {
+                bail!("forwarded seqpacket peer returned an uncorrelated response");
+            }
+            return Ok(Some(reply));
+        }
+
         let opened =
-            open_forward_target(&self.node, &to, &record, &self.router_caller()).await?;
+            open_resolved_target(&self.node, &to, resolved, &record, &self.router_caller()).await?;
         let mut stream = opened.stream;
         record.to = None;
         let encoding = opened.encoding.unwrap_or(RpcEncoding::TaggedCbor);
@@ -1577,6 +2006,263 @@ impl TaggedRecordHandler for GatewayHandler {
         }
         Ok(Some(reply))
     }
+}
+
+fn is_peer_closed_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            })
+    })
+}
+
+/// Serve pure FVal4 `SOCK_SEQPACKET` gateway/admin requests (no line/JSONL fallback).
+///
+/// Supports sequential local/admin RPCs, `dgram://` forwarding, `seqpacket://`/`.fval`
+/// forwarding, local `files.read`/`files.write` body packets, multi-record `*subscribe`
+/// replies, and concurrent packet-to-stream forwarding (supporting `--in`, `--out`,
+/// `--stream`, and egress translation to `TaggedCbor`, `JsonRpc`, or `Text`).
+pub async fn serve_gateway_seqpacket(
+    handler: GatewayHandler,
+    stream: mesh::seqpacket::UnixSeqpacket,
+) -> Result<()> {
+    let router_caller = handler.router_caller();
+    while let Some((mut record, fds)) = stream.recv_fval_record().await? {
+        anyhow::ensure!(
+            fds.is_empty(),
+            "unexpected file descriptors on ssh-mesh FVal4 seqpacket connection"
+        );
+        record.from = handler.caller.clone();
+        let req_id = record.id.clone();
+        let one_way = match record.kind()? {
+            RecordKind::Request => false,
+            RecordKind::Message => true,
+            RecordKind::Response | RecordKind::Error => {
+                bail!("seqpacket gateway server received a response envelope");
+            }
+        };
+        let destination = record
+            .to
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if let Some(to) = destination {
+            if let Some(dgram_addr) = to
+                .strip_prefix("dgram://")
+                .or_else(|| to.strip_prefix("quic-dgram://"))
+            {
+                record.to = None;
+                let timeout = Duration::from_millis(record.timeout.unwrap_or(5_000));
+                let outcome = call_cbor_datagram(dgram_addr, &record, timeout).await;
+                if one_way {
+                    if let Err(err) = outcome {
+                        warn!(%err, to = %to, "gateway_dgram_forward_failed");
+                    }
+                    continue;
+                }
+                let reply = match outcome {
+                    Ok(Some(resp)) => resp,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        let Some(id) = req_id else { return Err(err) };
+                        mesh::wire::response_error(
+                            id,
+                            serde_json::json!({"error": err.to_string()}),
+                        )
+                    }
+                };
+                stream.send_fval_record(&reply, &[]).await?;
+                continue;
+            }
+
+            let resolved = match resolve_forward_target_with_discovery(&handler.node, &to).await {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(id) = req_id
+                        && !one_way
+                    {
+                        let reply = mesh::wire::response_error(
+                            id,
+                            serde_json::json!({"error": err.to_string()}),
+                        );
+                        stream.send_fval_record(&reply, &[]).await?;
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            };
+
+            if let Some(path) = seqpacket_target_path(&resolved.target) {
+                record.to = None;
+                let outcome = call_seqpacket_record(&path, &record).await;
+                if one_way {
+                    if let Err(err) = outcome {
+                        warn!(%err, to = %to, "gateway_seqpacket_forward_failed");
+                    }
+                    continue;
+                }
+                let reply = match outcome {
+                    Ok(Some(resp)) => resp,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        let Some(id) = req_id else { return Err(err) };
+                        mesh::wire::response_error(
+                            id,
+                            serde_json::json!({"error": err.to_string()}),
+                        )
+                    }
+                };
+                stream.send_fval_record(&reply, &[]).await?;
+                continue;
+            }
+
+            let opened =
+                match open_resolved_target(&handler.node, &to, resolved, &record, &router_caller)
+                    .await
+                {
+                    Ok(opened) => opened,
+                    Err(err) => {
+                        if let Some(id) = req_id
+                            && !one_way
+                        {
+                            let reply = mesh::wire::response_error(
+                                id,
+                                serde_json::json!({"error": err.to_string()}),
+                            );
+                            stream.send_fval_record(&reply, &[]).await?;
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
+                };
+            let mut outbound = opened.stream;
+            record.to = None;
+            if let Some(encoding) = opened.encoding
+                && encoding != RpcEncoding::TaggedCbor
+            {
+                let reply = match call_stream(&mut outbound, &record, None, &encoding).await {
+                    Ok(Some(resp)) => resp,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        let Some(id) = req_id else { return Err(err) };
+                        mesh::wire::response_error(
+                            id,
+                            serde_json::json!({"error": err.to_string()}),
+                        )
+                    }
+                };
+                if !one_way {
+                    stream.send_fval_record(&reply, &[]).await?;
+                }
+                return Ok(());
+            }
+
+            let is_subscribe = record.method.text().ends_with("subscribe")
+                || record.component.text().ends_with("subscribe");
+            mesh::wire::write_cbor_record(&mut outbound, &record).await?;
+            let (mut outbound_read, mut outbound_write) = tokio::io::split(outbound);
+
+            let c2o = async {
+                loop {
+                    match stream.recv_packet().await {
+                        Ok(Some(pkt)) => {
+                            if !pkt.fds.is_empty() {
+                                bail!("unexpected file descriptors on seqpacket stream forward");
+                            }
+                            tokio::io::AsyncWriteExt::write_all(&mut outbound_write, &pkt.bytes)
+                                .await?;
+                            tokio::io::AsyncWriteExt::flush(&mut outbound_write).await?;
+                        }
+                        Ok(None) => {
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut outbound_write).await;
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                        Err(err) if is_peer_closed_error(&err) => {
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut outbound_write).await;
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+
+            let o2c = async {
+                if one_way {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                if let Some(hdr_bytes) =
+                    mesh::wire::read_cbor_header_bytes(&mut outbound_read).await?
+                {
+                    let reply = mesh::cbor::decode_record(&hdr_bytes)?;
+                    stream.send_fval_record(&reply, &[]).await?;
+                    if is_subscribe {
+                        while let Some(next) = mesh::wire::read_cbor_record(&mut outbound_read).await?
+                        {
+                            stream.send_fval_record(&next, &[]).await?;
+                        }
+                    } else {
+                        let mut buf = vec![0_u8; mesh::cbor::MAX_RECORD_LEN];
+                        loop {
+                            let n =
+                                tokio::io::AsyncReadExt::read(&mut outbound_read, &mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            stream.send_packet(&buf[..n], &[]).await?;
+                        }
+                    }
+                }
+                let _ = stream.shutdown_write();
+                Ok(())
+            };
+
+            let (c2o_res, o2c_res) = tokio::join!(c2o, o2c);
+            if let Err(err) = o2c_res
+                && !is_peer_closed_error(&err)
+            {
+                return Err(err);
+            }
+            if let Err(err) = c2o_res
+                && !is_peer_closed_error(&err)
+            {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        if try_serve_files_seqpacket(&handler.node, &record, &stream).await? {
+            return Ok(());
+        }
+
+        let outcome = handler.handle_record(record).await;
+        if one_way {
+            if let Err(err) = outcome {
+                warn!(%err, "gateway_local_message_failed");
+            }
+            continue;
+        }
+        let reply = match outcome {
+            Ok(Some(resp)) => resp,
+            Ok(None) => bail!("seqpacket gateway request did not receive a response"),
+            Err(err) => {
+                let Some(id) = req_id else { return Err(err) };
+                mesh::wire::response_error(id, serde_json::json!({"error": err.to_string()}))
+            }
+        };
+        stream.send_fval_record(&reply, &[]).await?;
+    }
+    Ok(())
 }
 
 /// Serve tagged-CBOR gateway requests over a local `ssh-mesh` UDS stream.
@@ -1608,12 +2294,24 @@ where
     serve_gateway_cbor_stream(handler, stream).await
 }
 
-/// Serve tagged-CBOR gateway requests over any `AsyncRead + AsyncWrite` stream
+/// Serve tagged gateway requests over any `AsyncRead + AsyncWrite` stream
 /// using the caller identity and ingress attached to `handler`.
+///
+/// Auto-detects FVal2/CBOR wire records vs JSON-RPC/JSONL/structured-text lines.
 pub async fn serve_gateway_cbor_stream<S>(handler: GatewayHandler, mut stream: S) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let mut first = [0_u8; 1];
+    match tokio::io::AsyncReadExt::read_exact(&mut stream, &mut first).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut stream = mesh::wire::PrefixedStream::new(first[0], stream);
+    if !mesh::wire::is_wire_record_prefix(first[0]) {
+        return mesh::wire::serve_line_session(&mut stream, &handler, None).await;
+    }
     let router_caller = handler.router_caller();
     while let Some(header_bytes) = mesh::wire::read_cbor_header_bytes(&mut stream).await? {
         let mut record = mesh::cbor::decode_record(&header_bytes)?;
@@ -1704,30 +2402,6 @@ where
             return Ok(());
         }
 
-        match mesh::registry::ServiceRegistry::new("ssh-mesh")
-            .dispatch_tagged(&record)
-            .await
-        {
-            Ok(Some(reply)) => {
-                if !one_way {
-                    mesh::wire::write_cbor_record(&mut stream, &reply).await?;
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                if one_way {
-                    warn!(%err, "gateway_local_message_failed");
-                    continue;
-                }
-                let Some(id) = req_id else { return Err(err) };
-                let reply =
-                    mesh::wire::response_error(id, serde_json::json!({"error": err.to_string()}));
-                mesh::wire::write_cbor_record(&mut stream, &reply).await?;
-                continue;
-            }
-        }
-
         let outcome = handler.handle_record(record).await;
         if one_way {
             if let Err(err) = outcome {
@@ -1751,11 +2425,21 @@ where
 pub(crate) async fn serve_node_mux_stream<S>(
     node: MeshNode,
     handler: Arc<GatewayHandler>,
-    stream: S,
+    mut stream: S,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
 {
+    let mut first = [0_u8; 1];
+    match tokio::io::AsyncReadExt::read_exact(&mut stream, &mut first).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut stream = mesh::wire::PrefixedStream::new(first[0], stream);
+    if !mesh::wire::is_wire_record_prefix(first[0]) {
+        return mesh::wire::serve_line_session(&mut stream, handler.as_ref(), None).await;
+    }
     let (envelope, mut framed) = mesh::read_envelope_prefix(stream).await?;
     if try_serve_probe_handler_envelope(&envelope, &mut framed).await? {
         return Ok(());
@@ -3444,5 +4128,447 @@ uds = "{}"
         assert_eq!(caller.ingress, Ingress::Http);
         assert!(!caller.local);
         assert_eq!(caller.identity.as_deref(), Some("bob@example.com"));
+    }
+
+    #[tokio::test]
+    async fn serve_gateway_seqpacket_supports_files_stream_dgram_binary_and_egress_translation() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let peers_dir = dir.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).unwrap();
+        let jsonrpc_sock = dir.path().join("peer-json.sock");
+        std::fs::write(
+            peers_dir.join("json-peer.toml"),
+            format!(
+                "name = \"json-peer\"\nencoding = \"json-rpc\"\n\n[endpoints]\nuds = \"{}\"\n",
+                jsonrpc_sock.display()
+            ),
+        )
+        .unwrap();
+        let node = MeshNode::new(
+            Some(dir.path().join("node")),
+            Some(crate::MeshNodeConfig {
+                peer_dirs: vec![peers_dir],
+                ..Default::default()
+            }),
+        );
+        let gw_sock = dir.path().join("gw.sock.fval");
+        let gw_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&gw_sock).unwrap();
+
+        // QUIC peer serving echo records, dgrams, and binary stream bodies.
+        let quic_listener = QuicUdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let quic_addr = quic_listener.local_addr().unwrap().to_string();
+        let quic_task = tokio::spawn(serve_records_listener(quic_listener, Arc::new(DirectEcho)));
+
+        let bin_listener = QuicUdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let bin_addr = bin_listener.local_addr().unwrap().to_string();
+        let bin_task = tokio::spawn(bin_listener.serve_streams(|mut stream, _peer| async move {
+            let frame = mesh::wire::read_cbor_stream_frame(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            if frame.record.method.text() == "subscribe" {
+                for seq in 1..=2 {
+                    mesh::wire::write_cbor_record(
+                        &mut stream,
+                        &response_ok(frame.record.id.clone().unwrap(), json!({"seq": seq})),
+                    )
+                    .await
+                    .unwrap();
+                }
+                stream.shutdown().await.unwrap();
+                return;
+            }
+            let mut reversed = frame.body;
+            reversed.reverse();
+            mesh::wire::write_cbor_stream_frame(
+                &mut stream,
+                &response_ok(frame.record.id.unwrap(), json!({"len": reversed.len()})),
+                &reversed,
+            )
+            .await
+            .unwrap();
+            stream.shutdown().await.unwrap();
+        }));
+
+        // Local FVal4 seqpacket:// peer.
+        let seq_peer_path = dir.path().join("peer.sock.fval");
+        let seq_peer_listener =
+            mesh::seqpacket::bind_seqpacket_replacing_stale(&seq_peer_path).unwrap();
+        let seq_peer_task = tokio::spawn(async move {
+            let conn = seq_peer_listener.accept().await.unwrap();
+            let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+            conn.send_fval_record(
+                &response_ok(req.id.unwrap(), json!({"via": "seqpacket"})),
+                &[],
+            )
+            .await
+            .unwrap();
+        });
+
+        // Local JSON-RPC and text UDS stream peers registered via peer config.
+        let jsonrpc_listener = tokio::net::UnixListener::bind(&jsonrpc_sock).unwrap();
+        let jsonrpc_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let (stream, _) = jsonrpc_listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut line = String::new();
+            tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req["jsonrpc"], "2.0");
+            w.write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"via\":\"jsonrpc\"}}}}\n",
+                    req["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let text_sock = dir.path().join("peer.text");
+        let text_listener = tokio::net::UnixListener::bind(&text_sock).unwrap();
+        let text_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let (stream, _) = text_listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut line = String::new();
+            tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "echo.txt", "{line}");
+            w.write_all(b"response via=text\n").await.unwrap();
+        });
+
+        let gw_node = node.clone();
+        let gw_task = tokio::spawn(async move {
+            loop {
+                let conn = gw_listener.accept().await.unwrap();
+                let n = gw_node.clone();
+                tokio::spawn(async move {
+                    let handler = GatewayHandler::new(n).with_ingress(Ingress::Uds, true);
+                    let _ = serve_gateway_seqpacket(handler, conn).await;
+                });
+            }
+        });
+
+        // 1. Sequential local files.write + files.read (body packets)
+        let write_conn = mesh::seqpacket::UnixSeqpacket::connect(&gw_sock)
+            .await
+            .unwrap();
+        write_conn
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Name("files".into()),
+                    method: NameOrTag::Name("write".into()),
+                    id: Some(json!(1)),
+                    env: [(NameOrTag::Name("name".into()), json!("demo"))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        write_conn.send_body_packets(b"hello-file").await.unwrap();
+        write_conn.shutdown_write().unwrap();
+        let (write_reply, _) = write_conn.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(write_reply.id, Some(json!(1)));
+        assert!(write_reply.result.is_some(), "{write_reply:?}");
+
+        let read_conn = mesh::seqpacket::UnixSeqpacket::connect(&gw_sock)
+            .await
+            .unwrap();
+        read_conn
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Name("files".into()),
+                    method: NameOrTag::Name("read".into()),
+                    id: Some(json!(2)),
+                    env: [(NameOrTag::Name("name".into()), json!("demo"))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        read_conn.shutdown_write().unwrap();
+        let (read_hdr, _) = read_conn.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(read_hdr.id, Some(json!(2)));
+        let mut downloaded = Vec::new();
+        while let Some(pkt) = read_conn.recv_packet().await.unwrap() {
+            downloaded.extend_from_slice(&pkt.bytes);
+        }
+        assert_eq!(downloaded, b"hello-file");
+
+        // 2. dgram://, seqpacket://, json-peer (JsonRpc), and .text egress
+        let dgram_reply = mesh::rpc::call_seqpacket_record(
+            &gw_sock,
+            &TaggedRecord {
+                component: NameOrTag::Name("echo".into()),
+                method: NameOrTag::Name("dgram".into()),
+                id: Some(json!(3)),
+                to: Some(json!(format!("dgram://{quic_addr}"))),
+                env: [(NameOrTag::Name("msg".into()), json!("hi"))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dgram_reply.result.unwrap()["echo"], "hi");
+
+        let seq_reply = mesh::rpc::call_seqpacket_record(
+            &gw_sock,
+            &TaggedRecord {
+                component: NameOrTag::Name("echo".into()),
+                method: NameOrTag::Name("seq".into()),
+                id: Some(json!(4)),
+                to: Some(json!(format!("seqpacket://{}", seq_peer_path.display()))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(seq_reply.result, Some(json!({"via": "seqpacket"})));
+
+        let jsonrpc_reply = mesh::rpc::call_seqpacket_record(
+            &gw_sock,
+            &TaggedRecord {
+                component: NameOrTag::Name("echo".into()),
+                method: NameOrTag::Name("json".into()),
+                id: Some(json!(5)),
+                to: Some(json!("json-peer")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(jsonrpc_reply.result, Some(json!({"via": "jsonrpc"})));
+
+        let text_reply = mesh::rpc::call_seqpacket_record(
+            &gw_sock,
+            &TaggedRecord {
+                component: NameOrTag::Name("echo".into()),
+                method: NameOrTag::Name("txt".into()),
+                id: Some(json!(6)),
+                to: Some(json!(format!("uds://{}", text_sock.display()))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(text_reply.result, Some(json!({"via": "text"})));
+
+        // 3. Binary --in/--out forwarding over quic://
+        let fwd_conn = mesh::seqpacket::UnixSeqpacket::connect(&gw_sock)
+            .await
+            .unwrap();
+        fwd_conn
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Name("bin".into()),
+                    method: NameOrTag::Name("rev".into()),
+                    id: Some(json!(7)),
+                    to: Some(json!(format!("quic://{bin_addr}"))),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        fwd_conn.send_body_packets(b"abcdef").await.unwrap();
+        fwd_conn.shutdown_write().unwrap();
+        let (fwd_hdr, _) = fwd_conn.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(fwd_hdr.result, Some(json!({"len": 6})));
+        let mut fwd_body = Vec::new();
+        while let Some(pkt) = fwd_conn.recv_packet().await.unwrap() {
+            fwd_body.extend_from_slice(&pkt.bytes);
+        }
+        assert_eq!(fwd_body, b"fedcba");
+
+        // 4. *subscribe forwarding over quic:// yields multiple FVal4 packets
+        let sub_conn = mesh::seqpacket::UnixSeqpacket::connect(&gw_sock)
+            .await
+            .unwrap();
+        sub_conn
+            .send_fval_record(
+                &TaggedRecord {
+                    component: NameOrTag::Name("trace".into()),
+                    method: NameOrTag::Name("subscribe".into()),
+                    id: Some(json!(8)),
+                    to: Some(json!(format!("quic://{bin_addr}"))),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        sub_conn.shutdown_write().unwrap();
+        let mut seqs = Vec::new();
+        while let Some((rec, _)) = sub_conn.recv_fval_record().await.unwrap() {
+            seqs.push(rec.result.unwrap()["seq"].as_u64().unwrap());
+        }
+        assert_eq!(seqs, vec![1, 2]);
+
+        // 5. Reject plain JSONL text directly on serve_gateway_seqpacket
+        let bad_sock = dir.path().join("bad.sock.fval");
+        let bad_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&bad_sock).unwrap();
+        let bad_handler = GatewayHandler::new(node).with_ingress(Ingress::Uds, true);
+        let bad_server = tokio::spawn(async move {
+            let c = bad_listener.accept().await.unwrap();
+            serve_gateway_seqpacket(bad_handler, c).await
+        });
+        let bad_conn = mesh::seqpacket::UnixSeqpacket::connect(&bad_sock)
+            .await
+            .unwrap();
+        bad_conn
+            .send_packet(br#"{"jsonrpc":"2.0","id":9,"method":"mesh.tools"}"#, &[])
+            .await
+            .unwrap();
+        drop(bad_conn);
+        assert!(bad_server.await.unwrap().is_err());
+
+        gw_task.abort();
+        quic_task.abort();
+        bin_task.abort();
+        seq_peer_task.await.unwrap();
+        jsonrpc_task.await.unwrap();
+        text_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_node_mux_stream_accepts_line_formats_and_translates_egress() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let peers_dir = dir.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).unwrap();
+        let json_path = dir.path().join("target.json.sock");
+        std::fs::write(
+            peers_dir.join("jpeer.toml"),
+            format!(
+                "name = \"jpeer\"\nencoding = \"json-rpc\"\n\n[endpoints]\nuds = \"{}\"\n",
+                json_path.display()
+            ),
+        )
+        .unwrap();
+        let node = MeshNode::new(
+            Some(dir.path().join("node")),
+            Some(crate::MeshNodeConfig {
+                peer_dirs: vec![peers_dir],
+                ..Default::default()
+            }),
+        );
+
+        // Egress targets: seqpacket://, JsonRpc peer, and .text peer.
+        let seq_path = dir.path().join("target.sock.fval");
+        let seq_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&seq_path).unwrap();
+        let seq_task = tokio::spawn(async move {
+            let conn = seq_listener.accept().await.unwrap();
+            let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+            conn.send_fval_record(
+                &response_ok(req.id.unwrap(), json!({"egress": "fval4"})),
+                &[],
+            )
+            .await
+            .unwrap();
+        });
+
+        let json_listener = tokio::net::UnixListener::bind(&json_path).unwrap();
+        let json_task = tokio::spawn(async move {
+            let (stream, _) = json_listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut line = String::new();
+            tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            w.write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"egress\":\"jsonrpc\"}}}}\n",
+                    req["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let text_path = dir.path().join("target.text");
+        let text_listener = tokio::net::UnixListener::bind(&text_path).unwrap();
+        let text_task = tokio::spawn(async move {
+            let (stream, _) = text_listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut line = String::new();
+            tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap();
+            w.write_all(b"response egress=text\n").await.unwrap();
+        });
+
+        let handler = Arc::new(GatewayHandler::new(node.clone()).with_ingress(Ingress::Quic, false));
+
+        // 1. JSON-RPC ingress -> FVal4 seqpacket:// egress
+        let (mut client, server) = tokio::io::duplex(4096);
+        let t = tokio::spawn(serve_node_mux_stream(node.clone(), handler.clone(), server));
+        client
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"svc.ping\",\"to\":\"seqpacket://{}\",\"params\":{{}}}}\n",
+                    seq_path.display()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["result"], json!({"egress": "fval4"}));
+        client.shutdown().await.unwrap();
+        t.await.unwrap().unwrap();
+
+        // 2. JSONL ingress -> JsonRpc egress
+        let (mut client, server) = tokio::io::duplex(4096);
+        let t = tokio::spawn(serve_node_mux_stream(node.clone(), handler.clone(), server));
+        client
+            .write_all(b"{\"id\":2,\"method\":\"svc.ping\",\"to\":\"jpeer\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["result"], json!({"egress": "jsonrpc"}));
+        client.shutdown().await.unwrap();
+        t.await.unwrap().unwrap();
+
+        // 3. Structured text ingress -> .text egress
+        let (mut client, server) = tokio::io::duplex(4096);
+        let t = tokio::spawn(serve_node_mux_stream(node, handler, server));
+        client
+            .write_all(
+                format!("svc.ping id=3 to=uds://{}\n", text_path.display()).as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("response "), "{line}");
+        assert!(line.contains("egress=text"), "{line}");
+        client.shutdown().await.unwrap();
+        t.await.unwrap().unwrap();
+
+        seq_task.await.unwrap();
+        json_task.await.unwrap();
+        text_task.await.unwrap();
     }
 }

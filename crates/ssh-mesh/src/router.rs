@@ -870,22 +870,24 @@ impl ResolvedTarget {
             }
             Self::Handler(handler, request) => handler.handle(request, stream).await,
             Self::Component(handler, caller) => {
-                mesh::wire::serve_cbor_session(
+                mesh::wire::serve_tagged_session(
                     &mut stream,
                     &DynHandler {
                         inner: handler,
                         peer: caller_peer_identity(&caller),
                     },
+                    None,
                 )
                 .await
             }
             Self::Seqpacket(path, caller) => {
-                mesh::wire::serve_cbor_session(
+                mesh::wire::serve_tagged_session(
                     &mut stream,
                     &SeqpacketForwardHandler {
                         path,
                         peer: caller_peer_identity(&caller),
                     },
+                    None,
                 )
                 .await
             }
@@ -983,21 +985,36 @@ impl Locator for ConventionLocator {
         let mut cbor = path.clone().into_os_string();
         cbor.push(".fval");
         let cbor = PathBuf::from(cbor);
-        // Prefer the stream socket while route_stream cannot bridge
-        // seqpacket record by record.
-        if path.exists() {
-            return Ok(Some(Endpoint::UdsStream(path)));
-        }
-        if cbor.exists() {
+        let is_socket = |p: &std::path::Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())
+            }
+            #[cfg(not(unix))]
+            {
+                p.exists()
+            }
+        };
+        if is_socket(&cbor) {
             return Ok(Some(Endpoint::Seqpacket(cbor)));
+        }
+        if is_socket(&path) {
+            return Ok(Some(Endpoint::UdsStream(path)));
         }
         let is_fval = |p: &std::path::Path| p.extension().and_then(|e| e.to_str()) == Some("fval");
         let candidates = mesh::paths::service_socket_candidates(&to.component);
-        if let Some(cand) = candidates.iter().find(|cand| !is_fval(cand) && cand.exists()) {
-            return Ok(Some(Endpoint::UdsStream(cand.clone())));
-        }
-        if let Some(cand) = candidates.iter().find(|cand| is_fval(cand) && cand.exists()) {
+        if let Some(cand) = candidates
+            .iter()
+            .find(|cand| is_fval(cand) && is_socket(cand))
+        {
             return Ok(Some(Endpoint::Seqpacket(cand.clone())));
+        }
+        if let Some(cand) = candidates
+            .iter()
+            .find(|cand| !is_fval(cand) && is_socket(cand))
+        {
+            return Ok(Some(Endpoint::UdsStream(cand.clone())));
         }
         Ok(None)
     }
@@ -1832,5 +1849,131 @@ mod tests {
         assert_eq!(&buf, b"ping");
         drop(peer);
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_stream_accepts_line_and_cbor_and_forwards_to_seqpacket() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fval_path = dir.path().join("svc.sock.fval");
+        let listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&fval_path).unwrap();
+        let seq_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let conn = listener.accept().await.unwrap();
+                let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+                let reply = mesh::wire::response_ok(
+                    req.id.unwrap(),
+                    serde_json::json!({"method": req.method.text()}),
+                );
+                conn.send_fval_record(&reply, &[]).await.unwrap();
+            }
+        });
+
+        let services = MeshServiceRegistry::default();
+        services.register(
+            "svc",
+            crate::mesh_rest::MeshService {
+                backend: MeshServiceBackend::UdsSeqpacket(fval_path),
+                encoding: crate::mesh_rest::MeshServiceEncoding::TaggedCbor,
+                component: "svc".to_owned(),
+            },
+        );
+        let r = Arc::new(router_with(services, Arc::new(NoClient)));
+        route(
+            &r,
+            RouteTarget::Local {
+                vhost: None,
+                component: Some("svc".to_owned()),
+            },
+            RoutePolicy::default(),
+        );
+
+        // JSON-RPC 2.0
+        let (s, mut peer) = duplex();
+        let rt = r.clone();
+        let task = tokio::spawn(async move {
+            rt.route_stream(req("127.0.0.1:8080", caller(None, true)), s)
+                .await
+        });
+        peer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"svc.ping\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["jsonrpc"], "2.0");
+        assert_eq!(val["result"]["method"], "ping");
+        drop(peer);
+        task.await.unwrap().unwrap();
+
+        // JSONL
+        let (s, mut peer) = duplex();
+        let rt = r.clone();
+        let task = tokio::spawn(async move {
+            rt.route_stream(req("127.0.0.1:8080", caller(None, true)), s)
+                .await
+        });
+        peer.write_all(b"{\"id\":2,\"method\":\"svc.jsonl\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["id"], 2);
+        assert_eq!(val["result"]["method"], "jsonl");
+        drop(peer);
+        task.await.unwrap().unwrap();
+
+        // Structured text
+        let (s, mut peer) = duplex();
+        let rt = r.clone();
+        let task = tokio::spawn(async move {
+            rt.route_stream(req("127.0.0.1:8080", caller(None, true)), s)
+                .await
+        });
+        peer.write_all(b"svc.txt id=3\n").await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        assert!(line.starts_with("response "), "{line}");
+        assert!(line.contains("method=txt"), "{line}");
+        drop(peer);
+        task.await.unwrap().unwrap();
+
+        // FVal2/CBOR
+        let (s, mut peer) = duplex();
+        let rt = r.clone();
+        let task = tokio::spawn(async move {
+            rt.route_stream(req("127.0.0.1:8080", caller(None, true)), s)
+                .await
+        });
+        let cbor_req = TaggedRecord {
+            component: NameOrTag::Name("svc".into()),
+            method: NameOrTag::Name("cbor".into()),
+            id: Some(serde_json::json!(4)),
+            ..Default::default()
+        };
+        mesh::wire::write_cbor_record(&mut peer, &cbor_req)
+            .await
+            .unwrap();
+        let cbor_reply = mesh::wire::read_cbor_record(&mut peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cbor_reply.id, Some(serde_json::json!(4)));
+        assert_eq!(cbor_reply.result, Some(serde_json::json!({"method": "cbor"})));
+        drop(peer);
+        task.await.unwrap().unwrap();
+
+        seq_task.await.unwrap();
     }
 }

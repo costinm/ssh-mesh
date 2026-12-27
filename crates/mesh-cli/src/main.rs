@@ -14,8 +14,8 @@ use clap::Parser;
 use mesh::catalog::service_catalog_resolver;
 use mesh::mux_client::MuxClient;
 use mesh::rpc::{
-    RpcEncoding, RpcEndpoint, RpcRegistry, RpcTransport, call_seqpacket_record,
-    catalog_components_for_target, json_rpc_request, resolve_catalog_for_target,
+    RpcEncoding, RpcEndpoint, RpcRegistry, RpcTransport, catalog_components_for_target,
+    json_rpc_request, resolve_catalog_for_target,
 };
 use mesh::tagged::{TaggedCatalog, TaggedRecord, record_from_argv, to_json};
 use mesh::wire::{read_cbor_header_bytes, read_cbor_record, write_cbor_stream_frame};
@@ -613,6 +613,118 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn rpc_seqpacket_with_options(
+    socket: mesh::seqpacket::UnixSeqpacket,
+    record: TaggedRecord,
+    catalog: Option<&TaggedCatalog>,
+    force_stream: bool,
+    input_body: &[u8],
+    output_path: Option<&Path>,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let wire_record = catalog
+        .map(|cat| cat.prepare_cbor_record(&record))
+        .unwrap_or_else(|| record.clone());
+    socket.send_fval_record(&wire_record, &[]).await?;
+    if !input_body.is_empty() {
+        socket.send_body_packets(input_body).await?;
+    }
+    let is_subscribe = force_stream
+        || record.method.text().ends_with("subscribe")
+        || record.component.text().ends_with("subscribe");
+    if !input_body.is_empty() || output_path.is_some() || is_subscribe {
+        socket.shutdown_write()?;
+    }
+
+    if is_subscribe {
+        while let Some(pkt) = socket.recv_packet().await? {
+            anyhow::ensure!(
+                pkt.fds.is_empty(),
+                "unexpected file descriptors in FVal4 stream reply"
+            );
+            let response = mesh::cbor::decode_flat_record(&pkt.bytes)
+                .or_else(|_| mesh::cbor::decode_record(&pkt.bytes))
+                .context("decode FVal4 seqpacket stream reply")?;
+            let envelope = record_json(&record, &response, catalog);
+            emit_rpc_envelope(&envelope, output_format)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(out_path) = output_path {
+        let Some((response, fds)) = socket.recv_fval_record().await? else {
+            anyhow::bail!("empty FVal4 seqpacket response");
+        };
+        anyhow::ensure!(
+            fds.is_empty(),
+            "unexpected file descriptors in FVal4 seqpacket reply"
+        );
+        let envelope = record_json(&record, &response, catalog);
+        let write_to_stderr = out_path == Path::new("-");
+        emit_rpc_envelope_to(&envelope, output_format, write_to_stderr)?;
+        if write_to_stderr {
+            let mut stdout = tokio::io::stdout();
+            while let Some(pkt) = socket.recv_packet().await? {
+                anyhow::ensure!(
+                    pkt.fds.is_empty(),
+                    "unexpected file descriptors in FVal4 body packet"
+                );
+                stdout.write_all(&pkt.bytes).await?;
+            }
+            stdout.flush().await?;
+        } else {
+            let mut file = tokio::fs::File::create(out_path)
+                .await
+                .with_context(|| format!("create stream output {}", out_path.display()))?;
+            while let Some(pkt) = socket.recv_packet().await? {
+                anyhow::ensure!(
+                    pkt.fds.is_empty(),
+                    "unexpected file descriptors in FVal4 body packet"
+                );
+                file.write_all(&pkt.bytes).await?;
+            }
+            file.flush().await?;
+        }
+        return Ok(());
+    }
+
+    let Some((response, fds)) = socket.recv_fval_record().await? else {
+        anyhow::bail!("FVal4 seqpacket endpoint closed without a response");
+    };
+    anyhow::ensure!(
+        fds.is_empty(),
+        "unexpected file descriptors in FVal4 seqpacket reply"
+    );
+    let envelope = record_json(&record, &response, catalog);
+    emit_rpc_envelope(&envelope, output_format)?;
+    Ok(())
+}
+
+async fn run_seqpacket_rpc(
+    cli: &Cli,
+    socket: mesh::seqpacket::UnixSeqpacket,
+    record: TaggedRecord,
+    catalog: Option<&TaggedCatalog>,
+    input_body: &[u8],
+) -> Result<()> {
+    timeout(
+        Duration::from_secs(cli.timeout_sec),
+        rpc_seqpacket_with_options(
+            socket,
+            record,
+            catalog,
+            cli.stream,
+            input_body,
+            cli.output_path.as_deref(),
+            cli.format,
+        ),
+    )
+    .await
+    .context("mesh RPC timed out")??;
+    Ok(())
+}
+
 async fn run_stream_rpc<S>(
     cli: &Cli,
     stream: S,
@@ -697,24 +809,10 @@ async fn rpc_destination(
             .context("mesh HTTP RPC timed out")??;
         }
         RpcTransport::UdsSeqpacket(path) => {
-            if !input_body.is_empty() || cli.output_path.is_some() || cli.stream {
-                anyhow::bail!(
-                    "--in, --out, and --stream are unsupported on SOCK_SEQPACKET endpoints"
-                );
-            }
-            let wire_record = catalog
-                .as_deref()
-                .map(|cat| cat.prepare_cbor_record(&record))
-                .unwrap_or_else(|| record.clone());
-            let response = timeout(
-                Duration::from_secs(cli.timeout_sec),
-                call_seqpacket_record(path, &wire_record),
-            )
-            .await
-            .context("mesh RPC timed out")??
-            .context("tagged-CBOR endpoint closed without a response")?;
-            let envelope = record_json(&record, &response, catalog.as_deref());
-            emit_rpc_envelope(&envelope, cli.format)?;
+            let socket = mesh::seqpacket::UnixSeqpacket::connect(path)
+                .await
+                .with_context(|| format!("connect seqpacket endpoint {}", path.display()))?;
+            run_seqpacket_rpc(cli, socket, record, catalog.as_deref(), &input_body).await?;
         }
         RpcTransport::UdsStream(path) => {
             let stream = tokio::net::UnixStream::connect(path)
@@ -761,6 +859,11 @@ async fn rpc_destination(
                 .link(scheme)
                 .with_context(|| format!("no RPC transport registered for scheme {scheme:?}"))?;
             link.prepare_request(target, &mut record);
+            #[cfg(unix)]
+            if let Some(socket) = link.open_seqpacket(target).await? {
+                run_seqpacket_rpc(cli, socket, record, catalog.as_deref(), &input_body).await?;
+                return Ok(());
+            }
             if let Some(stream) = link.open_stream(target).await? {
                 run_stream_rpc(
                     cli,
@@ -1730,6 +1833,105 @@ mod tests {
         assert!(!out_file.exists());
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn seqpacket_rpc_supports_in_out_and_stream_flags() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. --in + --out raw binary body round-trip over SOCK_SEQPACKET
+        let io_sock = dir.path().join("io.sock.fval");
+        let io_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&io_sock).unwrap();
+        let io_server = tokio::spawn(async move {
+            let conn = io_listener.accept().await.unwrap();
+            let (req, fds) = conn.recv_fval_record().await.unwrap().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(req.component.text(), "files");
+            assert_eq!(req.method.text(), "write");
+            let mut body = Vec::new();
+            while let Some(pkt) = conn.recv_packet().await.unwrap() {
+                body.extend_from_slice(&pkt.bytes);
+            }
+            assert_eq!(body, b"raw-upload-bytes");
+            let reply = TaggedRecord {
+                id: req.id,
+                result: Some(json!({"bytes": body.len()})),
+                ..Default::default()
+            };
+            conn.send_fval_record(&reply, &[]).await.unwrap();
+            let mut echoed = body;
+            echoed.reverse();
+            conn.send_body_packets(&echoed).await.unwrap();
+            conn.shutdown_write().unwrap();
+        });
+        let out_file = dir.path().join("out.bin");
+        let io_client = mesh::seqpacket::UnixSeqpacket::connect(&io_sock).await.unwrap();
+        let io_req = TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("files".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("write".to_owned()),
+            id: Some(json!(11)),
+            ..Default::default()
+        };
+        rpc_seqpacket_with_options(
+            io_client,
+            io_req,
+            None,
+            false,
+            b"raw-upload-bytes",
+            Some(&out_file),
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        let mut expected = b"raw-upload-bytes".to_vec();
+        expected.reverse();
+        assert_eq!(std::fs::read(&out_file).unwrap(), expected);
+        io_server.await.unwrap();
+
+        // 2. --stream receives multiple FVal4 response packets until EOF
+        let sub_sock = dir.path().join("sub.sock.fval");
+        let sub_listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&sub_sock).unwrap();
+        let sub_server = tokio::spawn(async move {
+            let conn = sub_listener.accept().await.unwrap();
+            let (req, _) = conn.recv_fval_record().await.unwrap().unwrap();
+            for seq in 1..=3 {
+                let event = TaggedRecord {
+                    id: req.id.clone(),
+                    result: Some(json!({"seq": seq})),
+                    ..Default::default()
+                };
+                conn.send_fval_record(&event, &[]).await.unwrap();
+            }
+            conn.shutdown_write().unwrap();
+        });
+        let sub_client = mesh::seqpacket::UnixSeqpacket::connect(&sub_sock).await.unwrap();
+        let sub_req = TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("trace".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("subscribe".to_owned()),
+            id: Some(json!(12)),
+            ..Default::default()
+        };
+        rpc_seqpacket_with_options(
+            sub_client,
+            sub_req,
+            None,
+            true,
+            &[],
+            None,
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        sub_server.await.unwrap();
+    }
+
+    #[test]
+    fn local_gateway_endpoint_selects_seqpacket_for_fval_path() {
+        let registry = build_rpc_registry(None);
+        let fval = Path::new("/run/mesh/ssh-mesh/mesh.sock.fval");
+        let ep = local_gateway_endpoint(&registry, Some(fval), None).unwrap();
+        assert_eq!(ep.transport, RpcTransport::UdsSeqpacket(fval.to_path_buf()));
+        assert_eq!(ep.encoding, RpcEncoding::TaggedCbor);
+    }
 }
 
 fn is_circuit_cid_hex(token: &str) -> bool {
@@ -1812,8 +2014,14 @@ fn local_gateway_endpoint(
     let path = gateway
         .map(Path::to_path_buf)
         .unwrap_or_else(mesh::rpc::resolve_gateway_socket);
+    let is_seqpacket = path.extension().is_some_and(|e| e == "fval")
+        || mesh::paths::seqpacket_is_connectable(&path);
     Ok(RpcEndpoint {
-        transport: RpcTransport::UdsStream(path),
+        transport: if is_seqpacket {
+            RpcTransport::UdsSeqpacket(path)
+        } else {
+            RpcTransport::UdsStream(path)
+        },
         encoding,
     })
 }

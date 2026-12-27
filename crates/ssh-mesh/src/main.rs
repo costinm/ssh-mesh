@@ -1,8 +1,6 @@
-use serde::Deserialize;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(feature = "ws")]
 use ws::WSServer;
@@ -300,7 +298,7 @@ async fn main() -> Result<(), anyhow::Error> {
     )?;
     start_acme_https_listener(&base_dir, &["https"], certificates.clone(), https_app)?;
     start_admin_listener_if_present(auth_admin.apply(app.clone()))?;
-    start_jsonl_listener_if_present(
+    start_seqpacket_listener_if_present(
         ssh_server.clone(),
         app_state.ssh_client_manager.clone(),
         certificates,
@@ -624,161 +622,110 @@ fn start_admin_listener_if_present(app: axum::Router) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn start_jsonl_listener_if_present(
+fn take_named_seqpacket_listener(
+    names: &[&str],
+) -> anyhow::Result<Option<mesh::seqpacket::UnixSeqpacketListener>> {
+    for name in names {
+        if let Some(listener) = mesh::server::take_activated_seqpacket_listener_by_name(name)
+            .map_err(|e| anyhow::anyhow!("activated seqpacket listener '{}' error: {}", name, e))?
+        {
+            return Ok(Some(listener));
+        }
+    }
+    Ok(None)
+}
+
+fn take_named_or_next_seqpacket_listener(
+    names: &[&str],
+    role: &str,
+) -> anyhow::Result<Option<mesh::seqpacket::UnixSeqpacketListener>> {
+    if let Some(listener) = take_named_seqpacket_listener(names)? {
+        return Ok(Some(listener));
+    }
+    if has_activated_listener_names() {
+        return Ok(None);
+    }
+    if let Some(listener) = mesh::server::take_activated_seqpacket_listener()
+        .map_err(|e| anyhow::anyhow!("activated {} listener error: {}", role, e))?
+    {
+        log::warn!("{} using activated seqpacket listener by fd order", role);
+        return Ok(Some(listener));
+    }
+    Ok(None)
+}
+
+fn start_seqpacket_listener_if_present(
     node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> anyhow::Result<()> {
-    if let Some(listener) = take_named_or_next_unix_listener(&["jsonl", "mesh", "rpc"], "JSONL/RPC")?
+    if let Some(listener) =
+        take_named_or_next_seqpacket_listener(&["mesh", "fval", "rpc", "jsonl"], "FVal4/RPC")?
     {
         tokio::spawn(async move {
-            if let Err(e) = run_jsonl_listener(listener, node, manager, certificates).await {
-                log::error!("JSONL/RPC listener failed: {}", e);
+            if let Err(e) = run_seqpacket_listener(listener, node, manager, certificates).await {
+                log::error!("FVal4/RPC seqpacket listener failed: {}", e);
             }
         });
     }
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "method")]
-enum SshMeshJsonlRequest {
-    #[serde(rename = "sshc/connect")]
-    SshcConnect(ssh_mesh::sshc::ConnectRequest),
-    #[serde(rename = "certs/reload")]
-    CertsReload(ssh_mesh::api::SshMeshCertsReloadRequest),
-    #[serde(other)]
-    Unknown,
-}
-
-async fn run_jsonl_listener(
-    listener: tokio::net::UnixListener,
+async fn run_seqpacket_listener(
+    listener: mesh::seqpacket::UnixSeqpacketListener,
     node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = listener.accept().await?;
         let node = node.clone();
         let manager = manager.clone();
         let certificates = certificates.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_jsonl_stream(stream, node, manager, certificates).await {
-                log::debug!("JSONL/RPC connection failed: {}", e);
+            if let Err(e) = handle_seqpacket_connection(stream, node, manager, certificates).await {
+                log::debug!("FVal4/RPC seqpacket connection failed: {}", e);
             }
         });
     }
 }
 
-fn is_jsonl_peer_authorized(peer_uid: u32, current_uid: u32) -> bool {
+fn is_local_peer_authorized(peer_uid: u32, current_uid: u32) -> bool {
     mesh::auth::AuthConfig::is_builtin_uid_authorized(peer_uid, current_uid)
 }
 
-async fn handle_jsonl_stream(
-    mut stream: tokio::net::UnixStream,
+async fn handle_seqpacket_connection(
+    stream: mesh::seqpacket::UnixSeqpacket,
     node: Arc<ssh_mesh::MeshNode>,
     manager: Arc<ssh_mesh::sshc::SshClientManager>,
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
 ) -> anyhow::Result<()> {
-    let peer_uid = match stream.peer_cred() {
-        Ok(cred) => cred.uid(),
+    let (peer_uid, _) = match stream.peer_cred() {
+        Ok(cred) => cred,
         Err(e) => {
-            log::warn!("JSONL/RPC peer credential check failed: {e}");
+            log::warn!("FVal4/RPC peer credential check failed: {e}");
             return Ok(());
         }
     };
     let current_uid = unsafe { libc::getuid() };
-    if !is_jsonl_peer_authorized(peer_uid, current_uid) {
+    if !is_local_peer_authorized(peer_uid, current_uid) {
         log::warn!(
-            "rejected unauthorized JSONL/RPC UDS peer UID {} (daemon UID {})",
+            "rejected unauthorized FVal4/RPC seqpacket peer UID {} (daemon UID {})",
             peer_uid,
             current_uid
         );
         return Ok(());
     }
 
-    let mut first = [0_u8; 1];
-    match stream.read_exact(&mut first).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-        Err(e) => return Err(e.into()),
-    }
-    let prefixed = mesh::wire::PrefixedStream::new(first[0], stream);
-    if mesh::wire::is_wire_record_prefix(first[0]) {
-        return ssh_mesh::gateway::handle_gateway_cbor_stream_as(
-            (*node).clone(),
-            prefixed,
-            Some(mesh::auth::PeerIdentity {
-                id: Some(format!("local-uid:{peer_uid}")),
-                uid: Some(peer_uid),
-                ..Default::default()
-            }),
-        )
-        .await;
-    }
-
-    let registry = mesh::registry::ServiceRegistry::new("ssh-mesh");
-    let (read, mut write) = tokio::io::split(prefixed);
-    let mut reader = tokio::io::BufReader::new(read);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let manager = manager.clone();
-        let (format, response) = mesh::jsonl::dispatch_request::<SshMeshJsonlRequest, _, _>(
-            trimmed,
-            &registry,
-            |request| handle_jsonl_request(manager.clone(), certificates.clone(), request),
-        )
-        .await;
-        if let Some(response) = response {
-            let encoded = mesh::jsonl::format_response(response, &format)?;
-            write.write_all(encoded.as_bytes()).await?;
-            write.write_all(b"\n").await?;
-            write.flush().await?;
-        }
-    }
-    Ok(())
-}
-
-async fn handle_jsonl_request(
-    manager: Arc<ssh_mesh::sshc::SshClientManager>,
-    certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
-    request: SshMeshJsonlRequest,
-) -> mesh::protocol::Response {
-    match request {
-        SshMeshJsonlRequest::SshcConnect(req) => match manager
-            .connect(&req.host, req.port, &req.user, &req.server_key)
-            .await
-        {
-            Ok(id) => mesh::protocol::Response::ok_with_data(serde_json::json!({ "id": id })),
-            Err(e) => mesh::protocol::Response::err(e.to_string()),
-        },
-        SshMeshJsonlRequest::CertsReload(req) => match tokio::task::spawn_blocking(move || {
-            certificates.reload(
-                req.certificates
-                    .map(|paths| paths.into_iter().map(PathBuf::from).collect()),
-            )
-        })
-        .await
-        {
-            Ok(Ok(loaded)) => {
-                mesh::protocol::Response::ok_with_data(serde_json::json!({ "loaded": loaded }))
-            }
-            Ok(Err(e)) => mesh::protocol::Response::err(e.to_string()),
-            Err(e) => mesh::protocol::Response::err(e.to_string()),
-        },
-        SshMeshJsonlRequest::Unknown => {
-            mesh::protocol::Response::err("unknown ssh-mesh JSONL method")
-        }
-    }
+    let handler = ssh_mesh::gateway::GatewayHandler::new((*node).clone())
+        .with_caller(Some(mesh::auth::PeerIdentity {
+            id: Some(format!("local-uid:{peer_uid}")),
+            uid: Some(peer_uid),
+            ..Default::default()
+        }))
+        .with_ingress(ssh_mesh::router::Ingress::Uds, true)
+        .with_admin(manager, certificates);
+    ssh_mesh::gateway::serve_gateway_seqpacket(handler, stream).await
 }
 
 fn start_qmux_listeners_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyhow::Result<()> {
@@ -1187,75 +1134,79 @@ mod tests {
         let ck = rcgen::generate_simple_self_signed(vec!["first.example.org".into()]).unwrap();
         std::fs::write(&path, ck.cert.pem()).unwrap();
         std::fs::write(path.with_extension("key"), ck.signing_key.serialize_pem()).unwrap();
-        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let service = tokio::spawn(handle_jsonl_stream(
-            server,
-            setup.mesh_node.clone(),
-            manager,
-            certs.clone(),
-        ));
-        let request = serde_json::json!({"jsonrpc":"2.0", "id":7,
-            "method":"certs/reload", "params":{"certificates":[path]}});
-        client
-            .write_all(format!("{request}\n").as_bytes())
+
+        let sock_path = dir.path().join("mesh.sock.fval");
+        let listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&sock_path).unwrap();
+        let node = setup.mesh_node.clone();
+        let certs_srv = certs.clone();
+        let service = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            handle_seqpacket_connection(conn, node, manager, certs_srv).await
+        });
+
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&sock_path)
             .await
             .unwrap();
-        let mut client = tokio::io::BufReader::new(client);
-        let mut line = String::new();
-        client.read_line(&mut line).await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], 7);
-        assert_eq!(response["result"]["loaded"], 1, "{response}");
+        // Numeric proto wire ID (4, 2) = ssh-mesh.certs/reload
+        let numeric_req = mesh::tagged::TaggedRecord {
+            component: mesh::tagged::NameOrTag::Tag(4),
+            method: mesh::tagged::NameOrTag::Tag(2),
+            id: Some(serde_json::json!(7)),
+            env: [(
+                mesh::tagged::NameOrTag::Tag(1),
+                serde_json::json!([path.to_string_lossy()]),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        client.send_fval_record(&numeric_req, &[]).await.unwrap();
+        let (reply, fds) = client.recv_fval_record().await.unwrap().unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(reply.id, Some(serde_json::json!(7)));
+        assert_eq!(reply.result, Some(serde_json::json!({"loaded": 1})));
         assert!(!certs.is_empty());
+
+        // Named form ssh-mesh.certs/reload
+        let named_req = mesh::tagged::TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("ssh-mesh".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("certs/reload".to_owned()),
+            id: Some(serde_json::json!(8)),
+            env: [(
+                mesh::tagged::NameOrTag::Name("certificates".to_owned()),
+                serde_json::json!([path.to_string_lossy()]),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        client.send_fval_record(&named_req, &[]).await.unwrap();
+        let (reply, _) = client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(reply.id, Some(serde_json::json!(8)));
+        assert_eq!(reply.result, Some(serde_json::json!({"loaded": 1})));
+
         drop(client);
         service.await.unwrap().unwrap();
     }
 
     #[test]
-    fn jsonl_peer_auth_enforces_builtin_uids() {
-        assert!(is_jsonl_peer_authorized(0, 2000));
-        assert!(is_jsonl_peer_authorized(2000, 2000));
-        assert!(is_jsonl_peer_authorized(mesh::auth::ADMIN_UID, 2000));
-        assert!(!is_jsonl_peer_authorized(1000, 2000));
+    fn local_peer_auth_enforces_builtin_uids() {
+        assert!(is_local_peer_authorized(0, 2000));
+        assert!(is_local_peer_authorized(2000, 2000));
+        assert!(is_local_peer_authorized(mesh::auth::ADMIN_UID, 2000));
+        assert!(!is_local_peer_authorized(1000, 2000));
         if let Some(ssh_uid) = mesh::auth::ssh_mesh_uid() {
-            assert!(is_jsonl_peer_authorized(ssh_uid, 2000));
+            assert!(is_local_peer_authorized(ssh_uid, 2000));
         }
-        assert!(!is_jsonl_peer_authorized(65534, 2000));
-        assert!(!is_jsonl_peer_authorized(12345, 2000));
+        assert!(!is_local_peer_authorized(65534, 2000));
+        assert!(!is_local_peer_authorized(12345, 2000));
     }
 
     #[tokio::test]
-    async fn local_admin_serves_file_backed_mesh_tools_with_live_reload() {
-        struct ResDirGuard(Option<std::ffi::OsString>);
-        impl ResDirGuard {
-            fn set(path: &std::path::Path) -> Self {
-                let prev = std::env::var_os("MESH_RES_DIR");
-                unsafe {
-                    std::env::set_var("MESH_RES_DIR", path);
-                }
-                Self(prev)
-            }
-        }
-        impl Drop for ResDirGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(prev) => std::env::set_var("MESH_RES_DIR", prev),
-                        None => std::env::remove_var("MESH_RES_DIR"),
-                    }
-                }
-            }
-        }
-
+    async fn local_admin_serves_compile_time_mesh_tools() {
         let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
             .await
             .unwrap();
-        let res_dir = tempfile::tempdir().unwrap();
-        let _res_guard = ResDirGuard::set(res_dir.path());
-        let src_tools =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
-        let dst_tools = res_dir.path().join("tools.json");
-        std::fs::copy(&src_tools, &dst_tools).unwrap();
         let manager = Arc::new(ssh_mesh::sshc::SshClientManager::new(
             setup.mesh_node.private_key().clone(),
             vec![],
@@ -1264,65 +1215,43 @@ mod tests {
         ));
         let dir = tempfile::tempdir().unwrap();
         let certs = Arc::new(ssh_mesh::certs::ReloadableCertificates::load(dir.path()));
-        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let service = tokio::spawn(handle_jsonl_stream(
-            server,
-            setup.mesh_node.clone(),
-            manager,
-            certs,
-        ));
-        client
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"mesh.tools\"}\n")
-            .await
-            .unwrap();
-        let mut client = tokio::io::BufReader::new(client);
-        let mut line = String::new();
-        client.read_line(&mut line).await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], 8);
-        let tools = response["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
-            .collect::<Vec<_>>();
-        assert!(tools.contains(&"ssh-mesh.jsonl_call"), "{response}");
-        assert!(tools.contains(&"ssh-mesh.certs/reload"), "{response}");
-        assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{response}");
+        let sock_path = dir.path().join("mesh.sock.fval");
+        let listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&sock_path).unwrap();
+        let node = setup.mesh_node.clone();
+        let service = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            handle_seqpacket_connection(conn, node, manager, certs).await
+        });
 
-        // Overwrite tools.json while the stream stays open and confirm immediate reload.
-        std::fs::write(
-            &dst_tools,
-            serde_json::json!([
-                {"name": "ssh-mesh.certs/reload"},
-                {"name": "ssh-mesh.live-test"}
-            ])
-            .to_string(),
-        )
-        .unwrap();
-        client
-            .get_mut()
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"mesh.tools\"}\n")
+        let client = mesh::seqpacket::UnixSeqpacket::connect(&sock_path)
             .await
             .unwrap();
-        line.clear();
-        client.read_line(&mut line).await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], 9);
-        let updated = response["result"]["tools"]
+        let req = mesh::tagged::TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("mesh".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("tools".to_owned()),
+            id: Some(serde_json::json!(8)),
+            ..Default::default()
+        };
+        client.send_fval_record(&req, &[]).await.unwrap();
+        let (reply, _) = client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(reply.id, Some(serde_json::json!(8)));
+        let result = reply.result.unwrap();
+        let tools = result["tools"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
             .collect::<Vec<_>>();
-        assert!(updated.contains(&"ssh-mesh.live-test"), "{response}");
+        assert!(tools.contains(&"ssh-mesh.jsonl_call"), "{result}");
+        assert!(tools.contains(&"ssh-mesh.certs/reload"), "{result}");
+        assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{result}");
 
         drop(client);
         service.await.unwrap().unwrap();
     }
 
     #[tokio::test]
-    async fn local_uds_accepts_cbor_gateway_forwarding_alongside_jsonl() {
+    async fn local_uds_forwards_cbor_gateway_over_seqpacket() {
         let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
             .await
             .unwrap();
@@ -1349,7 +1278,6 @@ mod tests {
             }
         }
 
-        // Remote QUIC peer to prove handle_jsonl_stream forwards CBOR `to=quic://...` too.
         let peer_listener = quic_link::mux::QuicUdpListener::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -1359,13 +1287,20 @@ mod tests {
             Arc::new(LocalEcho),
         ));
 
-        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        let service = tokio::spawn(handle_jsonl_stream(
-            server,
-            setup.mesh_node.clone(),
-            manager,
-            certs,
-        ));
+        let sock_path = dir.path().join("mesh.sock.fval");
+        let listener = mesh::seqpacket::bind_seqpacket_replacing_stale(&sock_path).unwrap();
+        let node = setup.mesh_node.clone();
+        let mgr1 = manager.clone();
+        let certs1 = certs.clone();
+        let service = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            handle_seqpacket_connection(conn, node.clone(), mgr1, certs1)
+                .await
+                .unwrap();
+            let bad_conn = listener.accept().await.unwrap();
+            assert!(handle_seqpacket_connection(bad_conn, node, manager, certs).await.is_err());
+        });
+
         let req = mesh::tagged::TaggedRecord {
             component: mesh::tagged::NameOrTag::Name("echo".to_owned()),
             method: mesh::tagged::NameOrTag::Name("via-uds".to_owned()),
@@ -1373,21 +1308,29 @@ mod tests {
             to: Some(serde_json::json!(format!("quic://{peer_addr}"))),
             ..Default::default()
         };
-        let reply = mesh::rpc::call_stream(
-            &mut client,
-            &req,
-            None,
-            &mesh::rpc::RpcEncoding::TaggedCbor,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let reply = mesh::rpc::call_seqpacket_record(&sock_path, &req)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             reply.result,
             Some(serde_json::json!({"ok": true, "method": "via-uds"}))
         );
-        drop(client);
-        service.await.unwrap().unwrap();
+
+        // Plaintext JSONL must be rejected on the pure FVal4 seqpacket socket.
+        let bad_client = mesh::seqpacket::UnixSeqpacket::connect(&sock_path)
+            .await
+            .unwrap();
+        bad_client
+            .send_packet(
+                br#"{"jsonrpc":"2.0","id":1,"method":"mesh.tools"}"#,
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(bad_client);
+
+        service.await.unwrap();
         peer_task.abort();
     }
 

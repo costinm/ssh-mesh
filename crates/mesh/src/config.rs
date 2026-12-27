@@ -305,10 +305,10 @@ pub struct ServiceSection {
 
 /// The optional `[Socket]` section of a config file.
 ///
-/// `[[Socket.Listen]]` preserves mixed stream/datagram declaration order.
-/// `ListenStream` and `ListenDatagram` remain shorthand forms. Keep
-/// `crates/mesh-init/examples/all-fields.toml` updated when socket fields
-/// change.
+/// `[[Socket.Listen]]` preserves mixed stream/datagram/seqpacket declaration order.
+/// `ListenStream`, `ListenDatagram`, and `ListenSequentialPacket` remain shorthand
+/// forms. Keep `crates/mesh-init/examples/all-fields.toml` updated when socket
+/// fields change.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SocketSection {
     #[serde(default, rename = "Listen")]
@@ -317,6 +317,12 @@ pub struct SocketSection {
     pub listen_streams: Vec<String>,
     #[serde(default, rename = "ListenDatagram", deserialize_with = "string_or_vec")]
     pub listen_datagrams: Vec<String>,
+    #[serde(
+        default,
+        rename = "ListenSequentialPacket",
+        deserialize_with = "string_or_vec"
+    )]
+    pub listen_sequential_packets: Vec<String>,
     #[serde(default, rename = "Accept")]
     pub accept: bool,
     #[serde(rename = "SocketMode")]
@@ -348,6 +354,7 @@ pub struct SocketListenEntry {
 pub enum SocketListenType {
     Stream,
     Datagram,
+    Seqpacket,
 }
 
 /// The `[resources]` section — maps to cgroup v2 knobs.
@@ -443,6 +450,10 @@ pub struct ActivationConfig {
     /// SOCK_STREAM. Datagram activation with Accept=true is not supported.
     #[serde(default)]
     pub datagram: bool,
+    /// ListenSequentialPacket (`Type = "seqpacket"`). Maps to AF_UNIX
+    /// `SOCK_SEQPACKET`. Only filesystem UDS paths with Accept=false are supported.
+    #[serde(default)]
+    pub seqpacket: bool,
     /// Socket file permissions (octal, e.g. 0o660) for UDS activation.
     /// Ignored for TCP and when receiving FDs from systemd activation.
     pub socket_mode: Option<u32>,
@@ -914,8 +925,10 @@ fn parse_signal(value: Option<&str>) -> Result<i32, ConfigError> {
 fn parse_socket_listen_address(
     address: &str,
     accept: bool,
-    datagram: bool,
+    kind: SocketListenType,
 ) -> Result<ActivationConfig, ConfigError> {
+    let datagram = kind == SocketListenType::Datagram;
+    let seqpacket = kind == SocketListenType::Seqpacket;
     let addr = address.trim();
     if addr.is_empty() {
         return Err(ConfigError::Invalid(
@@ -927,6 +940,11 @@ fn parse_socket_listen_address(
         if datagram {
             return Err(ConfigError::Invalid(format!(
                 "ListenDatagram AF_VSOCK address is not supported: {addr}"
+            )));
+        }
+        if seqpacket {
+            return Err(ConfigError::Invalid(format!(
+                "seqpacket AF_VSOCK address is not supported: {addr}"
             )));
         }
         let Some((cid_str, port_str)) = rest.split_once(':') else {
@@ -949,6 +967,7 @@ fn parse_socket_listen_address(
             vsock_port: Some(vsock_port),
             wait: !accept,
             datagram,
+            seqpacket,
             ..Default::default()
         });
     }
@@ -964,8 +983,15 @@ fn parse_socket_listen_address(
             socket: Some(addr.to_string()),
             wait: !accept,
             datagram,
+            seqpacket,
             ..Default::default()
         });
+    }
+
+    if seqpacket {
+        return Err(ConfigError::Invalid(format!(
+            "seqpacket socket activation requires a filesystem Unix socket path: {addr}"
+        )));
     }
 
     if let Ok(port) = addr.parse::<u16>() {
@@ -1023,6 +1049,7 @@ fn socket_to_activation_configs(
     if socket.listen.is_empty()
         && socket.listen_streams.is_empty()
         && socket.listen_datagrams.is_empty()
+        && socket.listen_sequential_packets.is_empty()
     {
         let paths = crate::paths::AppPaths::for_app(service_name);
         return Ok(vec![ActivationConfig {
@@ -1038,22 +1065,26 @@ fn socket_to_activation_configs(
 
     let mut activations: Vec<(ActivationConfig, Option<String>)> = Vec::new();
     for listen in &socket.listen {
-        let datagram = listen.listen_type == SocketListenType::Datagram;
-        if socket.accept && datagram {
+        if socket.accept && listen.listen_type != SocketListenType::Stream {
+            let kind = match listen.listen_type {
+                SocketListenType::Datagram => "datagram",
+                SocketListenType::Seqpacket => "seqpacket",
+                SocketListenType::Stream => unreachable!(),
+            };
             return Err(ConfigError::Invalid(format!(
-                "Accept=true with datagram listener is not supported: {}",
+                "Accept=true with {kind} listener is not supported: {}",
                 listen.address
             )));
         }
         activations.push((
-            parse_socket_listen_address(&listen.address, socket.accept, datagram)?,
+            parse_socket_listen_address(&listen.address, socket.accept, listen.listen_type)?,
             listen.name.clone(),
         ));
     }
 
     for addr in &socket.listen_streams {
         activations.push((
-            parse_socket_listen_address(addr, socket.accept, false)?,
+            parse_socket_listen_address(addr, socket.accept, SocketListenType::Stream)?,
             None,
         ));
     }
@@ -1069,7 +1100,19 @@ fn socket_to_activation_configs(
             )));
         }
         activations.push((
-            parse_socket_listen_address(addr, socket.accept, true)?,
+            parse_socket_listen_address(addr, socket.accept, SocketListenType::Datagram)?,
+            None,
+        ));
+    }
+
+    for addr in &socket.listen_sequential_packets {
+        if socket.accept {
+            return Err(ConfigError::Invalid(format!(
+                "Accept=true with ListenSequentialPacket is not supported: {addr}"
+            )));
+        }
+        activations.push((
+            parse_socket_listen_address(addr, socket.accept, SocketListenType::Seqpacket)?,
             None,
         ));
     }
@@ -1867,6 +1910,54 @@ BindReadOnlyPaths = ["/etc/passwd:/etc/passwd"]
         ] {
             let text = format!("[Service]\nExecStart = \"/bin/true\"\n{bad}");
             assert!(parse_service(&text, Some("bind-bad")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_seqpacket_socket_listen_and_shorthand() {
+        let cfg = parse_service(
+            r#"
+[Service]
+ExecStart = "/bin/true"
+
+[Socket]
+Accept = false
+ListenSequentialPacket = "/run/mesh/demo/alt.sock.fval"
+
+[[Socket.Listen]]
+Type = "seqpacket"
+Address = "/run/mesh/demo/mesh.sock.fval"
+Name = "mesh"
+"#,
+            Some("demo"),
+        )
+        .unwrap();
+        assert_eq!(cfg.activation.len(), 2);
+        assert_eq!(
+            cfg.activation[0].socket.as_deref(),
+            Some("/run/mesh/demo/mesh.sock.fval")
+        );
+        assert!(cfg.activation[0].seqpacket);
+        assert!(!cfg.activation[0].datagram);
+        assert!(cfg.activation[0].wait);
+        assert_eq!(cfg.activation[0].fd_name.as_deref(), Some("mesh"));
+        assert_eq!(
+            cfg.activation[1].socket.as_deref(),
+            Some("/run/mesh/demo/alt.sock.fval")
+        );
+        assert!(cfg.activation[1].seqpacket);
+        assert!(!cfg.activation[1].datagram);
+
+        for bad in [
+            "[Socket]\nAccept = true\n[[Socket.Listen]]\nType = \"seqpacket\"\nAddress = \"/run/mesh/demo/a.fval\"",
+            "[Socket]\nAccept = true\nListenSequentialPacket = \"/run/mesh/demo/a.fval\"",
+            "[Socket]\n[[Socket.Listen]]\nType = \"seqpacket\"\nAddress = \"127.0.0.1:9000\"",
+            "[Socket]\n[[Socket.Listen]]\nType = \"seqpacket\"\nAddress = \"9000\"",
+            "[Socket]\n[[Socket.Listen]]\nType = \"seqpacket\"\nAddress = \"[::1]:9000\"",
+            "[Socket]\n[[Socket.Listen]]\nType = \"seqpacket\"\nAddress = \"vsock:2:9000\"",
+        ] {
+            let text = format!("[Service]\nExecStart = \"/bin/true\"\n\n{bad}\n");
+            assert!(parse_service(&text, Some("demo")).is_err(), "{bad}");
         }
     }
 }

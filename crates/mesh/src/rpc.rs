@@ -134,6 +134,15 @@ pub trait RpcLink: Send + Sync {
         Ok(None)
     }
 
+    /// Open a `SOCK_SEQPACKET` connection when this link speaks FVal4 over seqpacket.
+    #[cfg(unix)]
+    async fn open_seqpacket(
+        &self,
+        _target: &str,
+    ) -> Result<Option<crate::seqpacket::UnixSeqpacket>> {
+        Ok(None)
+    }
+
     /// Mutate an outgoing request envelope before opening/sending over this link
     /// (for example, gateway-forwarding links populate `record.to`).
     fn prepare_request(&self, _target: &str, _record: &mut TaggedRecord) {}
@@ -693,6 +702,10 @@ impl GatewayUdsLink {
     }
 }
 
+fn is_seqpacket_socket_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "fval") || crate::paths::seqpacket_is_connectable(path)
+}
+
 #[async_trait::async_trait]
 impl RpcLink for GatewayUdsLink {
     fn default_encoding(&self) -> RpcEncoding {
@@ -723,6 +736,38 @@ impl RpcLink for GatewayUdsLink {
         }
     }
 
+    #[cfg(unix)]
+    async fn open_seqpacket(
+        &self,
+        target: &str,
+    ) -> Result<Option<crate::seqpacket::UnixSeqpacket>> {
+        if !self.streaming {
+            return Ok(None);
+        }
+        let sock_path = self.socket_path();
+        if !is_seqpacket_socket_path(&sock_path) {
+            return Ok(None);
+        }
+        let socket = crate::seqpacket::UnixSeqpacket::connect(&sock_path)
+            .await
+            .with_context(|| {
+                if self.preserve_raw_target {
+                    format!(
+                        "connect ssh-mesh gateway seqpacket {} for {target}",
+                        sock_path.display()
+                    )
+                } else {
+                    format!(
+                        "connect ssh-mesh gateway seqpacket {} for {}://{}",
+                        sock_path.display(),
+                        self.scheme,
+                        target
+                    )
+                }
+            })?;
+        Ok(Some(socket))
+    }
+
     async fn open_stream(&self, target: &str) -> Result<Option<Box<dyn MeshStream>>> {
         if !self.streaming {
             return Ok(None);
@@ -730,6 +775,9 @@ impl RpcLink for GatewayUdsLink {
         #[cfg(unix)]
         {
             let sock_path = self.socket_path();
+            if is_seqpacket_socket_path(&sock_path) {
+                return Ok(None);
+            }
             let stream = tokio::net::UnixStream::connect(&sock_path)
                 .await
                 .with_context(|| {
@@ -770,6 +818,22 @@ impl RpcLink for GatewayUdsLink {
         #[cfg(unix)]
         {
             let sock_path = self.socket_path();
+            if is_seqpacket_socket_path(&sock_path) {
+                let wire_record = catalog
+                    .map(|cat| cat.prepare_cbor_record(&forwarded))
+                    .unwrap_or_else(|| forwarded.clone());
+                return tokio::time::timeout(
+                    timeout,
+                    call_seqpacket_record(&sock_path, &wire_record),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "gateway seqpacket call to {}://{} timed out",
+                        self.scheme, target
+                    )
+                })?;
+            }
             let stream = tokio::net::UnixStream::connect(&sock_path)
                 .await
                 .with_context(|| {

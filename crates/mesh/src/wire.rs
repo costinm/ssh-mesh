@@ -816,6 +816,41 @@ where
     Ok(())
 }
 
+/// Serve a tagged session that auto-detects FVal2/CBOR wire records vs line-based
+/// JSON-RPC / JSONL / structured-text records by peeking the first byte.
+pub async fn serve_tagged_session<S, H>(
+    stream: &mut S,
+    handler: &H,
+    catalog: Option<&TaggedCatalog>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: TaggedRecordHandler,
+{
+    let mut first = [0_u8; 1];
+    match stream.read_exact(&mut first).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let mut prefixed = PrefixedStream::new(first[0], stream);
+    if is_wire_record_prefix(first[0]) {
+        return serve_cbor_session(&mut prefixed, handler).await;
+    }
+    #[cfg(feature = "jsonl")]
+    {
+        serve_line_session(&mut prefixed, handler, catalog).await
+    }
+    #[cfg(not(feature = "jsonl"))]
+    {
+        let _ = catalog;
+        bail!(
+            "invalid wire stream prefix byte 0x{:02x} (line codecs require mesh/jsonl feature)",
+            first[0]
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
@@ -853,6 +888,74 @@ mod tests {
         assert_eq!(response.result, Some(json!({"echo": true})));
         client.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_tagged_session_handles_cbor_jsonrpc_jsonl_and_text() {
+        // 1. CBOR wire record
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let server_task =
+            tokio::spawn(async move { serve_tagged_session(&mut server, &Echo, None).await });
+        let req = TaggedRecord {
+            component: NameOrTag::Name("echo".into()),
+            method: NameOrTag::Name("ping".into()),
+            id: Some(json!(1)),
+            ..Default::default()
+        };
+        write_cbor_record(&mut client, &req).await.unwrap();
+        let reply = read_cbor_record(&mut client).await.unwrap().unwrap();
+        assert_eq!(reply.id, Some(json!(1)));
+        assert_eq!(reply.result, Some(json!({"echo": true})));
+        client.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        #[cfg(feature = "jsonl")]
+        {
+            // 2. JSON-RPC 2.0
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let server_task =
+                tokio::spawn(async move { serve_tagged_session(&mut server, &Echo, None).await });
+            client
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"echo.ping\",\"params\":{}}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+            let val: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(val["jsonrpc"], "2.0");
+            assert_eq!(val["id"], 2);
+            assert_eq!(val["result"], json!({"echo": true}));
+            client.shutdown().await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            // 3. JSONL
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let server_task =
+                tokio::spawn(async move { serve_tagged_session(&mut server, &Echo, None).await });
+            client
+                .write_all(b"{\"id\":3,\"method\":\"echo.ping\"}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+            let val: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(val["id"], 3);
+            assert_eq!(val["result"], json!({"echo": true}));
+            client.shutdown().await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            // 4. Structured text
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let server_task =
+                tokio::spawn(async move { serve_tagged_session(&mut server, &Echo, None).await });
+            client.write_all(b"echo.ping id=4\n").await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut client).read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("response "), "{line}");
+            assert!(line.contains("echo=true"), "{line}");
+            client.shutdown().await.unwrap();
+            server_task.await.unwrap().unwrap();
+        }
     }
 
     struct MustNotExecuteDirected {

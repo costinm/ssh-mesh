@@ -2032,6 +2032,14 @@ mod tests {
                 .unwrap(),
             "ssh-mesh"
         );
+        let mesh_act = config
+            .activation
+            .iter()
+            .find(|a| a.socket.as_deref() == Some("/run/mesh/ssh-mesh/mesh.sock.fval"))
+            .expect("ssh-mesh default should activate FVal4 seqpacket socket");
+        assert!(mesh_act.seqpacket);
+        assert!(!mesh_act.datagram);
+        assert_eq!(mesh_act.fd_name.as_deref(), Some("mesh"));
     }
 
     #[test]

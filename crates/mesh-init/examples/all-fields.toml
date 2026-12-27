@@ -376,6 +376,20 @@ Address = "/tmp/mesh-init-all-fields/events.sock"
 # Per-fd name exported through LISTEN_FDNAMES for Accept=false activation.
 Name = "uds-events"
 
+[[Socket.Listen]]
+# Applies to: this socket activation listener.
+# seqpacket maps to AF_UNIX SOCK_SEQPACKET sockets. Only filesystem UDS paths
+# with Accept=false are supported.
+Type = "seqpacket"
+
+# Applies to: this socket activation listener.
+# Unix SOCK_SEQPACKET socket path.
+Address = "/tmp/mesh-init-all-fields/control.sock.fval"
+
+# Applies to: this socket activation listener.
+# Per-fd name exported through LISTEN_FDNAMES for Accept=false activation.
+Name = "control"
+
 [Resources]
 # Applies to: service cgroup v2 memory.low.
 # Memory protected from reclamation when possible.

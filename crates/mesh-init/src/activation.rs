@@ -378,6 +378,7 @@ pub(crate) fn has_pending_connection(fd: i32) -> bool {
 enum SocketKind {
     Stream,
     Datagram,
+    Seqpacket,
 }
 
 /// Identity of a systemd socket activation file descriptor.
@@ -479,7 +480,7 @@ pub fn collect_systemd_fds() {
 fn identify_fd(fd: &OwnedFd) -> FdIdentity {
     let raw_fd = fd.as_raw_fd();
 
-    // Determine socket type (SOCK_STREAM vs SOCK_DGRAM)
+    // Determine socket type (SOCK_STREAM, SOCK_DGRAM, or SOCK_SEQPACKET)
     let sock_kind = get_sock_type(raw_fd);
 
     // Try UDS first
@@ -543,7 +544,7 @@ fn identify_fd(fd: &OwnedFd) -> FdIdentity {
     FdIdentity::Unknown
 }
 
-/// Determine the socket type (SOCK_STREAM or SOCK_DGRAM) via `getsockopt(SO_TYPE)`.
+/// Determine the socket type (`SOCK_STREAM`, `SOCK_DGRAM`, or `SOCK_SEQPACKET`) via `getsockopt(SO_TYPE)`.
 fn get_sock_type(raw_fd: i32) -> SocketKind {
     let mut sock_type: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
@@ -558,6 +559,8 @@ fn get_sock_type(raw_fd: i32) -> SocketKind {
     };
     if ret == 0 && sock_type == libc::SOCK_DGRAM {
         SocketKind::Datagram
+    } else if ret == 0 && sock_type == libc::SOCK_SEQPACKET {
+        SocketKind::Seqpacket
     } else {
         SocketKind::Stream
     }
@@ -582,12 +585,7 @@ fn take_systemd_tcp_fd(port: u16, datagram: bool) -> Option<ActivationListenFd> 
 }
 
 /// Try to take a matching systemd-provided UDS listener FD by path and kind.
-fn take_systemd_uds_fd(path: &str, datagram: bool) -> Option<ActivationListenFd> {
-    let kind = if datagram {
-        SocketKind::Datagram
-    } else {
-        SocketKind::Stream
-    };
+fn take_systemd_uds_fd(path: &str, kind: SocketKind) -> Option<ActivationListenFd> {
     let pool = SYSTEMD_FDS.get()?;
     let mut pool = pool.lock();
     let idx = pool.iter().position(|(_, identity, _)| {
@@ -968,6 +966,7 @@ fn same_socket(a: &ActivationConfig, b: &ActivationConfig) -> bool {
         && a.vsock_port == b.vsock_port
         && a.vsock_cid == b.vsock_cid
         && a.datagram == b.datagram
+        && a.seqpacket == b.seqpacket
         && bind(a) == bind(b)
 }
 
@@ -1217,6 +1216,12 @@ fn bind_activation_listener(
     service: &str,
 ) -> std::io::Result<(OwnedFd, Option<String>)> {
     if let Some(port) = act.port {
+        if act.seqpacket {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seqpacket activation is only supported for AF_UNIX sockets",
+            ));
+        }
         if let Some(fd) = take_systemd_tcp_fd(port, act.datagram) {
             return Ok((fd.fd, fd.name));
         }
@@ -1228,18 +1233,33 @@ fn bind_activation_listener(
         return bind_inet_socket(bind, port, act.datagram).map(|fd| (fd, act.fd_name.clone()));
     }
     if let Some(path) = &act.socket {
-        if let Some(fd) = take_systemd_uds_fd(path, act.datagram) {
+        let kind = if act.seqpacket {
+            SocketKind::Seqpacket
+        } else if act.datagram {
+            SocketKind::Datagram
+        } else {
+            SocketKind::Stream
+        };
+        if let Some(fd) = take_systemd_uds_fd(path, kind) {
             return Ok((fd.fd, fd.name));
         }
         if let Some(parent) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let _ = std::fs::remove_file(path);
-        let fd = bind_unix_socket(path, act.datagram)?;
+        if kind != SocketKind::Seqpacket {
+            let _ = std::fs::remove_file(path);
+        }
+        let fd = bind_unix_socket(path, kind)?;
         apply_uds_permissions(path, act, service);
         return Ok((fd, act.fd_name.clone()));
     }
     if let Some(port) = act.vsock_port {
+        if act.seqpacket {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seqpacket activation is only supported for AF_UNIX sockets",
+            ));
+        }
         if !act.datagram {
             return bind_vsock_listener(act.vsock_cid.unwrap_or(VMADDR_CID_ANY), port)
                 .map(|fd| (fd, act.fd_name.clone()));
@@ -1530,16 +1550,23 @@ fn apply_uds_permissions(path: &str, act: &ActivationConfig, service: &str) {
     }
 }
 
-fn bind_unix_socket(path: &str, datagram: bool) -> std::io::Result<OwnedFd> {
-    if datagram {
-        let socket = std::os::unix::net::UnixDatagram::bind(path)?;
-        socket.set_nonblocking(true)?;
-        return Ok(socket.into());
+fn bind_unix_socket(path: &str, kind: SocketKind) -> std::io::Result<OwnedFd> {
+    match kind {
+        SocketKind::Seqpacket => {
+            mesh::seqpacket::bind_seqpacket_fd_replacing_stale(std::path::Path::new(path))
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+        SocketKind::Datagram => {
+            let socket = std::os::unix::net::UnixDatagram::bind(path)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket.into())
+        }
+        SocketKind::Stream => {
+            let listener = std::os::unix::net::UnixListener::bind(path)?;
+            listener.set_nonblocking(true)?;
+            Ok(listener.into())
+        }
     }
-
-    let listener = std::os::unix::net::UnixListener::bind(path)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener.into())
 }
 
 // ============================================================================
@@ -1849,9 +1876,58 @@ mod tests {
     fn bind_unix_datagram_socket_returns_datagram_fd() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("svc.sock");
-        let fd = bind_unix_socket(path.to_str().unwrap(), true).unwrap();
+        let fd = bind_unix_socket(path.to_str().unwrap(), SocketKind::Datagram).unwrap();
         assert_eq!(get_sock_type(fd.as_raw_fd()), SocketKind::Datagram);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn bind_and_identify_unix_seqpacket_activation_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("svc.sock.fval");
+        let act = ActivationConfig {
+            socket: Some(path.to_string_lossy().into_owned()),
+            wait: true,
+            seqpacket: true,
+            fd_name: Some("mesh".to_owned()),
+            ..Default::default()
+        };
+        let (fd, name) = bind_activation_listener(&act, "demo").unwrap();
+        assert_eq!(name.as_deref(), Some("mesh"));
+        assert_eq!(get_sock_type(fd.as_raw_fd()), SocketKind::Seqpacket);
+        assert_eq!(identify_fd(&fd), FdIdentity::Unix(path.clone(), SocketKind::Seqpacket));
+
+        let stream_act = ActivationConfig {
+            seqpacket: false,
+            ..act.clone()
+        };
+        assert!(!same_socket(&act, &stream_act));
+        assert!(same_socket(&act, &act));
+
+        // Refuse to replace a non-socket file.
+        let regular = dir.path().join("not-a-socket.fval");
+        std::fs::write(&regular, b"keep").unwrap();
+        let regular_act = ActivationConfig {
+            socket: Some(regular.to_string_lossy().into_owned()),
+            seqpacket: true,
+            ..Default::default()
+        };
+        assert!(bind_activation_listener(&regular_act, "demo").is_err());
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+
+        // Reject seqpacket on TCP and vsock.
+        let tcp_act = ActivationConfig {
+            port: Some(12345),
+            seqpacket: true,
+            ..Default::default()
+        };
+        assert!(bind_activation_listener(&tcp_act, "demo").is_err());
+        let vsock_act = ActivationConfig {
+            vsock_port: Some(12345),
+            seqpacket: true,
+            ..Default::default()
+        };
+        assert!(bind_activation_listener(&vsock_act, "demo").is_err());
     }
 
     #[test]

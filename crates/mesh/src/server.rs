@@ -107,6 +107,7 @@ enum ListenerMode {
 pub enum ActivatedFdKind {
     Tcp,
     Unix,
+    UnixSeqpacket,
     Vsock,
     Other(i32),
 }
@@ -375,7 +376,7 @@ pub fn activated_fd_kind(fd: i32) -> Result<ActivatedFdKind, Box<dyn std::error:
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if socket_type != libc::SOCK_STREAM {
+    if socket_type != libc::SOCK_STREAM && socket_type != libc::SOCK_SEQPACKET {
         return Ok(ActivatedFdKind::Other(socket_type));
     }
 
@@ -395,6 +396,13 @@ pub fn activated_fd_kind(fd: i32) -> Result<ActivatedFdKind, Box<dyn std::error:
     }
 
     let family = addr.ss_family as libc::c_int;
+    if socket_type == libc::SOCK_SEQPACKET {
+        return if family == libc::AF_UNIX {
+            Ok(ActivatedFdKind::UnixSeqpacket)
+        } else {
+            Ok(ActivatedFdKind::Other(socket_type))
+        };
+    }
     if family == libc::AF_UNIX {
         Ok(ActivatedFdKind::Unix)
     } else if family == libc::AF_INET || family == libc::AF_INET6 {
@@ -593,6 +601,61 @@ pub fn take_activated_vsock_listener_by_name(
     Ok(Some(fd))
 }
 
+fn set_nonblocking_fd(fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) == 0
+        && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn take_activated_seqpacket_listener()
+-> Result<Option<crate::seqpacket::UnixSeqpacketListener>, Box<dyn std::error::Error>> {
+    let Some(fd) = first_activated_listener_fd(ActivatedFdKind::UnixSeqpacket)? else {
+        return Ok(None);
+    };
+    mark_activated_listener_fd_taken(fd);
+    info!(
+        "MeshListener: Using activated Unix seqpacket listener FD {}",
+        fd
+    );
+    // SAFETY: activated_fd_kind verifies that fd is an open AF_UNIX SOCK_SEQPACKET socket.
+    // from_raw_fd takes ownership exactly once in this activation path.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_nonblocking_fd(owned.as_raw_fd())?;
+    set_cloexec(owned.as_raw_fd());
+    Ok(Some(crate::seqpacket::UnixSeqpacketListener::from_owned_fd(
+        owned,
+    )?))
+}
+
+pub fn take_activated_seqpacket_listener_by_name(
+    name: &str,
+) -> Result<Option<crate::seqpacket::UnixSeqpacketListener>, Box<dyn std::error::Error>> {
+    let Some(fd) = first_activated_listener_fd_by_name(name, ActivatedFdKind::UnixSeqpacket)?
+    else {
+        return Ok(None);
+    };
+    mark_activated_listener_fd_taken(fd);
+    info!(
+        "MeshListener: Using activated Unix seqpacket listener FD {} ({})",
+        fd, name
+    );
+    // SAFETY: activated_fd_kind verifies that fd is an open AF_UNIX SOCK_SEQPACKET socket.
+    // from_raw_fd takes ownership exactly once in this activation path.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_nonblocking_fd(owned.as_raw_fd())?;
+    set_cloexec(owned.as_raw_fd());
+    Ok(Some(crate::seqpacket::UnixSeqpacketListener::from_owned_fd(
+        owned,
+    )?))
+}
+
 pub fn take_activated_vsock_listener() -> Result<Option<OwnedFd>, Box<dyn std::error::Error>> {
     let Some(fd) = first_activated_listener_fd(ActivatedFdKind::Vsock)? else {
         return Ok(None);
@@ -615,6 +678,24 @@ mod tests {
         assert_eq!(
             parse_activated_listener_names("ssh:http admin:jsonl ssh-uds"),
             vec!["ssh", "http", "admin", "jsonl", "ssh-uds"]
+        );
+    }
+
+    #[test]
+    fn activated_fd_kind_distinguishes_unix_stream_and_seqpacket() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream_path = dir.path().join("stream.sock");
+        let stream_listener = std::os::unix::net::UnixListener::bind(&stream_path).unwrap();
+        assert_eq!(
+            activated_fd_kind(stream_listener.as_raw_fd()).unwrap(),
+            ActivatedFdKind::Unix
+        );
+
+        let seq_path = dir.path().join("seq.sock.fval");
+        let seq_fd = crate::seqpacket::bind_seqpacket_fd_replacing_stale(&seq_path).unwrap();
+        assert_eq!(
+            activated_fd_kind(seq_fd.as_raw_fd()).unwrap(),
+            ActivatedFdKind::UnixSeqpacket
         );
     }
 }
