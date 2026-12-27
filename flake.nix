@@ -103,7 +103,7 @@
               for app in ssh-mesh mesh-init; do
                 if [ -d "${./crates}/$app/resources" ]; then
                   mkdir -p "$out/share/mesh/schemas/$app/1"
-                  for schema in tools.json schema.json; do
+                  for schema in schema.fval tools.json schema.json; do
                     if [ -f "${./crates}/$app/resources/$schema" ]; then
                       cp -L "${./crates}/$app/resources/$schema" \
                         "$out/share/mesh/schemas/$app/1/$schema"
