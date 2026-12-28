@@ -1579,7 +1579,8 @@ async fn handle_listener(
     wait: bool,
     daemon: Arc<Daemon>,
 ) {
-    let async_fd = match AsyncFd::new(listener_fd) {
+    // SAFETY: `OwnedFd` keeps the valid listener descriptor open and unchanged while owned by `AsyncFd`.
+    let async_fd = match unsafe { AsyncFd::register(listener_fd) } {
         Ok(afd) => afd,
         Err(e) => {
             error!(error = %e, "register_listener_fd_failed");

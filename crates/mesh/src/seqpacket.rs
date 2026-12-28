@@ -135,8 +135,9 @@ impl UnixSeqpacketListener {
     }
 
     pub fn from_owned_fd(fd: OwnedFd) -> Result<Self> {
+        // SAFETY: `OwnedFd` keeps the valid descriptor open and unchanged while owned by `AsyncFd`.
         Ok(Self {
-            inner: AsyncFd::new(fd)?,
+            inner: unsafe { AsyncFd::register(fd) }.map_err(std::io::Error::from)?,
         })
     }
 
@@ -163,8 +164,9 @@ impl UnixSeqpacketListener {
                 }
             }) {
                 Ok(Ok(fd)) => {
+                    // SAFETY: `OwnedFd` keeps the valid descriptor open and unchanged while owned by `AsyncFd`.
                     return Ok(UnixSeqpacket {
-                        inner: AsyncFd::new(fd)?,
+                        inner: unsafe { AsyncFd::register(fd) }.map_err(std::io::Error::from)?,
                     });
                 }
                 Ok(Err(error)) => return Err(error.into()),
@@ -189,7 +191,8 @@ impl UnixSeqpacket {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("connect seqpacket socket {}", path.as_ref().display()));
         }
-        let inner = AsyncFd::new(fd)?;
+        // SAFETY: `OwnedFd` keeps the valid descriptor open and unchanged while owned by `AsyncFd`.
+        let inner = unsafe { AsyncFd::register(fd) }.map_err(std::io::Error::from)?;
         if ret < 0 {
             let _ = inner.writable().await?;
             let mut error: libc::c_int = 0;

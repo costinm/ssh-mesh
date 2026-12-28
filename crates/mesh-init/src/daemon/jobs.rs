@@ -40,6 +40,7 @@ mod tests {
         assert!(service_allowed(2000, 2000, 2000, Some(2000)));
         assert!(!service_allowed(2000, 2000, 2000, Some(0)));
         assert!(service_allowed(2900, 2900, 0, None));
+        assert!(service_allowed(2900, 2900, 3101, Some(3101)));
         assert!(!service_allowed(150, 150, 0, None));
         assert!(!service_allowed(10000, 10000, 10001, None));
         assert!(!service_allowed(2000, 2000, 10001, None));
@@ -132,8 +133,7 @@ struct Spec {
 }
 
 pub(super) fn service_allowed(peer: u32, gid: u32, uid: u32, group: Option<u32>) -> bool {
-    peer == 0
-        || (peer == mesh::auth::ADMIN_UID && uid == 0)
+    mesh::auth::is_admin_or_root(peer)
         || (peer == uid && group.is_none_or(|g| g == gid))
         || (Some(peer) == mesh::auth::system_uid()
             && compartment::IDS.contains(&uid)

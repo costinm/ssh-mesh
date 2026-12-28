@@ -161,7 +161,9 @@ pub(crate) async fn wait_empty(path: &str) -> std::io::Result<()> {
     use tokio::io::{Interest, unix::AsyncFd};
 
     let file = fs::File::open(format!("{path}/cgroup.events"))?;
-    let events = AsyncFd::with_interest(file, Interest::PRIORITY)?;
+    // SAFETY: `File` keeps the valid descriptor open and unchanged while owned by `AsyncFd`.
+    let events = unsafe { AsyncFd::register_with_interest(file, Interest::PRIORITY) }
+        .map_err(std::io::Error::from)?;
     let mut buf = [0; 512];
     loop {
         let n = events.get_ref().read_at(&mut buf, 0)?;

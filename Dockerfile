@@ -16,20 +16,27 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Build all workspace runtime binaries in one dependency-sharing invocation.
+# Build all workspace runtime binaries and companion CLI tools from Cargo deps.
 RUN RUSTFLAGS="-C target-feature=+crt-static" \
     CC_x86_64_unknown_linux_musl=musl-gcc \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
-    cargo build --locked --target x86_64-unknown-linux-musl --release --workspace --bins
+    cargo build --locked --target x86_64-unknown-linux-musl --release --workspace --bins \
+    && RUSTFLAGS="-C target-feature=+crt-static" \
+       CC_x86_64_unknown_linux_musl=musl-gcc \
+       CARGO_PROFILE_RELEASE_DEBUG=0 \
+       CARGO_PROFILE_RELEASE_STRIP=symbols \
+       cargo build --locked --target x86_64-unknown-linux-musl --release \
+         -p fval-gen -p micro-cel -p nix-composefs -p cfs-oci --bins
+
+COPY bin ./bin
+COPY proto ./proto
+COPY scripts/build.sh ./scripts/build.sh
 
 RUN set -eu; \
-    mkdir -p /staging/opt/ssh-mesh/bin /staging/opt/ssh-mesh/share/mesh-init/defaults /staging/etc/ssl/certs /staging/home/admin/etc/mesh-init && \
-    for bin in mesh-init ssh-mesh mesh mesh-schema h2t meshkeys mesh9p sftp-server ssh-config; do \
-        cp "/src/target/x86_64-unknown-linux-musl/release/$bin" "/staging/opt/ssh-mesh/bin/$bin"; \
-    done && \
-    for bin in mesh-init ssh-mesh mesh mesh-schema h2t meshkeys mesh9p sftp-server ssh-config; do \
-        p="/staging/opt/ssh-mesh/bin/$bin"; \
+    ./scripts/build.sh dist /staging/opt/ssh-mesh && \
+    for p in /staging/opt/ssh-mesh/bin/*; do \
+        case "$p" in *.sh) continue ;; esac; \
         [ -x "$p" ] || { echo "ERROR: missing executable $p" >&2; exit 1; }; \
         readelf -h "$p" >/dev/null; \
         if readelf -lW "$p" | grep -F INTERP >/dev/null; then \
@@ -42,18 +49,8 @@ RUN set -eu; \
             echo "ERROR: $p is not stripped" >&2; exit 1; \
         fi; \
     done && \
-    cp -r /src/crates/mesh-init/defaults/. /staging/opt/ssh-mesh/share/mesh-init/defaults/ && \
-    cp /src/crates/mesh-init/defaults/ssh-mesh.toml /staging/home/admin/etc/mesh-init/ssh-mesh.toml && \
-    for app in ssh-mesh mesh-init mesh; do \
-        if [ -d "/src/crates/$app/resources" ]; then \
-            mkdir -p "/staging/opt/ssh-mesh/share/mesh/schemas/$app/1"; \
-            for schema in tools.json schema.json; do \
-                if [ -f "/src/crates/$app/resources/$schema" ]; then \
-                    cp "/src/crates/$app/resources/$schema" "/staging/opt/ssh-mesh/share/mesh/schemas/$app/1/$schema"; \
-                fi; \
-            done; \
-        fi; \
-    done && \
+    mkdir -p /staging/etc/ssl/certs /staging/home/admin/etc/mesh-init && \
+    cp /staging/opt/ssh-mesh/share/mesh-init/defaults/ssh-mesh.toml /staging/home/admin/etc/mesh-init/ssh-mesh.toml && \
     cp /etc/ssl/certs/ca-certificates.crt /staging/etc/ssl/certs/ca-certificates.crt
 
 # Assemble a stable /opt layout once so the scratch and diagnostic images use

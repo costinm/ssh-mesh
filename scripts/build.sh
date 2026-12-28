@@ -7,15 +7,19 @@ export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export RUSTUP_AUTO_INSTALL=0
 TARGET="${MESH_BUILD_TARGET:-x86_64-unknown-linux-musl}"
 RELEASE="$CARGO_TARGET_DIR/$TARGET/release"
-BIN_TARGETS=(h2t meshkeys mesh-init ssh-mesh mesh mesh9p sftp-server ssh-config mesh-schema)
+BIN_TARGETS=(h2t meshkeys mesh-init ssh-mesh mesh mesh9p sftp-server ssh-config mesh-schema fval-gen celc cfs nix-cfs cfs-oci)
+
+if [[ -z ${OPT:-} ]]; then
+    [[ -d ${HOME:-}/opt ]] && OPT="$HOME/opt" || OPT=/opt
+fi
 
 use_env() {
     local env=$1 ref=$2 check=${3:-} p
     [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
-    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
-        if [[ -r $p ]]; then . "$p"; return 0; fi
+    for p in "${OPT:+$OPT/$env/bin/activate}" "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
+        [[ -n $p && -r $p ]] && { . "$p"; return 0; }
     done
-    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    printf 'Missing %s. Setup:\n  nix build %s -o %s/%s\n' "$env" "$ref" "$OPT" "$env" >&2
     return 1
 }
 
@@ -27,6 +31,7 @@ build() {
         cargo zigbuild "${locked[@]}" --target "$TARGET" --release -p "$1"
     elif [[ $# -eq 0 ]]; then
         cargo zigbuild "${locked[@]}" --target "$TARGET" --release --workspace --bins
+        cargo zigbuild "${locked[@]}" --target "$TARGET" --release -p fval-gen -p micro-cel -p nix-composefs -p cfs-oci --bins
     else
         echo "Usage: scripts/build.sh build [PACKAGE]" >&2
         return 2
@@ -38,28 +43,23 @@ arm() {
         RELEASE="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release" build "$@"
 }
 
-find_fval_gen() {
-    if [[ -n ${FVAL_GEN:-} && -x $FVAL_GEN ]]; then
-        printf '%s\n' "$FVAL_GEN"; return 0
-    fi
-    if command -v fval-gen >/dev/null 2>&1; then
-        command -v fval-gen; return 0
-    fi
-    local p
-    for p in "${HOME:-}/opt/ssh-mesh-dev/bin/fval-gen" "/opt/ssh-mesh-dev/bin/fval-gen"; do
-        if [[ -x $p ]]; then printf '%s\n' "$p"; return 0; fi
-    done
-    return 1
-}
-
 dist() {
-    local dest="${1:-target/dist/opt/ssh-mesh}" name fval_gen="" tmp_schema=""
+    local dest="${1:-target/dist/opt/ssh-mesh}" name fval_gen="" mesh_schema="" tmp_schema=""
     rm -rf "$dest"
     install -Dm755 -t "$dest/bin" "${BIN_TARGETS[@]/#/$RELEASE/}" bin/run_bwrap.sh bin/run_podman.sh
     mkdir -p "$dest/share/mesh-init/defaults"
     cp -a crates/mesh-init/defaults/. "$dest/share/mesh-init/defaults/"
-    fval_gen="$(find_fval_gen || true)"
-    for name in mesh-init ssh-mesh; do
+    if [[ $TARGET == "$(uname -m)-unknown-linux-musl" && -x "$RELEASE/fval-gen" ]]; then
+        fval_gen="$RELEASE/fval-gen"
+    else
+        fval_gen="$(command -v fval-gen || true)"
+    fi
+    if [[ $TARGET == "$(uname -m)-unknown-linux-musl" && -x "$RELEASE/mesh-schema" ]]; then
+        mesh_schema="$RELEASE/mesh-schema"
+    else
+        mesh_schema="$(command -v mesh-schema || true)"
+    fi
+    for name in mesh-init ssh-mesh mesh; do
         install -Dm644 -t "$dest/share/mesh/schemas/$name/1" \
             "crates/$name/resources/schema.json" "crates/$name/resources/tools.json"
         if [[ -n $fval_gen && -f "proto/$name.proto" ]]; then
@@ -68,9 +68,9 @@ dist() {
                 --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
             chmod 644 "$tmp_schema"
             mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
-        elif [[ -x "$RELEASE/mesh-schema" ]]; then
+        elif [[ -n $mesh_schema ]]; then
             tmp_schema="$(mktemp)"
-            "$RELEASE/mesh-schema" export --dir "$dest/share/mesh/schemas" \
+            "$mesh_schema" export --dir "$dest/share/mesh/schemas" \
                 --format cbor "$name" > "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
             chmod 644 "$tmp_schema"
             mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
@@ -81,8 +81,12 @@ dist() {
 cfs() {
     local image="${1:-ssh-mesh}"
     dist
-    PATH="$PATH:${HOME:-}/opt/cfs/bin:/mnt/cfs/bin:/opt/cfs/bin" \
+    if [[ $TARGET == "$(uname -m)-unknown-linux-musl" && -x "$RELEASE/cfs" ]]; then
+        "$RELEASE/cfs" import --normalize --image "$image" target/dist/opt/ssh-mesh
+    else
+        use_env rust-dev "path:devenv#rust-dev" cfs
         command cfs import --normalize --image "$image" target/dist/opt/ssh-mesh
+    fi
 }
 
 cmd="${1:-build}"

@@ -391,8 +391,11 @@ pub struct VsockListener {
 impl VsockListener {
     pub fn from_owned_fd(fd: OwnedFd) -> Result<Self> {
         set_nonblocking(fd.as_raw_fd())?;
+        // SAFETY: `OwnedFd` keeps the valid vsock descriptor open and unchanged while owned by `AsyncFd`.
         Ok(Self {
-            fd: AsyncFd::new(fd).context("register activated AF_VSOCK listener")?,
+            fd: unsafe { AsyncFd::register(fd) }
+                .map_err(std::io::Error::from)
+                .context("register activated AF_VSOCK listener")?,
         })
     }
 
@@ -421,8 +424,11 @@ impl VsockListener {
             return Err(std::io::Error::last_os_error()).context("listen AF_VSOCK socket");
         }
 
+        // SAFETY: `OwnedFd` keeps the valid vsock descriptor open and unchanged while owned by `AsyncFd`.
         Ok(Self {
-            fd: AsyncFd::new(fd).context("register AF_VSOCK listener")?,
+            fd: unsafe { AsyncFd::register(fd) }
+                .map_err(std::io::Error::from)
+                .context("register AF_VSOCK listener")?,
         })
     }
 
@@ -483,8 +489,11 @@ pub struct VsockStream {
 impl VsockStream {
     #[cfg(target_os = "linux")]
     fn from_owned_fd(fd: OwnedFd) -> Result<Self> {
+        // SAFETY: `OwnedFd` keeps the valid vsock descriptor open and unchanged while owned by `AsyncFd`.
         Ok(Self {
-            fd: AsyncFd::new(fd).context("register AF_VSOCK stream")?,
+            fd: unsafe { AsyncFd::register(fd) }
+                .map_err(std::io::Error::from)
+                .context("register AF_VSOCK stream")?,
         })
     }
 
@@ -512,7 +521,10 @@ impl VsockStream {
             }
         }
 
-        let async_fd = AsyncFd::new(fd).context("register AF_VSOCK socket")?;
+        // SAFETY: `OwnedFd` keeps the valid vsock descriptor open and unchanged while owned by `AsyncFd`.
+        let async_fd = unsafe { AsyncFd::register(fd) }
+            .map_err(std::io::Error::from)
+            .context("register AF_VSOCK socket")?;
         if rc < 0 {
             let _ = async_fd
                 .writable()

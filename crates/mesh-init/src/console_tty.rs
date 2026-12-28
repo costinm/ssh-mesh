@@ -802,7 +802,8 @@ mod imp {
                 }
             }
 
-            let async_tty = match AsyncFd::with_interest(idle_tty, Interest::READABLE) {
+            // SAFETY: `IdleTty` owns a `File` whose descriptor stays open and unchanged while owned by `AsyncFd`.
+            let async_tty = match unsafe { AsyncFd::register_with_interest(idle_tty, Interest::READABLE) } {
                 Ok(afd) => afd,
                 Err(error) => {
                     debug!(service = %name, path = %path, %error, "tty_activation_waiting_for_device");

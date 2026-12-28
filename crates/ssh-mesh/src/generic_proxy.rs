@@ -47,6 +47,7 @@ fn build_record(
     method: &str,
     params: Value,
     catalog: Option<&mesh::tagged::TaggedCatalog>,
+    identity: Option<&crate::httpauth::Identity>,
 ) -> Result<mesh::tagged::TaggedRecord, anyhow::Error> {
     let params_obj = if params.is_null() { json!({}) } else { params };
     let mut record = if let Some(catalog) = catalog {
@@ -67,6 +68,7 @@ fn build_record(
         mesh::tagged::TaggedCatalog::default().record_from_value(method, &params_obj)?
     };
     record.id = Some(json!(1));
+    record.from = Some(crate::mesh_rest::resolved_http_caller(identity, false));
     Ok(record)
 }
 
@@ -84,7 +86,7 @@ async fn call_socket_rpc(
     let catalog = mesh::rpc::resolve_catalog_for_target(socket, Some(method))?;
     let candidates = mesh::rpc::catalog_components_for_target(socket, Some(method));
     let app = candidates.first().map(String::as_str).unwrap_or("");
-    let record = build_record(&endpoint, app, method, params, catalog.as_deref())?;
+    let record = build_record(&endpoint, app, method, params, catalog.as_deref(), None)?;
     let reply = mesh::rpc::call_endpoint(&endpoint, &record, catalog.as_deref())
         .await?
         .ok_or_else(|| anyhow::anyhow!("service closed without a response"))?;
@@ -95,13 +97,21 @@ async fn call_app_rpc(
     app: &str,
     method: &str,
     params: Value,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
 ) -> Result<Value, anyhow::Error> {
     let endpoint = resolve_app_endpoint(app)?;
     let resolved = mesh::catalog::service_catalog_resolver()
         .resolve(app)
         .transpose()?;
     let catalog = resolved.as_ref().map(|resolved| resolved.catalog.as_ref());
-    let record = build_record(&endpoint, app, method, params, catalog)?;
+    let record = build_record(
+        &endpoint,
+        app,
+        method,
+        params,
+        catalog,
+        identity.as_ref().map(|ext| &ext.0),
+    )?;
     let reply = mesh::rpc::call_endpoint(&endpoint, &record, catalog)
         .await?
         .ok_or_else(|| anyhow::anyhow!("service closed without a response"))?;
@@ -110,6 +120,7 @@ async fn call_app_rpc(
 
 async fn proxy_json_rpc(
     Path(app): Path<String>,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     if payload.get("jsonrpc") != Some(&json!("2.0")) {
@@ -140,7 +151,7 @@ async fn proxy_json_rpc(
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
         };
     }
-    match call_app_rpc(&app, method, params).await {
+    match call_app_rpc(&app, method, params, identity).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -152,6 +163,7 @@ async fn proxy_json_rpc(
 
 async fn proxy_mcp(
     Path(app): Path<String>,
+    identity: Option<axum::Extension<crate::httpauth::Identity>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let line = match serde_json::to_string(&payload) {
@@ -216,7 +228,7 @@ async fn proxy_mcp(
                     .into_response(),
             };
         }
-        return match call_app_rpc(&app, &name, arguments).await {
+        return match call_app_rpc(&app, &name, arguments, identity).await {
             Ok(value) => (
                 StatusCode::OK,
                 Json(json!({
@@ -280,6 +292,28 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     struct CustomPingTextHandler(Value);
+
+    #[test]
+    fn proxy_stamps_http_identity_even_when_params_claim_another_user() {
+        let endpoint = mesh::rpc::RpcEndpoint::detect_unix("mesh.sock.fval");
+        let user = crate::httpauth::Identity {
+            name: "user".into(),
+            method: crate::httpauth::AuthMethod::Session,
+        };
+        for identity in [Some(&user), None] {
+            let record = build_record(
+                &endpoint,
+                "mesh-init",
+                "status",
+                json!({"from": "admin"}),
+                None,
+                identity,
+            )
+            .unwrap();
+            let expected = if identity.is_some() { "user" } else { "anon" };
+            assert_eq!(record.from.unwrap().label(), expected);
+        }
+    }
 
     #[async_trait::async_trait]
     impl TaggedRecordHandler for CustomPingTextHandler {

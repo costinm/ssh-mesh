@@ -94,13 +94,25 @@
             inherit pname cargoArtifacts;
             cargoExtraArgs = cargoExtraArgs;
             cargoBuildCommand = zigBuildCommand;
+            buildPhaseCargoCommand = ''
+              cargoBuildLog=$(mktemp cargoBuildLogXXXX.json)
+              ${zigBuildCommand} --message-format json-render-diagnostics ${cargoExtraArgs} >"$cargoBuildLog"
+              ${zigBuildCommand} -p fval-gen -p micro-cel -p nix-composefs -p cfs-oci --bins
+            '';
             postInstall = ''
+              target_dir="''${CARGO_TARGET_DIR:-target}/${muslTarget}/release"
+              install -Dm755 -t "$out/bin" \
+                "$target_dir/fval-gen" \
+                "$target_dir/celc" \
+                "$target_dir/cfs" \
+                "$target_dir/nix-cfs" \
+                "$target_dir/cfs-oci"
               mkdir -p "$out/share/ssh-mesh/nixos"
               cp ${./nixos/module.nix} "$out/share/ssh-mesh/nixos/module.nix"
               cp ${./nixos/example.nix} "$out/share/ssh-mesh/nixos/example.nix"
               mkdir -p "$out/share/mesh-init/defaults"
               cp -rL ${./crates}/mesh-init/defaults/. "$out/share/mesh-init/defaults/"
-              for app in ssh-mesh mesh-init; do
+              for app in ssh-mesh mesh-init mesh; do
                 if [ -d "${./crates}/$app/resources" ]; then
                   mkdir -p "$out/share/mesh/schemas/$app/1"
                   for schema in tools.json schema.json; do
@@ -109,7 +121,13 @@
                         "$out/share/mesh/schemas/$app/1/$schema"
                     fi
                   done
-                  if [ -x "$out/bin/mesh-schema" ] && [ -f "$out/share/mesh/schemas/$app/1/tools.json" ]; then
+                  if [ -x "$out/bin/fval-gen" ] && [ -f "${./proto}/$app.proto" ]; then
+                    tmp_schema="$(mktemp)"
+                    "$out/bin/fval-gen" --proto "${./proto}/$app.proto" \
+                      --out-schema-fval "$tmp_schema"
+                    chmod 644 "$tmp_schema"
+                    mv "$tmp_schema" "$out/share/mesh/schemas/$app/1/schema.fval"
+                  elif [ -x "$out/bin/mesh-schema" ] && [ -f "$out/share/mesh/schemas/$app/1/tools.json" ]; then
                     tmp_schema="$(mktemp)"
                     "$out/bin/mesh-schema" export --dir "$out/share/mesh/schemas" \
                       --format cbor "$app" > "$tmp_schema"
@@ -158,8 +176,13 @@
           ];
         };
 
-        # Aggregate: main runtime binaries built in a single cargo invocation.
+        # Aggregate: main runtime binaries plus bundled companion binaries from Cargo deps.
         ssh-mesh = mkPackage "ssh-mesh" mainCargoExtraArgs;
+
+        fval-gen = pkgs.runCommand "fval-gen" {} ''
+          mkdir -p "$out/bin"
+          ln -s ${ssh-mesh}/bin/fval-gen "$out/bin/fval-gen"
+        '';
 
         # ── Docker image ──────────────────────────────────────────
 
@@ -222,7 +245,7 @@
       in
       {
         packages = {
-            inherit ssh-mesh sshm sshm-config runtime-deps;
+            inherit ssh-mesh fval-gen sshm sshm-config runtime-deps;
             default = ssh-mesh;
         };
 

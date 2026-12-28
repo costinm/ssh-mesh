@@ -851,24 +851,36 @@ pub fn create_log_buffer_with_size(size: usize) -> LogBuffer {
 
 /// Resolve the shared directory where trace sockets live.
 ///
-/// Honors the `TRACE_SOCKET_DIR` env var; otherwise defaults to the mesh
-/// app runtime directory.
+/// Returns `Some(dir)` only when `TRACE_SOCKET_DIR` is set and non-empty.
 pub fn default_trace_socket_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("TRACE_SOCKET_DIR")
-        && !dir.is_empty()
-    {
-        return Some(std::path::PathBuf::from(dir));
-    }
-    Some(crate::paths::AppPaths::for_app("mesh").run_dir("mesh"))
+    std::env::var_os("TRACE_SOCKET_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
-/// Resolve the default trace socket path for an app: `<dir>/<app>.sock`,
-/// where `<dir>` comes from [`default_trace_socket_dir`].
+fn resolve_trace_socket_path(
+    app_name: &str,
+    trace_dir: Option<&std::ffi::OsStr>,
+    ipc_dir: &Path,
+) -> std::path::PathBuf {
+    if let Some(dir) = trace_dir.filter(|dir| !dir.is_empty()) {
+        std::path::PathBuf::from(dir).join(format!("{app_name}.sock"))
+    } else {
+        ipc_dir.join("trace.sock")
+    }
+}
+
+/// Resolve the default trace socket path for an app.
 ///
-/// Returns `None` when no shared directory is configured; callers should
-/// treat that as "no trace socket; skip the bind".
+/// Uses `<TRACE_SOCKET_DIR>/<app>.sock` when `TRACE_SOCKET_DIR` is set and
+/// non-empty; otherwise defaults to `<MESH_RUN_BASE>/<app>/trace.sock`.
 pub fn default_trace_socket_path(app_name: &str) -> Option<std::path::PathBuf> {
-    Some(default_trace_socket_dir()?.join(format!("{}.sock", app_name)))
+    let ipc_dir = crate::paths::AppPaths::for_app(app_name).mesh_ipc_dir;
+    Some(resolve_trace_socket_path(
+        app_name,
+        std::env::var_os("TRACE_SOCKET_DIR").as_deref(),
+        &ipc_dir,
+    ))
 }
 
 /// Initialize tracing with a reloadable `EnvFilter` and an in-memory
@@ -1009,12 +1021,10 @@ fn build_file_writer_with_access(
 
 /// Bind the app's UDS trace socket and serve it in a background task.
 ///
-/// The socket path comes from `default_trace_socket_path`, which is governed
-/// solely by `TRACE_SOCKET_DIR` (the shared directory) and `HOME`. If
-/// `TRACE_SOCKET_DIR` is unset, no socket is bound and the function is a
-/// no-op — the producer keeps its in-memory buffer for in-process use but
-/// does not advertise itself to collectors. This makes the trace surface
-/// opt-in: set `TRACE_SOCKET_DIR` to enable it.
+/// The socket path comes from `default_trace_socket_path`, which defaults to
+/// `<MESH_RUN_BASE>/<app>/trace.sock` and is overridden to
+/// `<TRACE_SOCKET_DIR>/<app>.sock` when `TRACE_SOCKET_DIR` is set and
+/// non-empty.
 ///
 /// Apps typically invoke this with:
 ///
@@ -1025,7 +1035,7 @@ pub fn serve(app_name: &str, buffer: LogBuffer) {
     let Some(socket) = default_trace_socket_path(app_name) else {
         tracing::debug!(
             app = %app_name,
-            "TRACE_SOCKET_DIR not set; not binding UDS trace listener"
+            "no trace socket path resolved; not binding UDS trace listener"
         );
         return;
     };
@@ -1035,7 +1045,12 @@ pub fn serve(app_name: &str, buffer: LogBuffer) {
 
     tokio::spawn(async move {
         if let Err(e) = start_uds_listener(&socket, buffer).await {
-            tracing::error!(app = %app_name, error = %e, "UDS trace listener stopped");
+            tracing::error!(
+                app = %app_name,
+                path = %socket.display(),
+                error = %e,
+                "UDS trace listener stopped"
+            );
         }
     });
 }
@@ -1351,5 +1366,26 @@ mod tests {
         assert!(line.contains(r#"message="hello trace""#));
         assert!(line.contains("answer=42"));
         assert!(line.contains("ok=true"));
+    }
+
+    #[test]
+    fn trace_socket_path_uses_app_ipc_dir_by_default_and_honors_override() {
+        let ipc_dir = Path::new("/run/mesh/ssh-mesh");
+        assert_eq!(
+            resolve_trace_socket_path("ssh-mesh", None, ipc_dir),
+            Path::new("/run/mesh/ssh-mesh/trace.sock")
+        );
+        assert_eq!(
+            resolve_trace_socket_path("ssh-mesh", Some(std::ffi::OsStr::new("")), ipc_dir),
+            Path::new("/run/mesh/ssh-mesh/trace.sock")
+        );
+        assert_eq!(
+            resolve_trace_socket_path(
+                "ssh-mesh",
+                Some(std::ffi::OsStr::new("/tmp/traces")),
+                ipc_dir,
+            ),
+            Path::new("/tmp/traces/ssh-mesh.sock")
+        );
     }
 }

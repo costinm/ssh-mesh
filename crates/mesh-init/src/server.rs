@@ -20,6 +20,8 @@ use crate::protocol::{Request, Response};
 use mesh::tagged::{NameOrTag, TaggedRecord};
 use mesh::wire::{response_error, response_ok};
 
+mod delegation;
+
 // ============================================================================
 // Control Server
 // ============================================================================
@@ -426,6 +428,10 @@ impl ControlServer {
     /// Removes any stale socket file, binds, and accepts connections in a loop.
     /// Each connection is handled in a separate task.
     pub async fn run(&self) -> Result<()> {
+        let auth = Arc::new(delegation::load().unwrap_or_else(|error| {
+            error!(%error, "control_delegation_disabled");
+            mesh::auth::AuthConfig::default()
+        }));
         let seqpacket_path = seqpacket_socket_path(&self.socket_path);
         // Refuse to steal sockets owned by a live daemon. A stale socket left
         // behind by a crashed daemon never accepts connections, so only a
@@ -536,9 +542,9 @@ impl ControlServer {
                 }
             };
             let daemon = self.daemon.clone();
+            let auth = auth.clone();
             tokio::spawn(async move {
-                if let Err(error) =
-                    handle_seqpacket_connection(stream, daemon, peer_uid, peer_gid).await
+                if let Err(error) = serve_control(stream, daemon, peer_uid, peer_gid, &auth).await
                 {
                     error!(%error, "seqpacket_control_connection_error");
                 }
@@ -549,15 +555,26 @@ impl ControlServer {
     }
 }
 
+#[cfg(test)]
 async fn handle_seqpacket_connection(
     stream: mesh::seqpacket::UnixSeqpacket,
     daemon: Arc<Daemon>,
     peer_uid: u32,
     peer_gid: u32,
 ) -> Result<()> {
+    serve_control(stream, daemon, peer_uid, peer_gid, &Default::default()).await
+}
+
+async fn serve_control(
+    stream: mesh::seqpacket::UnixSeqpacket,
+    daemon: Arc<Daemon>,
+    peer_uid: u32,
+    peer_gid: u32,
+    auth: &mesh::auth::AuthConfig,
+) -> Result<()> {
     while let Some((record, fds)) = stream.recv_fval_record().await? {
         let (response, close_after) =
-            dispatch_control_record(&daemon, record, fds, peer_uid, peer_gid).await?;
+            dispatch_control_record(&daemon, record, fds, peer_uid, peer_gid, auth).await?;
         stream.send_fval_record(&response, &[]).await?;
         if close_after {
             break;
@@ -572,11 +589,21 @@ async fn dispatch_control_record(
     fds: Vec<OwnedFd>,
     peer_uid: u32,
     peer_gid: u32,
+    auth: &mesh::auth::AuthConfig,
 ) -> Result<(TaggedRecord, bool)> {
     let id = record
         .id
         .clone()
         .context("tagged-CBOR request missing id")?;
+    let (peer_uid, peer_gid) =
+        match delegation::credentials(auth, peer_uid, peer_gid, &record, fds.len()) {
+            Ok(credentials) => credentials,
+            Err(reason) => {
+                warn!(peer_uid, %reason, "control_delegation_denied");
+                let error = response_error(id, "permission denied: invalid delegation".into());
+                return Ok((error, false));
+            }
+        };
     if let Some(method) = common_method_from_tagged(&record) {
         if crate::compartment::blocked_peer(peer_uid) {
             anyhow::bail!("compartment peers may only manage their own jobs");

@@ -58,7 +58,8 @@ async fn test_mtls_server() -> Result<()> {
     let client_certs = load_certs(&alice_cert)?;
     let client_key = load_key(&alice_key)?;
 
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder_with_provider(ssh_mesh::auth::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_client_auth_cert(client_certs, client_key)?;
 

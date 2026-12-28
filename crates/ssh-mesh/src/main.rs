@@ -23,6 +23,32 @@ async fn main() -> Result<(), anyhow::Error> {
         AppState, ExecConfig, MeshNode, MeshNodeConfig, handlers, run_ssh_server_on_listener,
     };
 
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let expected_uid = mesh::auth::ssh_mesh_uid();
+        if let Some(expected) = expected_uid
+            && euid != expected
+        {
+            if euid == 0 {
+                log::warn!(
+                    "ssh-mesh running as uid={} gid={}, expected intended ssh-mesh uid={expected} (running as root bypasses mesh-init broker delegation; set MESH_SSH_MESH_UID to override)",
+                    euid,
+                    egid
+                );
+            } else {
+                log::warn!(
+                    "ssh-mesh running as uid={} gid={}, expected intended ssh-mesh uid={expected} (set MESH_SSH_MESH_UID to override)",
+                    euid,
+                    egid
+                );
+            }
+        } else {
+            info!("ssh-mesh identity uid={} gid={}", euid, egid);
+        }
+    }
+
     let app_paths = mesh::paths::AppPaths::for_accessible_app("ssh-mesh");
     let host_ip = get_local_ip().unwrap_or_else(|| "unknown".to_string());
 
@@ -804,14 +830,26 @@ fn start_tls_listener_if_present(
     };
     let cert_path = base_dir.join("id_ecdsa.crt");
     let key_path = base_dir.join("id_ecdsa");
-    if !cert_path.exists() || !key_path.exists() {
-        log::error!(
-            "{} activated listener present, but TLS cert/key are missing: {} {}",
+    // TODO: Replace auto-generated self-signed certs with CA-provisioned machine
+    // certificates (shared CA for mTLS, package signatures, etc.).
+    match ssh_mesh::auth::ensure_self_signed_tls_identity(&cert_path, &key_path) {
+        Ok(true) => log::info!(
+            "{} auto-generated self-signed TLS identity at {} / {}",
             label,
             cert_path.display(),
             key_path.display()
-        );
-        return Ok(());
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            log::error!(
+                "{} failed to prepare TLS cert/key ({} {}): {}",
+                label,
+                cert_path.display(),
+                key_path.display(),
+                e
+            );
+            return Ok(());
+        }
     }
 
     let ca_path = std::env::var("SSH_MESH_HTTPS_CA")

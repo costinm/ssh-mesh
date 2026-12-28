@@ -158,8 +158,19 @@ _devenv_path_prepend() {
     IFS="$_ifs"
     export PATH="$1''${_new:+:''${_new}}"
 }
+_devenv_path_append() {
+    [ -d "$1" ] || return 0
+    case ":''${PATH:-}:" in
+        *":$1:"*) return 0 ;;
+    esac
+    export PATH="''${PATH:+''${PATH}:}$1"
+}
 
 _devenv_set RUST_DEV "$_devenv_root"
+case "$_devenv_root" in
+    /opt/*) _devenv_set_default OPT /opt ;;
+    *) _devenv_set_default OPT "''${HOME:-}/opt" ;;
+esac
 _devenv_set_default CARGO_HOME "$_devenv_cache/cargo"
 _devenv_set_default CARGO_ZIGBUILD_CACHE_DIR "$_devenv_cache/cargo-zigbuild"
 _devenv_set_default ZIG_GLOBAL_CACHE_DIR "$_devenv_cache/zig"
@@ -170,6 +181,8 @@ if [ -d "''${CARGO_HOME:-}/bin" ]; then
     _devenv_path_prepend "$CARGO_HOME/bin"
 fi
 _devenv_path_prepend "$_devenv_root/bin"
+_devenv_path_append "$OPT/ssh-mesh/bin"
+_devenv_path_append "$OPT/cfs/bin"
 
 case ":''${DEVENV_ACTIVE:-}:" in
     *:rust-dev:*) ;;
@@ -193,7 +206,7 @@ deactivate() {
 
 hash -r 2>/dev/null || true
 unset _devenv_self _devenv_dir _devenv_root _devenv_cache
-unset -f _devenv_set_default _devenv_set _devenv_path_prepend
+unset -f _devenv_set_default _devenv_set _devenv_path_prepend _devenv_path_append
 EOF
               chmod 0644 "$out/bin/activate"
               ln -s bin/activate "$out/activate"

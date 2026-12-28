@@ -610,7 +610,8 @@ mod imp {
             }
         };
 
-        let async_fd = match AsyncFd::with_interest(fd, Interest::READABLE) {
+        // SAFETY: `OwnedFd` keeps the valid netlink descriptor open and unchanged while owned by `AsyncFd`.
+        let async_fd = match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
             Ok(afd) => afd,
             Err(error) => {
                 warn!(%error, "uevent_watcher_asyncfd_failed_continuing");

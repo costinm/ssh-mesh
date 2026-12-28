@@ -46,7 +46,7 @@ Deprecated:
 | `MESH_LOG_DIR` | writable `/home/<app>/logs`, otherwise `$HOME/logs` | Directory for `local_trace::init` JSON trace logs; writes `<MESH_LOG_DIR>/<service>.log` with size-based rotation. With mesh-init, `service` is the unit name; otherwise it is the application name. Explicit mesh app-home overrides retain their configured log directory. |
 | `MESH_LOG_FILE_MAX_BYTES` | `8m` | Size at which the active log file rotates to `<file>.1` (backups shift to `.2`, ...). Suffixes k/m/g (or kib/mib/gib) are accepted. `0` disables rotation. |
 | `MESH_LOG_MAX_TOTAL_BYTES` | `64m` | Maximum combined size kept for rotated `<file>.*` backups; oldest backups are removed first so backups plus one full active file fit within the cap. Also bounds legacy rotated files at startup. |
-| `TRACE_SOCKET_DIR` | `<mesh_home>/run/mesh` | Shared directory for local trace sockets; producer sockets are `<TRACE_SOCKET_DIR>/<app>.sock`. |
+| `TRACE_SOCKET_DIR` | `<MESH_RUN_BASE>/<app>/trace.sock` | Optional shared directory override for local trace sockets; when set, producer sockets are `<TRACE_SOCKET_DIR>/<app>.sock`. |
 
 `mesh::logging` owns operational file opening, rotation and optional stdio
 capture. `local_trace::init_with_log_access` accepts an owner/group and mode

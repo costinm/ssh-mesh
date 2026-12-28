@@ -242,7 +242,9 @@ pub fn tls_acceptor(cert_dir: &Path) -> Option<tokio_rustls::TlsAcceptor> {
     if resolver.is_empty() {
         return None;
     }
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::auth::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .ok()?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -306,7 +308,9 @@ impl ReloadableCertificates {
                 (config, resolver)
             }
             None => (
-                rustls::ServerConfig::builder()
+                rustls::ServerConfig::builder_with_provider(crate::auth::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("ring provider supports default TLS versions")
                     .with_no_client_auth()
                     .with_cert_resolver(self.clone()),
                 None,
@@ -573,7 +577,9 @@ mod tests {
         roots.add(old.clone()).unwrap();
         roots.add(new.clone()).unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(crate::auth::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ));

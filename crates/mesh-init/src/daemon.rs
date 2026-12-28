@@ -39,14 +39,13 @@ pub(crate) struct MemoryPressure;
 /// Default non-root UIDs permitted to act as a different user (i.e. spawn or
 /// control a process whose UID differs from the peer's).
 ///
-/// The ssh-mesh UID (resolved via `mesh::auth::ssh_mesh_uid`, env var
-/// `MESH_SSH_MESH_UID`, default 150) is included because it must spawn shells
-/// as other users.
-///
-/// Root (UID 0) is always privileged. The full list can be overridden with the
+/// `root` (0), `admin` (2900), and the `ssh-mesh` broker UID (resolved via
+/// `mesh::auth::ssh_mesh_uid`, env var `MESH_SSH_MESH_UID`, default 150) are
+/// included by default. The full list can be overridden with the
 /// `MESH_INIT_PRIVILEGED_UIDS` env var (comma-separated).
 ///
-/// Configuration authorship and desktop launch access do not grant impersonation.
+/// `system`/UI (1000) and `shell` (2000) are intentionally excluded so they
+/// cannot impersonate arbitrary UIDs.
 pub(crate) fn privileged_uids() -> Vec<u32> {
     if let Ok(v) = std::env::var("MESH_INIT_PRIVILEGED_UIDS") {
         let parsed: Vec<u32> = v
@@ -57,7 +56,7 @@ pub(crate) fn privileged_uids() -> Vec<u32> {
             return parsed;
         }
     }
-    let mut uids = vec![0];
+    let mut uids = vec![0, mesh::auth::ADMIN_UID];
     if let Some(mesh) = mesh::auth::ssh_mesh_uid() {
         if !uids.contains(&mesh) {
             uids.push(mesh);
@@ -6790,16 +6789,24 @@ OOMScoreAdjust = -700
     }
 
     #[tokio::test]
-    async fn test_privileged_uids_default_includes_only_root_and_mesh() {
+    async fn test_privileged_uids_default_includes_root_admin_and_mesh() {
         let _guard = ENV_MUTEX.lock();
         // Ensure no override env var leaks from another test.
         unsafe { std::env::remove_var("MESH_INIT_PRIVILEGED_UIDS") };
         let uids = privileged_uids();
         assert!(uids.contains(&0), "root must be privileged");
-        assert_eq!(uids, [0, 150]);
+        assert_eq!(uids, [0, mesh::auth::ADMIN_UID, 150]);
         assert!(
             uids.contains(&150),
             "default ssh-mesh uid (150) must be privileged"
+        );
+        assert!(
+            !uids.contains(&mesh::auth::DEFAULT_SYSTEM_UID),
+            "system/UI uid must not be privileged"
+        );
+        assert!(
+            !uids.contains(&mesh::auth::DEFAULT_SHELL_UID),
+            "shell uid must not be privileged"
         );
     }
 
@@ -6818,7 +6825,21 @@ OOMScoreAdjust = -700
     async fn test_check_impersonation_allows_privileged_for_any_target() {
         let _guard = ENV_MUTEX.lock();
         assert!(check_impersonation(150, 150, 0, None, "svc").is_ok());
-        for uid in [1000, 2000, mesh::auth::ADMIN_UID] {
+        assert!(
+            check_impersonation(mesh::auth::ADMIN_UID, mesh::auth::ADMIN_UID, 0, None, "svc")
+                .is_ok()
+        );
+        assert!(
+            check_impersonation(
+                mesh::auth::ADMIN_UID,
+                mesh::auth::ADMIN_UID,
+                3101,
+                Some(3101),
+                "svc",
+            )
+            .is_ok()
+        );
+        for uid in [1000, 2000] {
             assert!(check_impersonation(uid, uid, 0, None, "svc").is_err());
         }
     }

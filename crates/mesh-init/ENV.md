@@ -79,7 +79,7 @@ System, ssh-mesh and shell can all launch [compartments](CONFIG.md#compartments)
 |------|--------------------------|---------|------------------------------------------------------|
 | 0    | (root)                   | —       | Unrestricted, always trusted.                        |
 | 1000 | `MESH_SYSTEM_UID`        | 1000    | `system` (AID_SYSTEM): compositor, bar and application launcher. |
-| 2900 | — | fixed | `admin`: host manifests, reload, shutdown and observer controls. No direct impersonation or pivot. |
+| 2900 | — | fixed | `admin`: host manifests, reload, shutdown, observer controls, and cross-UID service/job privilege (`pivot` and `config_dir` remain root/daemon-owner only; `system`/`1000` has no cross-UID impersonation). |
 | 150  | `MESH_SSH_MESH_UID`      | 150     | ssh-mesh service account. Trusted for terminal/start operations and impersonation. **Not** authorized for system-wide observer methods (`freeze_process`, `move_process`, `cgroup_high`, `clear_refs`, `freeze_cgroup`) — those require root or admin. |
 | 2000 | `MESH_SHELL_UID` | 2000 | `shell` (AID_SHELL): launch compartments and control its instances. No general impersonation or supervisor administration. |
 

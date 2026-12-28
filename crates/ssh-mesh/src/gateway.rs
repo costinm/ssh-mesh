@@ -79,6 +79,16 @@ impl GatewayHandler {
         self
     }
 
+    fn stamp_caller(&self, record: &mut TaggedRecord) {
+        // Absence is reserved for broker-owned operations. A forwarded request
+        // without an authenticated principal must remain explicitly anonymous.
+        record.from = Some(
+            self.caller
+                .clone()
+                .unwrap_or_else(mesh::auth::PeerIdentity::anon),
+        );
+    }
+
     fn router_caller(&self) -> Caller {
         Caller {
             identity: self
@@ -105,7 +115,7 @@ impl GatewayHandler {
         service_hint: Option<&str>,
         mut record: TaggedRecord,
     ) -> Result<Option<TaggedRecord>> {
-        record.from = self.caller.clone();
+        self.stamp_caller(&mut record);
         let destination = record
             .to
             .as_ref()
@@ -317,7 +327,7 @@ impl GatewayHandler {
 
     async fn dispatch_local(&self, mut record: TaggedRecord) -> Result<Option<TaggedRecord>> {
         // Never trust a caller identity supplied in the wire envelope.
-        record.from = self.caller.clone();
+        self.stamp_caller(&mut record);
         if let Some(reply) = self.dispatch_admin_and_common(&record).await? {
             return Ok(reply);
         }
@@ -1936,7 +1946,7 @@ impl TaggedRecordHandler for GatewayHandler {
 
     async fn forward_record(&self, mut record: TaggedRecord) -> Result<Option<TaggedRecord>> {
         // Never trust a caller identity supplied in the wire envelope.
-        record.from = self.caller.clone();
+        self.stamp_caller(&mut record);
         let (one_way, req_id) = match record.kind()? {
             RecordKind::Request => (
                 false,
@@ -2040,7 +2050,7 @@ pub async fn serve_gateway_seqpacket(
             fds.is_empty(),
             "unexpected file descriptors on ssh-mesh FVal4 seqpacket connection"
         );
-        record.from = handler.caller.clone();
+        handler.stamp_caller(&mut record);
         let req_id = record.id.clone();
         let one_way = match record.kind()? {
             RecordKind::Request => false,
@@ -2315,7 +2325,7 @@ where
     let router_caller = handler.router_caller();
     while let Some(header_bytes) = mesh::wire::read_cbor_header_bytes(&mut stream).await? {
         let mut record = mesh::cbor::decode_record(&header_bytes)?;
-        record.from = handler.caller.clone();
+        handler.stamp_caller(&mut record);
         let req_id = record.id.clone();
         let one_way = matches!(record.kind()?, RecordKind::Message);
         let destination = record
@@ -3916,7 +3926,10 @@ uds = "{}"
             .unwrap()
             .unwrap();
         assert_eq!(reply.result, Some(json!({"ok": true})));
-        assert_eq!(*captured.lock().unwrap(), Some(None));
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(Some(mesh::auth::PeerIdentity::anon()))
+        );
     }
 
     #[tokio::test]

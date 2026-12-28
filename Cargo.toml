@@ -10,10 +10,13 @@ resolver = "2"
 [workspace.dependencies]
 cfs-9p = { git = "https://github.com/costinm/nix-composefs" }
 cfs-cas = { git = "https://github.com/costinm/nix-composefs", default-features = false }
+cfs-oci = { git = "https://github.com/costinm/nix-composefs" }
 composefs = { git = "https://github.com/costinm/nix-composefs", default-features = false }
 fs-verity = { git = "https://github.com/costinm/nix-composefs", default-features = false }
+nix-composefs = { git = "https://github.com/costinm/nix-composefs" }
 fval = { git = "https://github.com/costinm/fval", default-features = false }
 frpc = { git = "https://github.com/costinm/fval", default-features = false }
+fval-gen = { git = "https://github.com/costinm/fval" }
 fval-schema = { git = "https://github.com/costinm/fval" }
 fval-convert = { git = "https://github.com/costinm/fval" }
 micro-cel = { git = "https://github.com/costinm/fval", default-features = false }

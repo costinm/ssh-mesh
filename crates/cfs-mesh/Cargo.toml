@@ -23,6 +23,11 @@ fval = { workspace = true, features = ["alloc"] }
 fs-verity = { workspace = true, features = ["merkle"] }
 hex = "0.4"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+# Companion CLI binaries built via `cargo build -p <pkg> --bins` in scripts/build.sh, flake.nix, and Dockerfile.
+# Must stay in normal [dependencies]: Cargo's feature resolver requires it (neither optional nor [dev-dependencies]) for direct `-p <pkg> --bins` builds.
+cfs-oci = { workspace = true }
+fval-gen = { workspace = true }
+nix-composefs = { workspace = true }
 
 [dev-dependencies]
 composefs = { workspace = true }

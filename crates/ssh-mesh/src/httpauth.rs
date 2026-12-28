@@ -595,7 +595,12 @@ impl HttpAuth {
             ))
             .into_response();
         }
-        let mut response = (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        let body = if *req.method() == Method::HEAD {
+            ""
+        } else {
+            "unauthorized\n"
+        };
+        let mut response = (StatusCode::UNAUTHORIZED, body).into_response();
         let headers = response.headers_mut();
         headers.append(
             header::WWW_AUTHENTICATE,

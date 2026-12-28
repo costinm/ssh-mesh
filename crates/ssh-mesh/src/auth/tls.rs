@@ -4,10 +4,12 @@ use anyhow::Result;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use log::{info, warn};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,6 +17,17 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 use x509_parser::prelude::*;
+
+/// Return the process-default rustls CryptoProvider, falling back to `ring`.
+///
+/// `ssh-mesh` intentionally uses `ring` for static musl portability; rustls 0.23.48
+/// deprecated `ring::default_provider()` solely due to lack of post-quantum support.
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+}
 
 pub struct TlsServer {
     pub acceptor: TlsAcceptor,
@@ -31,6 +44,7 @@ impl TlsServer {
         let certs = load_certs(server_cert_path)?;
         let key = load_key(server_key_path)?;
 
+        let provider = crypto_provider();
         let mut config = if let Some(ca_path) = ca_cert_path {
             let ca_certs = load_certs(ca_path)?;
             let mut root_cert_store = rustls::RootCertStore::empty();
@@ -38,13 +52,17 @@ impl TlsServer {
                 root_cert_store.add(cert)?;
             }
 
-            let verifier = WebPkiClientVerifier::builder(Arc::new(root_cert_store)).build()?;
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(root_cert_store), provider.clone())
+                    .build()?;
 
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)?
         } else {
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)?
         };
@@ -208,5 +226,172 @@ pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         }
     }
 
+    if let Ok(key_pem) = fs::read_to_string(path)
+        && let Ok(ssh_key) = ssh_key::PrivateKey::from_openssh(&key_pem)
+        && let Ok(pkcs8_pem) = super::keys::ssh_to_pkcs8_pem(&ssh_key)
+    {
+        let mut pkcs8_reader = BufReader::new(pkcs8_pem.as_bytes());
+        if let Some(rustls_pemfile::Item::Pkcs8Key(key)) = rustls_pemfile::read_one(&mut pkcs8_reader)? {
+            return Ok(PrivateKeyDer::Pkcs8(key));
+        }
+    }
+
     Err(anyhow::anyhow!("No private key found in {:?}", path))
+}
+
+fn tls_hostname() -> String {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(content) = fs::read_to_string(path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "localhost".to_string()
+}
+
+// TODO: Provision CA-signed machine certificates using a shared mesh CA
+// instead of auto-generated self-signed certificates, and reuse that CA
+// trust root more broadly (mTLS peer identity, package/CFS image
+// signatures, and workload certs).
+pub fn ensure_self_signed_tls_identity(cert_path: &Path, key_path: &Path) -> Result<bool> {
+    if cert_path.exists() && key_path.exists() {
+        return Ok(false);
+    }
+
+    if !key_path.exists() {
+        if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let ssh_key = ssh_key::PrivateKey::random(
+            &mut rand::rng(),
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256,
+            },
+        )?;
+        let pkcs8_pem = super::keys::ssh_to_pkcs8_pem(&ssh_key)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(key_path)?.write_all(pkcs8_pem.as_bytes())?;
+        super::keys::set_permissions(key_path)?;
+        info!("Generated TLS private key at {}", key_path.display());
+    }
+
+    let key_pem = fs::read_to_string(key_path)?;
+    let key_pair = match KeyPair::from_pem(&key_pem) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let ssh_key = ssh_key::PrivateKey::from_openssh(&key_pem)?;
+            let pkcs8_pem = super::keys::ssh_to_pkcs8_pem(&ssh_key)?;
+            KeyPair::from_pem(&pkcs8_pem)?
+        }
+    };
+
+    let cn = tls_hostname();
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, &cn);
+    if let Ok(dns) = cn.clone().try_into() {
+        params.subject_alt_names.push(SanType::DnsName(dns));
+    }
+    if cn != "localhost"
+        && let Ok(dns) = "localhost".to_string().try_into()
+    {
+        params.subject_alt_names.push(SanType::DnsName(dns));
+    }
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+    let cert = params.self_signed(&key_pair)?;
+    if let Some(parent) = cert_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(cert_path, cert.pem())?;
+    info!(
+        "Generated self-signed TLS certificate at {} (cn={})",
+        cert_path.display(),
+        cn
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn ensure_self_signed_tls_identity_generates_key_and_cert_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("nested").join("id_ecdsa");
+        let cert = dir.path().join("nested").join("id_ecdsa.crt");
+
+        assert!(ensure_self_signed_tls_identity(&cert, &key).unwrap());
+        assert!(key.exists());
+        assert!(cert.exists());
+        assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = TlsServer::new(&cert, &key, None, "127.0.0.1:0").unwrap();
+    }
+
+    #[test]
+    fn ensure_self_signed_tls_identity_reuses_existing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = super::super::keys::load_or_generate_keys_save(dir.path());
+        let key = dir.path().join("id_ecdsa");
+        let cert = dir.path().join("id_ecdsa.crt");
+        let original_key = fs::read(&key).unwrap();
+
+        assert!(ensure_self_signed_tls_identity(&cert, &key).unwrap());
+        assert_eq!(fs::read(&key).unwrap(), original_key);
+        assert!(cert.exists());
+        let _ = TlsServer::new(&cert, &key, None, "127.0.0.1:0").unwrap();
+    }
+
+    #[test]
+    fn ensure_self_signed_tls_identity_preserves_existing_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("id_ecdsa");
+        let cert = dir.path().join("id_ecdsa.crt");
+
+        assert!(ensure_self_signed_tls_identity(&cert, &key).unwrap());
+        let original_key = fs::read(&key).unwrap();
+        let original_cert = fs::read(&cert).unwrap();
+
+        assert!(!ensure_self_signed_tls_identity(&cert, &key).unwrap());
+        assert_eq!(fs::read(&key).unwrap(), original_key);
+        assert_eq!(fs::read(&cert).unwrap(), original_cert);
+    }
+
+    #[test]
+    fn ensure_self_signed_tls_identity_supports_openssh_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("id_ecdsa");
+        let cert = dir.path().join("id_ecdsa.crt");
+        let ssh_key = ssh_key::PrivateKey::random(
+            &mut rand::rng(),
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256,
+            },
+        )
+        .unwrap();
+        let openssh_pem = ssh_key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        fs::write(&key, openssh_pem.as_bytes()).unwrap();
+        super::super::keys::set_permissions(&key).unwrap();
+        let original_key = fs::read(&key).unwrap();
+
+        assert!(ensure_self_signed_tls_identity(&cert, &key).unwrap());
+        assert_eq!(fs::read(&key).unwrap(), original_key);
+        assert!(cert.exists());
+        let _ = TlsServer::new(&cert, &key, None, "127.0.0.1:0").unwrap();
+    }
 }

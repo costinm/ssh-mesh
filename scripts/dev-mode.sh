@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Explicit local-dev mode toggle for the sibling fval checkout.
+# Explicit local-dev mode toggle for sibling fval and nix-composefs checkouts.
 #
 #   scripts/dev-mode.sh on      write the [patch] override block into
 #                               .cargo/config.toml and install the
 #                               check-only pre-commit hook
 #   scripts/dev-mode.sh off     remove both (git-pinned standalone mode)
-#   scripts/dev-mode.sh status  show override, hook, sibling, and lockfile state
+#   scripts/dev-mode.sh status    show override, hook, sibling, and lockfile state
 #
 # Activate rust-dev (. ~/opt/rust-dev/bin/activate) before running cargo.
 set -euo pipefail
@@ -14,7 +14,7 @@ cd "$REPO"
 
 cfg="$REPO/.cargo/config.toml"
 hook_src="$REPO/scripts/pre-commit.sh"
-UPSTREAM_CRATES='^(fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel)$'
+UPSTREAM_CRATES='^(fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel|nix-composefs|cfs-9p|cfs-cas|cfs-oci|cfs-sig|composefs|composefs-sync|fs-verity|mnt-rt)$'
 
 resolve_fval() {
     local dir="${FVAL_DIR:-}"
@@ -28,6 +28,24 @@ resolve_fval() {
         done
     fi
     if [ -n "$dir" ] && [ -f "$dir/crates/fval/Cargo.toml" ]; then
+        (cd "$dir" && pwd -P)
+        return 0
+    fi
+    return 1
+}
+
+resolve_nix_composefs() {
+    local dir="${NIX_COMPOSEFS_DIR:-}"
+    if [ -z "$dir" ]; then
+        local candidate
+        for candidate in "$REPO/../../nix-composefs" "$REPO/../nix-composefs"; do
+            if [ -f "$candidate/crates/cfs-cas/Cargo.toml" ]; then
+                dir="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -n "$dir" ] && [ -f "$dir/crates/cfs-cas/Cargo.toml" ]; then
         (cd "$dir" && pwd -P)
         return 0
     fi
@@ -125,6 +143,7 @@ on)
         printf '\n' >> "$cfg"
     fi
     url="${FVAL_GIT_URL:-https://github.com/costinm/fval}"
+    cfs_url="${NIX_COMPOSEFS_GIT_URL:-https://github.com/costinm/nix-composefs}"
     cat >> "$cfg" <<EOF
 # BEGIN LOCAL DEV OVERRIDE
 [patch."$url"]
@@ -132,9 +151,25 @@ fval = { path = "$dir/crates/fval" }
 frpc = { path = "$dir/crates/frpc" }
 fval-schema = { path = "$dir/crates/fval-schema" }
 fval-convert = { path = "$dir/crates/fval-convert" }
+fval-gen = { path = "$dir/crates/fval-gen" }
 micro-cel = { path = "$dir/crates/cel" }
-# END LOCAL DEV OVERRIDE
 EOF
+    if cfs_dir="$(resolve_nix_composefs)"; then
+        cat >> "$cfg" <<EOF
+
+[patch."$cfs_url"]
+nix-composefs = { path = "$cfs_dir" }
+cfs-9p = { path = "$cfs_dir/crates/cfs-9p" }
+cfs-cas = { path = "$cfs_dir/crates/cfs-cas" }
+cfs-oci = { path = "$cfs_dir/crates/cfs-oci" }
+cfs-sig = { path = "$cfs_dir/crates/cfs-sig" }
+composefs = { path = "$cfs_dir/crates/composefs" }
+composefs-sync = { path = "$cfs_dir/crates/composefs-sync" }
+fs-verity = { path = "$cfs_dir/crates/fs-verity" }
+mnt-rt = { path = "$cfs_dir/crates/mnt-rt" }
+EOF
+    fi
+    printf '# END LOCAL DEV OVERRIDE\n' >> "$cfg"
     hd="$(hooks_dir || true)"
     if [ -n "$hd" ]; then
         mkdir -p "$hd"
@@ -147,7 +182,11 @@ EOF
             echo "dev-mode: note: leaving the existing hook at $h untouched" >&2
         fi
     fi
-    echo "dev-mode: local dev ON (fval sibling: $dir)"
+    if [ -n "${cfs_dir:-}" ]; then
+        echo "dev-mode: local dev ON (fval: $dir, nix-composefs: $cfs_dir)"
+    else
+        echo "dev-mode: local dev ON (fval sibling: $dir)"
+    fi
     ;;
 off)
     remove_block
@@ -171,6 +210,11 @@ status)
         echo "fval sibling: $dir"
     else
         echo "fval sibling: none"
+    fi
+    if cfs_dir="$(resolve_nix_composefs)"; then
+        echo "nix-composefs sibling: $cfs_dir"
+    else
+        echo "nix-composefs sibling: none"
     fi
     if [ -f "$REPO/Cargo.lock" ] && ! lock_has_dev_artifacts "$REPO/Cargo.lock"; then
         echo "lockfiles: local-dev artifacts in Cargo.lock"

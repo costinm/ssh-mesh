@@ -11,10 +11,45 @@ methods (`trace.set_level`, `mesh.lifecycle`) requiring root/admin UID (or the
 daemon's own UID when unprivileged).
 
 Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`) are
-owner-scoped: a peer may operate a service only when its UID matches the
-service's effective UID — the `[Service] User` UID when set, otherwise the
-daemon's own UID, since services without a `User` run as the daemon (root on a
-root-run daemon). Root and the SSH broker may operate any service.
+owner-scoped for regular accounts (`system`/`1000`, `shell`/`2000`, user UIDs):
+a peer may operate a service only when its UID matches the service's effective
+UID — the `[Service] User` UID when set, otherwise the daemon's own UID, since
+services without a `User` run as the daemon (root on a root-run daemon). `root`
+(`0`) and `admin` (`2900`) may operate any service across UIDs. Direct calls use
+kernel credentials. Delegated calls use the mapped account's permissions,
+including the service owner check.
+
+### SSH broker delegation
+
+At startup mesh-init reads its app `etc/auth.toml` (default for root:
+`/home/mesh-init/etc/auth.toml`). Use one exact mapping per principal:
+
+```toml
+[[peer]]
+id = "admin"
+uid = 2900
+
+[[peer]]
+email = "owner@example.org"
+uid = 3101
+
+[[peer]]
+id = "user"
+uid = 3102
+```
+
+Use the actual local account UIDs. The file and ancestors must be owned by
+root or `admin` (UID `2900`) when running as root (or root / the supervisor UID
+when unprivileged), without symlinks or group/other write access.
+Restart mesh-init to apply changes. Missing or invalid configuration denies
+delegated calls. A mapping grants the account's existing permissions.
+
+Only the `MESH_SSH_MESH_UID` socket peer can assert `from`. Mesh-init checks
+each record, ignores the wire UID, and uses the mapped account's primary GID
+(UID for numeric accounts without a passwd entry). Anonymous, unmapped,
+ambiguous and broker-UID mappings are denied. Unstamped broker requests are
+limited to `start`, `stop`, `prepare_activation`, `start_terminal` with a
+home, UID and one or three FDs, `terminal_resize` and `terminal_command`.
 
 Field tags are stable wire identities. The generated public catalog is
 `resources/tools.json`; regenerate it and `src/api.rs` after changing this
