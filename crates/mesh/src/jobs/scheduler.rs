@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -71,6 +71,7 @@ impl JobEntry {
 pub struct JobScheduler {
     jobs_dir: PathBuf,
     pub(crate) jobs: Mutex<HashMap<String, JobEntry>>,
+    declarative_keys: Mutex<HashSet<String>>,
     state: Mutex<SystemState>,
     executor: Option<Arc<dyn JobExecutor>>,
     sequence: AtomicU64,
@@ -89,6 +90,7 @@ impl JobScheduler {
         Self {
             jobs_dir: jobs_dir.into(),
             jobs: Mutex::new(HashMap::new()),
+            declarative_keys: Mutex::new(HashSet::new()),
             state: Mutex::new(SystemState::default()),
             executor: None,
             sequence: AtomicU64::new(1),
@@ -135,6 +137,70 @@ impl JobScheduler {
 
         jobs.insert(name, JobEntry::new(config));
         Ok(())
+    }
+
+    /// Reconcile declarative job definitions loaded from `<config_dir>/jobs/*.toml`.
+    ///
+    /// Preserves imperative runtime jobs (those not tracked as declarative), keeps
+    /// timers/state untouched for unchanged jobs, and removes declarative jobs whose
+    /// source files were deleted. Returns `(added, updated, removed)`.
+    pub async fn reconcile_declarative(&self, configs: Vec<JobConfig>) -> (usize, usize, usize) {
+        let mut jobs = self.jobs.lock().await;
+        let mut declarative = self.declarative_keys.lock().await;
+
+        let mut next_keys = HashSet::with_capacity(configs.len());
+        let mut added = 0;
+        let mut updated = 0;
+        let mut removed = 0;
+
+        for config in configs {
+            let name = config.name.clone();
+            if let Err(e) = crate::config::validate_service_name(&name) {
+                warn!(job = %name, error = %e, "ignoring invalid declarative job name");
+                continue;
+            }
+            if jobs.contains_key(&name) && !declarative.contains(&name) {
+                warn!(
+                    job = %name,
+                    "declarative job collides with runtime job; keeping runtime job"
+                );
+                continue;
+            }
+            next_keys.insert(name.clone());
+            if let Some(existing) = jobs.get_mut(&name) {
+                if existing.config != config {
+                    if existing.state == JobState::Running {
+                        existing.config = config;
+                    } else {
+                        let work_items = std::mem::take(&mut existing.work_items);
+                        let mut entry = JobEntry::new(config);
+                        entry.work_items = work_items;
+                        *existing = entry;
+                    }
+                    updated += 1;
+                }
+            } else {
+                jobs.insert(name, JobEntry::new(config));
+                added += 1;
+            }
+        }
+
+        let stale: Vec<String> = declarative
+            .iter()
+            .filter(|k| !next_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in stale {
+            declarative.remove(&key);
+            if jobs.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        for key in next_keys {
+            declarative.insert(key);
+        }
+
+        (added, updated, removed)
     }
 
     pub async fn enqueue(&self, job_name: &str, mut work: WorkItem) -> Result<()> {

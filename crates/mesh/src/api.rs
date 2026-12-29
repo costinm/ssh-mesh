@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Receive a supervisor freeze or unfreeze notification
+/// Receive a supervisor lifecycle transition or freeze-preparation handshake
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshLifecycleRequest {
     /// API field `action`.
@@ -16,7 +16,7 @@ pub struct MeshLifecycleRequest {
     pub observed: Option<bool>,
 }
 
-/// Receive a supervisor freeze or unfreeze notification
+/// Receive a supervisor lifecycle transition or freeze-preparation handshake
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshLifecycleResponse {
     /// API field `subscribers`.
@@ -24,7 +24,7 @@ pub struct MeshLifecycleResponse {
     pub subscribers: Option<u64>,
 }
 
-/// Receive a supervisor-accepted client socket FD via SCM_RIGHTS
+/// Receive a supervisor-accepted client socket descriptor via SCM_RIGHTS
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshAcceptedFdRequest {
     /// API field `service`.
@@ -41,7 +41,7 @@ pub struct MeshAcceptedFdRequest {
     pub context: Option<serde_json::Value>,
 }
 
-/// Receive a supervisor-accepted client socket FD via SCM_RIGHTS
+/// Receive a supervisor-accepted client socket descriptor via SCM_RIGHTS
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshAcceptedFdResponse;
 
@@ -66,11 +66,11 @@ pub struct MeshInitializeResponse {
     pub instructions: Option<String>,
 }
 
-/// Return the service's generated method catalog
+/// Return the service's public method catalog
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshToolsRequest;
 
-/// Return the service's generated method catalog
+/// Return the service's public method catalog
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshToolsResponse {
     /// API field `tools`.
@@ -78,7 +78,6 @@ pub struct MeshToolsResponse {
     pub tools: Option<Vec<serde_json::Value>>,
 }
 
-/// Acknowledge trace-subscription capability on this control endpoint
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceSubscribeRequest;
 
@@ -93,7 +92,7 @@ pub struct TraceSubscribeResponse {
     pub service: Option<String>,
 }
 
-/// Set this process's reloadable tracing EnvFilter
+/// Update this process's dynamic tracing filter
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceSetLevelRequest {
     /// API field `level`.
@@ -101,7 +100,7 @@ pub struct TraceSetLevelRequest {
     pub level: Option<String>,
 }
 
-/// Set this process's reloadable tracing EnvFilter
+/// Update this process's dynamic tracing filter
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceSetLevelResponse {
     /// API field `level`.
@@ -112,11 +111,11 @@ pub struct TraceSetLevelResponse {
     pub message: Option<String>,
 }
 
-/// Return this process's current configured tracing EnvFilter
+/// Return this process's current tracing filter
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceGetLevelRequest;
 
-/// Return this process's current configured tracing EnvFilter
+/// Return this process's current tracing filter
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceGetLevelResponse {
     /// API field `level`.
@@ -127,7 +126,6 @@ pub struct TraceGetLevelResponse {
     pub message: Option<String>,
 }
 
-/// Read a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpGetRequest {
     /// API field `content_type`.
@@ -139,7 +137,7 @@ pub struct HttpGetRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpGetResponse;
 
-/// Send a body to a resource
+/// Submit a body to a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPostRequest {
     /// API field `content_length`.
@@ -150,11 +148,11 @@ pub struct HttpPostRequest {
     pub content_type: Option<String>,
 }
 
-/// Send a body to a resource
+/// Submit a body to a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPostResponse;
 
-/// Replace a resource
+/// Create or replace a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPutRequest {
     /// API field `content_length`.
@@ -165,7 +163,7 @@ pub struct HttpPutRequest {
     pub content_type: Option<String>,
 }
 
-/// Replace a resource
+/// Create or replace a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPutResponse;
 
@@ -177,7 +175,7 @@ pub struct HttpDeleteRequest;
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpDeleteResponse;
 
-/// Read a resource selected by a body
+/// Read a resource selected by a request body
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpFetchRequest {
     /// API field `content_length`.
@@ -188,11 +186,11 @@ pub struct HttpFetchRequest {
     pub content_type: Option<String>,
 }
 
-/// Read a resource selected by a body
+/// Read a resource selected by a request body
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpFetchResponse;
 
-/// Change part of a resource
+/// Partially modify a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPatchRequest {
     /// API field `content_length`.
@@ -203,6 +201,6 @@ pub struct HttpPatchRequest {
     pub content_type: Option<String>,
 }
 
-/// Change part of a resource
+/// Partially modify a resource
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct HttpPatchResponse;

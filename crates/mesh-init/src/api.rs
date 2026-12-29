@@ -50,7 +50,7 @@ pub struct MeshInitStopRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStopResponse;
 
-/// Suspend a running service
+/// Suspend a running service via cgroup freeze
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeRequest {
     /// API field `name`.
@@ -61,11 +61,11 @@ pub struct MeshInitFreezeRequest {
     pub reason: Option<String>,
 }
 
-/// Suspend a running service
+/// Suspend a running service via cgroup freeze
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeResponse;
 
-/// Resume a frozen service
+/// Resume a frozen or freezing service
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitUnfreezeRequest {
     /// API field `name`.
@@ -73,7 +73,7 @@ pub struct MeshInitUnfreezeRequest {
     pub name: Option<String>,
 }
 
-/// Resume a frozen service
+/// Resume a frozen or freezing service
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitUnfreezeResponse;
 
@@ -111,15 +111,15 @@ pub struct MeshInitShutdownRequest;
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitShutdownResponse;
 
-/// List observed processes from the process observer
+/// List observed processes from the latest snapshot
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessesRequest;
 
-/// List observed processes from the process observer
+/// List observed processes from the latest snapshot
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessesResponse;
 
-/// Return detailed information for one process
+/// Return detailed information for one process and its cgroup hierarchy
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessRequest {
     /// API field `pid`.
@@ -127,15 +127,15 @@ pub struct MeshInitProcessRequest {
     pub pid: Option<u32>,
 }
 
-/// Return detailed information for one process
+/// Return detailed information for one process and its cgroup hierarchy
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitProcessResponse;
 
-/// Return all observed cgroups
+/// Return all observed cgroups and their memory statistics
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupsRequest;
 
-/// Return all observed cgroups
+/// Return all observed cgroups and their memory statistics
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupsResponse;
 
@@ -151,11 +151,11 @@ pub struct MeshInitCgroupRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupResponse;
 
-/// Return pressure watch state
+/// Return active per-cgroup PSI watch records
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPressureRequest;
 
-/// Return pressure watch state
+/// Return active per-cgroup PSI watch records
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPressureResponse;
 
@@ -177,7 +177,7 @@ pub struct MeshInitCgroupHighRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupHighResponse;
 
-/// Move a process to a named cgroup
+/// Move a process to a named cgroup scope
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitMoveProcessRequest {
     /// API field `pid`.
@@ -188,11 +188,11 @@ pub struct MeshInitMoveProcessRequest {
     pub cgroup_name: Option<String>,
 }
 
-/// Move a process to a named cgroup
+/// Move a process to a named cgroup scope
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitMoveProcessResponse;
 
-/// Start a terminal, managed template or compartment with seqpacket descriptors
+/// Start a terminal, managed template, or compartment with attached file descriptors
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalRequest {
     /// API field `name`.
@@ -230,11 +230,11 @@ pub struct MeshInitStartTerminalRequest {
     pub argv: Option<Vec<serde_json::Value>>,
 }
 
-/// Start a terminal, managed template or compartment with seqpacket descriptors
+/// Start a terminal, managed template, or compartment with attached file descriptors
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitStartTerminalResponse;
 
-/// Register a namespace descriptor attached to its CBOR seqpacket request
+/// Register an attached namespace descriptor for a running service
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitRegisterNamespaceRequest {
     /// API field `name`.
@@ -248,11 +248,11 @@ pub struct MeshInitRegisterNamespaceRequest {
     pub target_pid: Option<u32>,
 }
 
-/// Register a namespace descriptor attached to its CBOR seqpacket request
+/// Register an attached namespace descriptor for a running service
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitRegisterNamespaceResponse;
 
-/// Replace the mesh-init process with another program
+/// Replace the mesh-init process in place with optional root switch
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPivotRequest {
     /// API field `command`.
@@ -281,7 +281,7 @@ pub struct MeshInitPivotRequest {
     pub move_mounts: Option<bool>,
 }
 
-/// Replace the mesh-init process with another program
+/// Replace the mesh-init process in place with optional root switch
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPivotResponse;
 
@@ -300,7 +300,7 @@ pub struct MeshInitPrepareActivationRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitPrepareActivationResponse;
 
-/// Resize an active terminal session started via `start_terminal`
+/// Resize an active PTY terminal session
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitTerminalResizeRequest {
     /// API field `terminal_id`.
@@ -320,11 +320,11 @@ pub struct MeshInitTerminalResizeRequest {
     pub pix_height: Option<u32>,
 }
 
-/// Resize an active terminal session started via `start_terminal`
+/// Resize an active PTY terminal session
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitTerminalResizeResponse;
 
-/// Send a control command to an active terminal session
+/// Send a control command or signal to an active terminal session
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitTerminalCommandRequest {
     /// API field `terminal_id`.
@@ -338,7 +338,7 @@ pub struct MeshInitTerminalCommandRequest {
     pub data: Option<serde_json::Value>,
 }
 
-/// Send a control command to an active terminal session
+/// Send a control command or signal to an active terminal session
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitTerminalCommandResponse;
 
@@ -366,7 +366,7 @@ pub struct MeshInitCgroupProcsRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCgroupProcsResponse;
 
-/// Write to `/proc/<pid>/clear_refs` (requires root or admin UID)
+/// Write to /proc/<pid>/clear_refs (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitClearRefsRequest {
     /// API field `pid`.
@@ -377,11 +377,11 @@ pub struct MeshInitClearRefsRequest {
     pub value: Option<String>,
 }
 
-/// Write to `/proc/<pid>/clear_refs` (requires root or admin UID)
+/// Write to /proc/<pid>/clear_refs (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitClearRefsResponse;
 
-/// Freeze or thaw a process's cgroup (requires root or admin UID)
+/// Stop or continue a single process via SIGSTOP or SIGCONT (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeProcessRequest {
     /// API field `pid`.
@@ -392,11 +392,11 @@ pub struct MeshInitFreezeProcessRequest {
     pub freeze: Option<bool>,
 }
 
-/// Freeze or thaw a process's cgroup (requires root or admin UID)
+/// Stop or continue a single process via SIGSTOP or SIGCONT (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeProcessResponse;
 
-/// Freeze or thaw a cgroup directory (requires root or admin UID)
+/// Freeze or thaw a cgroup directory directly (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeCgroupRequest {
     /// API field `path`.
@@ -407,7 +407,7 @@ pub struct MeshInitFreezeCgroupRequest {
     pub freeze: Option<bool>,
 }
 
-/// Freeze or thaw a cgroup directory (requires root or admin UID)
+/// Freeze or thaw a cgroup directory directly (requires root or admin UID)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitFreezeCgroupResponse;
 
@@ -438,7 +438,7 @@ pub struct MeshInitConfigDirRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitConfigDirResponse;
 
-/// Inject a system or custom event into `mesh-init`'s event and trigger processor
+/// Inject a system, device, network, job, or custom event
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitEventRequest {
     /// API field `name`.
@@ -455,7 +455,7 @@ pub struct MeshInitEventRequest {
     pub event: Option<serde_json::Value>,
 }
 
-/// Inject a system or custom event into `mesh-init`'s event and trigger processor
+/// Inject a system, device, network, job, or custom event
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitEventResponse;
 
@@ -525,15 +525,15 @@ pub struct MeshInitCancelJobRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitCancelJobResponse;
 
-/// List this UID's jobs
+/// List this UID's scheduled jobs
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitListJobsRequest;
 
-/// List this UID's jobs
+/// List this UID's scheduled jobs
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitListJobsResponse;
 
-/// Queue an item for the next eligible run
+/// Queue a work item for the next eligible run of a job
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitEnqueueWorkRequest {
     /// API field `job_name`.
@@ -544,7 +544,7 @@ pub struct MeshInitEnqueueWorkRequest {
     pub work: Option<serde_json::Value>,
 }
 
-/// Queue an item for the next eligible run
+/// Queue a work item for the next eligible run of a job
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MeshInitEnqueueWorkResponse;
 

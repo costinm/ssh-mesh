@@ -4,6 +4,7 @@
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Optional service name; omit to query all loaded services.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -37,21 +38,25 @@
     "inputSchema": {
       "properties": {
         "args": {
+          "description": "Optional string array of extra arguments appended to the unit's command arguments.",
           "type": "array",
           "x-protobuf-index": 2,
           "x-protobuf-type": "array"
         },
         "context": {
+          "description": "Optional activation context object projected into service environment variables.",
           "type": "object",
           "x-protobuf-index": 4,
           "x-protobuf-type": "object"
         },
         "env": {
+          "description": "Optional string map of extra environment variables; dangerous loader variables are scrubbed unless allowed by unit config.",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"
         },
         "name": {
+          "description": "Required. Configured service name to start.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -85,11 +90,13 @@
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Required. Name of the running, frozen, or TTY-armed service or instance to stop.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "signal": {
+          "description": "Optional POSIX signal number such as 15 or 9; defaults to the unit's configured kill signal, typically SIGTERM.",
           "type": "integer",
           "x-protobuf-index": 2,
           "x-protobuf-type": "i32"
@@ -119,15 +126,17 @@
     ]
   },
   {
-    "description": "Suspend a running service",
+    "description": "Suspend a running service via cgroup freeze",
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Required. Name of the running service or instance to freeze.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "reason": {
+          "description": "Optional freeze reason: \"user\" by default requiring explicit unfreeze, or \"pressure\" which may also thaw on activity or when pressure clears. Unknown values default to \"user\".",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -157,10 +166,11 @@
     ]
   },
   {
-    "description": "Resume a frozen service",
+    "description": "Resume a frozen or freezing service",
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Required. Name of the frozen or freezing service or instance to resume.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -227,16 +237,19 @@
     "outputSchema": {
       "properties": {
         "checked": {
+          "description": "Number of services expected to be running whose freeze state was checked.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"
         },
         "failed": {
+          "description": "Count of cgroup inspection or unfreeze errors plus failed lifecycle resume notifications.",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u64"
         },
         "reconciled": {
+          "description": "Number of unexpectedly frozen service cgroups that were thawed.",
           "type": "integer",
           "x-protobuf-index": 2,
           "x-protobuf-type": "u64"
@@ -287,7 +300,7 @@
     ]
   },
   {
-    "description": "List observed processes from the process observer",
+    "description": "List observed processes from the latest snapshot",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -314,10 +327,11 @@
     ]
   },
   {
-    "description": "Return detailed information for one process",
+    "description": "Return detailed information for one process and its cgroup hierarchy",
     "inputSchema": {
       "properties": {
         "pid": {
+          "description": "Required. Target Linux process ID to inspect.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
@@ -347,7 +361,7 @@
     ]
   },
   {
-    "description": "Return all observed cgroups",
+    "description": "Return all observed cgroups and their memory statistics",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -378,6 +392,7 @@
     "inputSchema": {
       "properties": {
         "path": {
+          "description": "Required. Full cgroup v2 directory path, for example \"/sys/fs/cgroup/mesh.slice/demo.scope\".",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -407,7 +422,7 @@
     ]
   },
   {
-    "description": "Return pressure watch state",
+    "description": "Return active per-cgroup PSI watch records",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -438,16 +453,19 @@
     "inputSchema": {
       "properties": {
         "interval": {
+          "description": "Optional duration in seconds before automatically resetting memory.high back to \"max\" when > 0 and percentage >= 0.0; 0 disables automatic reset.",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u64"
         },
         "path": {
+          "description": "Required. Full cgroup v2 directory path whose memory.high limit will be adjusted.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "percentage": {
+          "description": "Required. Target memory.high as a percentage of current memory usage when >= 0.0, or a negative value to reset memory.high to \"max\".",
           "type": "number",
           "x-protobuf-index": 2,
           "x-protobuf-type": "f64"
@@ -477,15 +495,17 @@
     ]
   },
   {
-    "description": "Move a process to a named cgroup",
+    "description": "Move a process to a named cgroup scope",
     "inputSchema": {
       "properties": {
         "cgroup_name": {
+          "description": "Optional scope name created under the target process UID's delegated cgroup slice, appending \".scope\" if no dot is present; defaults to \"<comm>-<pid>.scope\".",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "pid": {
+          "description": "Required. Target Linux process ID to move.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
@@ -515,60 +535,71 @@
     ]
   },
   {
-    "description": "Start a terminal, managed template or compartment with seqpacket descriptors",
+    "description": "Start a terminal, managed template, or compartment with attached file descriptors",
     "inputSchema": {
       "properties": {
         "argv": {
+          "description": "Compartment mode only: string array with an absolute executable at index 0 followed by literal arguments. Required together with compartment; must be omitted in terminal and template modes.",
           "type": "array",
           "x-protobuf-index": 11,
           "x-protobuf-type": "array"
         },
         "command": {
+          "description": "Terminal mode only: optional shell command string executed with \"-c\" instead of starting a login shell. Must be omitted in template and compartment modes.",
           "type": "string",
           "x-protobuf-index": 8,
           "x-protobuf-type": "string"
         },
         "compartment": {
+          "description": "Compartment mode only: persistent profile name (1 to 100 ASCII letters, digits, \".\", \"_\", \"-\", starting with a letter or digit). Required together with argv; must be omitted in terminal and template modes.",
           "type": "string",
           "x-protobuf-index": 10,
           "x-protobuf-type": "string"
         },
         "context": {
+          "description": "Terminal mode only: optional activation context object projected into child environment variables. Must be omitted in template and compartment modes.",
           "type": "object",
           "x-protobuf-index": 7,
           "x-protobuf-type": "object"
         },
         "env": {
+          "description": "Terminal mode only: optional string map of extra environment variables (dangerous loader variables are scrubbed). Must be omitted or empty in template and compartment modes.",
           "type": "object",
           "x-protobuf-index": 6,
           "x-protobuf-type": "object"
         },
         "fd_count": {
+          "description": "Optional expected count of attached SCM_RIGHTS FDs: 1 or 3 in terminal mode (1 when pty is true); 1 (or omitted) in template and compartment modes.",
           "type": "integer",
           "x-protobuf-index": 9,
           "x-protobuf-type": "u32"
         },
         "gid": {
+          "description": "Optional target numeric GID in terminal mode (defaults to uid on root supervisors); must be omitted in template and compartment modes.",
           "type": "integer",
           "x-protobuf-index": 4,
           "x-protobuf-type": "u32"
         },
         "home": {
+          "description": "Home directory owned by uid. Required together with uid in terminal mode; must be omitted in template and compartment modes.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "name": {
+          "description": "Service or session name. Required in terminal mode (with home and uid) and fixed template mode; must be omitted in compartment mode.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "pty": {
+          "description": "Terminal mode only: true treats the single attached FD as a PTY slave controlling terminal. Must be false or omitted in template and compartment modes.",
           "type": "boolean",
           "x-protobuf-index": 5,
           "x-protobuf-type": "bool"
         },
         "uid": {
+          "description": "Target numeric UID. Required together with home in terminal mode; must be omitted in template and compartment modes.",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u32"
@@ -598,20 +629,23 @@
     ]
   },
   {
-    "description": "Register a namespace descriptor attached to its CBOR seqpacket request",
+    "description": "Register an attached namespace descriptor for a running service",
     "inputSchema": {
       "properties": {
         "kind": {
+          "description": "Optional namespace kind: \"net\" by default, or \"user\".",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "name": {
+          "description": "Required. Name of the running managed service.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "target_pid": {
+          "description": "Optional PID inside the namespace used for network attachment; defaults to any previously registered namespace PID or the service's main PID.",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u32"
@@ -641,45 +675,53 @@
     ]
   },
   {
-    "description": "Replace the mesh-init process with another program",
+    "description": "Replace the mesh-init process in place with optional root switch",
     "inputSchema": {
       "properties": {
         "args": {
+          "description": "Optional string array of arguments passed to the replacement executable; defaults to original startup arguments on self re-exec.",
           "type": "array",
           "x-protobuf-index": 2,
           "x-protobuf-type": "array"
         },
         "command": {
+          "description": "Optional executable path; required (and resolved inside root) when root is set. When both command and root are omitted, re-execs the original executable path.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "env": {
+          "description": "Optional string map of environment variable overrides applied before replacing the process.",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"
         },
         "move_mounts": {
+          "description": "Whether to move /dev, /sys, /run, and /proc mounts into root when not already mounted there; defaults to true.",
           "type": "boolean",
           "x-protobuf-index": 8,
           "x-protobuf-type": "bool"
         },
         "old_root": {
+          "description": "Optional directory path relative to root used as old_root when mode is \"pivot_root\".",
           "type": "string",
           "x-protobuf-index": 7,
           "x-protobuf-type": "string"
         },
         "root": {
+          "description": "Optional new root directory to switch into before executing command.",
           "type": "string",
           "x-protobuf-index": 5,
           "x-protobuf-type": "string"
         },
         "root_mode": {
+          "description": "Optional root switch mode: \"auto\" (default), \"switch_root\", or \"pivot_root\".",
           "type": "string",
           "x-protobuf-index": 6,
           "x-protobuf-type": "string"
         },
         "stop_services": {
+          "description": "Whether to stop managed services before replacing the process; defaults to true.",
           "type": "boolean",
           "x-protobuf-index": 4,
           "x-protobuf-type": "bool"
@@ -713,11 +755,13 @@
     "inputSchema": {
       "properties": {
         "context": {
+          "description": "Required. Activation context object with fields such as kind, user, command, certificate_user, peer_key_sha, client_id, and env.",
           "type": "object",
           "x-protobuf-index": 2,
           "x-protobuf-type": "object"
         },
         "name": {
+          "description": "Required. Service name whose next socket-activated connection will consume the queued context.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -747,30 +791,35 @@
     ]
   },
   {
-    "description": "Resize an active terminal session started via `start_terminal`",
+    "description": "Resize an active PTY terminal session",
     "inputSchema": {
       "properties": {
         "col_width": {
+          "description": "Required. Terminal width in columns.",
           "type": "integer",
           "x-protobuf-index": 2,
           "x-protobuf-type": "u32"
         },
         "pix_height": {
+          "description": "Terminal height in pixels, or 0 if unknown.",
           "type": "integer",
           "x-protobuf-index": 5,
           "x-protobuf-type": "u32"
         },
         "pix_width": {
+          "description": "Terminal width in pixels, or 0 if unknown.",
           "type": "integer",
           "x-protobuf-index": 4,
           "x-protobuf-type": "u32"
         },
         "row_height": {
+          "description": "Required. Terminal height in rows.",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u32"
         },
         "terminal_id": {
+          "description": "Required. Active terminal session ID returned by start_terminal.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -800,20 +849,23 @@
     ]
   },
   {
-    "description": "Send a control command to an active terminal session",
+    "description": "Send a control command or signal to an active terminal session",
     "inputSchema": {
       "properties": {
         "command": {
+          "description": "Required. Control command: \"close\", \"hup\", or \"signal\".",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "data": {
+          "description": "Optional payload object; required for command \"signal\" as {\"signal\": <i32>}.",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"
         },
         "terminal_id": {
+          "description": "Required. Active terminal session ID returned by start_terminal.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -847,6 +899,7 @@
     "inputSchema": {
       "properties": {
         "pid": {
+          "description": "Required. Target Linux process ID to inspect.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
@@ -880,6 +933,7 @@
     "inputSchema": {
       "properties": {
         "path": {
+          "description": "Required. Full cgroup v2 directory path, for example \"/sys/fs/cgroup/mesh.slice/demo.scope\".",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -909,15 +963,17 @@
     ]
   },
   {
-    "description": "Write to `/proc/<pid>/clear_refs` (requires root or admin UID)",
+    "description": "Write to /proc/<pid>/clear_refs (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "pid": {
+          "description": "Required. Target Linux process ID.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
         },
         "value": {
+          "description": "Required. Reset selector \"1\" through \"7\": 1 referenced, 2 anon, 3 file, 4 soft-dirty, 5 peak RSS, 6 huge pages, 7 applies 1 through 5 sequentially.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -947,15 +1003,17 @@
     ]
   },
   {
-    "description": "Freeze or thaw a process's cgroup (requires root or admin UID)",
+    "description": "Stop or continue a single process via SIGSTOP or SIGCONT (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "freeze": {
+          "description": "Required. True sends SIGSTOP; false sends SIGCONT.",
           "type": "boolean",
           "x-protobuf-index": 2,
           "x-protobuf-type": "bool"
         },
         "pid": {
+          "description": "Required. Target Linux process ID.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
@@ -985,15 +1043,17 @@
     ]
   },
   {
-    "description": "Freeze or thaw a cgroup directory (requires root or admin UID)",
+    "description": "Freeze or thaw a cgroup directory directly (requires root or admin UID)",
     "inputSchema": {
       "properties": {
         "freeze": {
+          "description": "Required. True freezes the cgroup; false thaws it.",
           "type": "boolean",
           "x-protobuf-index": 2,
           "x-protobuf-type": "bool"
         },
         "path": {
+          "description": "Required. Full cgroup v2 directory path.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -1027,31 +1087,37 @@
     "inputSchema": {
       "properties": {
         "action": {
+          "description": "Optional operation: \"add\", \"remove\", or \"list\" (default \"list\").",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "dir": {
+          "description": "Absolute path without \"..\" to the configuration directory; required for \"add\" and \"remove\".",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "gid": {
+          "description": "Optional GID enforced on every workload loaded from this directory (defaults to primary GID for uid, or uid if no passwd entry exists).",
           "type": "integer",
           "x-protobuf-index": 4,
           "x-protobuf-type": "u32"
         },
         "root_dir": {
+          "description": "Optional absolute path to an existing directory other than \"/\" enforced as the mount namespace root for every workload in this directory.",
           "type": "string",
           "x-protobuf-index": 5,
           "x-protobuf-type": "string"
         },
         "uid": {
+          "description": "Optional UID enforced on every workload loaded from this directory (strips unit User/Group overrides and untrusted triggers for non-root UIDs).",
           "type": "integer",
           "x-protobuf-index": 3,
           "x-protobuf-type": "u32"
         },
         "workdir": {
+          "description": "Optional absolute default working directory applied when a unit omits WorkingDirectory (resolved inside root_dir when root_dir is set).",
           "type": "string",
           "x-protobuf-index": 6,
           "x-protobuf-type": "string"
@@ -1081,25 +1147,29 @@
     ]
   },
   {
-    "description": "Inject a system or custom event into `mesh-init`'s event and trigger processor",
+    "description": "Inject a system, device, network, job, or custom event",
     "inputSchema": {
       "properties": {
         "data": {
+          "description": "Optional structured event payload object; schema depends on name (device, network, tagged job event, or custom fields).",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"
         },
         "event": {
+          "description": "Optional envelope object or string supplying fallback name, source, and data fields when top-level fields are omitted.",
           "type": "object",
           "x-protobuf-index": 4,
           "x-protobuf-type": "object"
         },
         "name": {
+          "description": "Event name or kind (for example \"high_load\", \"device.event\", \"uevent\", \"net.event\", or \"job.event\"). Required unless supplied inside event.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "source": {
+          "description": "Optional origin label (defaults to \"external\").",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -1133,56 +1203,67 @@
     "inputSchema": {
       "properties": {
         "action": {
+          "description": "Optional operation: \"register\", \"unregister\", or \"list\" (default \"list\").",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "call_method": {
+          "description": "Target \"<component>.<method>\" RPC name; required when do is \"call\".",
           "type": "string",
           "x-protobuf-index": 7,
           "x-protobuf-type": "string"
         },
         "cooldown_ms": {
+          "description": "Optional minimum interval between handler firings in milliseconds; default 1000.",
           "type": "integer",
           "x-protobuf-index": 10,
           "x-protobuf-type": "u64"
         },
         "do": {
+          "description": "Optional reaction for \"register\": \"call\", \"start\", \"restart\", \"stop\", or \"unfreeze\". Defaults to \"call\" when call_method is set, else \"start\".",
           "type": "string",
           "x-protobuf-index": 5,
           "x-protobuf-type": "string"
         },
         "event": {
+          "description": "Event name to subscribe to for \"register\" (for example \"net.event\", \"device.event\", \"uevent\", \"service.exit\", or a custom event).",
           "type": "string",
           "x-protobuf-index": 3,
           "x-protobuf-type": "string"
         },
         "match": {
+          "description": "Optional map of event field names to glob patterns (supporting \"*\" wildcards) that must all match.",
           "type": "object",
           "x-protobuf-index": 4,
           "x-protobuf-type": "object"
         },
         "name": {
+          "description": "Handler identifier: required target for \"unregister\"; optional unique name for \"register\" (defaults to \"rpc:<service>:<event>\").",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "once": {
+          "description": "Optional flag to disarm the handler after firing once; default false.",
           "type": "boolean",
           "x-protobuf-index": 11,
           "x-protobuf-type": "bool"
         },
         "params": {
+          "description": "Optional RPC parameter object passed when do is \"call\".",
           "type": "object",
           "x-protobuf-index": 8,
           "x-protobuf-type": "object"
         },
         "pass_event": {
+          "description": "Optional flag forwarding matched event fields to \"start\" (MESH_EVENT_* env vars) or \"call\" (event param); default false.",
           "type": "boolean",
           "x-protobuf-index": 9,
           "x-protobuf-type": "bool"
         },
         "service": {
+          "description": "Target managed service name; required for \"register\". Cannot be \"mesh-init\" when do is \"call\".",
           "type": "string",
           "x-protobuf-index": 6,
           "x-protobuf-type": "string"
@@ -1216,6 +1297,7 @@
     "inputSchema": {
       "properties": {
         "config": {
+          "description": "Required. Job specification object with name, schedule.periodic_secs or constraints.triggers, and either service or literal argv with optional compartment; accepts optional schedule, constraints, backoff, persisted, and save_result fields.",
           "type": "object",
           "x-protobuf-index": 1,
           "x-protobuf-type": "object"
@@ -1249,6 +1331,7 @@
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Required. Job name in the calling UID's queue.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -1278,7 +1361,7 @@
     ]
   },
   {
-    "description": "List this UID's jobs",
+    "description": "List this UID's scheduled jobs",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -1305,15 +1388,17 @@
     ]
   },
   {
-    "description": "Queue an item for the next eligible run",
+    "description": "Queue a work item for the next eligible run of a job",
     "inputSchema": {
       "properties": {
         "job_name": {
+          "description": "Required. Existing job name owned by the calling UID.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "work": {
+          "description": "Required. Work item object with unique non-comma id and optional string map data, up to 1024 serialized bytes.",
           "type": "object",
           "x-protobuf-index": 2,
           "x-protobuf-type": "object"
@@ -1347,16 +1432,19 @@
     "inputSchema": {
       "properties": {
         "name": {
+          "description": "Required. Name of the calling UID's running job.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "reschedule": {
+          "description": "Required. True to request a retry with backoff; false to mark the run succeeded.",
           "type": "boolean",
           "x-protobuf-index": 2,
           "x-protobuf-type": "bool"
         },
         "result": {
+          "description": "Optional result object with string map data and byte array blob.",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"

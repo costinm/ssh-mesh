@@ -20,7 +20,7 @@ pub struct SshMeshJsonlCallRequest {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct SshMeshJsonlCallResponse;
 
-/// Reload the HTTPS certificate files without restarting
+/// Reload HTTPS server certificates atomically without restarting
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct SshMeshCertsReloadRequest {
     /// API field `certificates`.
@@ -28,7 +28,7 @@ pub struct SshMeshCertsReloadRequest {
     pub certificates: Option<Vec<String>>,
 }
 
-/// Reload the HTTPS certificate files without restarting
+/// Reload HTTPS server certificates atomically without restarting
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct SshMeshCertsReloadResponse {
     /// API field `loaded`.

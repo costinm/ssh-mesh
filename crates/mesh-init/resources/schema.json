@@ -767,6 +767,106 @@
       "type": "object",
       "x-component-index": 3,
       "x-method-index": 29
+    },
+    {
+      "properties": {
+        "config": {
+          "type": "object",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "object"
+        },
+        "method": {
+          "const": "mesh-init.schedule_job"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 30
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.cancel_job"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 31
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.list_jobs"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 32
+    },
+    {
+      "properties": {
+        "job_name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "method": {
+          "const": "mesh-init.enqueue_work"
+        },
+        "work": {
+          "type": "object",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "object"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 33
+    },
+    {
+      "properties": {
+        "method": {
+          "const": "mesh-init.job_finished"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "reschedule": {
+          "type": "boolean",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "bool"
+        },
+        "result": {
+          "type": "object",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "object"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object",
+      "x-component-index": 3,
+      "x-method-index": 34
     }
   ]
 }

@@ -4,16 +4,19 @@
     "inputSchema": {
       "properties": {
         "method_name": {
+          "description": "RPC method name to invoke on the target socket.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "params": {
+          "description": "Optional parameter object for the target RPC.",
           "type": "object",
           "x-protobuf-index": 3,
           "x-protobuf-type": "object"
         },
         "socket_path": {
+          "description": "Filesystem path of the target component Unix socket.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -43,10 +46,14 @@
     ]
   },
   {
-    "description": "Reload the HTTPS certificate files without restarting",
+    "description": "Reload HTTPS server certificates atomically without restarting",
     "inputSchema": {
       "properties": {
         "certificates": {
+          "description": "Optional non-empty list of PEM certificate file paths replacing the active set; omit to reread the startup or previously installed paths.",
+          "items": {
+            "type": "string"
+          },
           "type": "array",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string[]"
@@ -59,6 +66,7 @@
     "outputSchema": {
       "properties": {
         "loaded": {
+          "description": "Number of certificate files validated and installed into the active SNI resolver.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u32"
@@ -86,21 +94,25 @@
     "inputSchema": {
       "properties": {
         "host": {
+          "description": "Required. Remote SSH hostname, SSH config alias, or IP address.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "port": {
+          "description": "Optional remote SSH TCP port (0 or omitted uses SSH config or default port).",
           "type": "integer",
           "x-protobuf-index": 2,
           "x-protobuf-type": "u16"
         },
         "server_key": {
+          "description": "Optional expected server public key in OpenSSH format; omit or pass empty string to verify via CA certificate, saved discovery key, or Trust-On-First-Use (TOFU).",
           "type": "string",
           "x-protobuf-index": 4,
           "x-protobuf-type": "string"
         },
         "user": {
+          "description": "Optional remote SSH username (omitted or empty uses SSH config or default user).",
           "type": "string",
           "x-protobuf-index": 3,
           "x-protobuf-type": "string"
@@ -113,6 +125,7 @@
     "outputSchema": {
       "properties": {
         "id": {
+          "description": "Unique connection identifier assigned to the new SSH client session.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"

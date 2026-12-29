@@ -9,7 +9,7 @@ use mesh::jobs::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::Arc};
 
 pub(super) fn directory() -> PathBuf {
     if let Some(dir) = std::env::var_os("MESH_INIT_JOBS_DIR") {
@@ -111,6 +111,85 @@ mod tests {
         daemon.configs.lock().get_mut("probe").unwrap().uid = Some(peer + 1);
         assert!(!daemon.run_job(job, run).await.success);
     }
+
+    #[tokio::test]
+    async fn declarative_jobs_load_reconcile_and_preserve_runtime_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("mesh-init");
+        let jobs_dir = cfg_dir.join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+
+        let job_file = jobs_dir.join("acme.toml");
+        std::fs::write(
+            &job_file,
+            "[Service]\nExecStart = \"/bin/true\"\n\n[Schedule]\nperiodic_secs = 43200\n",
+        )
+        .unwrap();
+        // Persisted runtime jobs have [JobOwner] and must be ignored by declarative loading.
+        std::fs::write(
+            jobs_dir.join("runtime.toml"),
+            "[Service]\nExecStart = \"/bin/true\"\n\n[Schedule]\nperiodic_secs = 60\n\n[JobOwner]\nuid = 1000\ngid = 1000\n",
+        )
+        .unwrap();
+
+        let entries = vec![config::ConfigDirEntry::plain(cfg_dir.to_string_lossy().into_owned())];
+        let mut services = HashMap::new();
+        let mut acme_svc = config::AppConfig::default();
+        acme_svc.name = "acme".into();
+        acme_svc.command = "/bin/true".into();
+        acme_svc.restart = config::RestartPolicy::No;
+        services.insert("acme".into(), acme_svc);
+
+        let daemon = Daemon::new(super::super::DaemonConfig {
+            config_dirs: vec![],
+            socket_path: String::new(),
+        });
+        let euid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let mut runtime_job = JobConfig::default();
+        runtime_job.name = format!("{euid}-manual");
+        runtime_job.command = "/bin/true".into();
+        runtime_job.job_owner = Some(config::JobOwner {
+            uid: euid,
+            gid,
+            service_uid: Some(euid),
+            compartment: None,
+        });
+        runtime_job.schedule = Some(config::ScheduleConfig {
+            periodic_secs: Some(3600),
+            ..Default::default()
+        });
+        daemon.jobs.schedule(runtime_job).await.unwrap();
+
+        let collected = collect_declarative_jobs(&entries, &services);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, format!("{euid}-acme"));
+        assert_eq!(collected[0].command, "acme");
+        assert!(!collected[0].persisted);
+        assert_eq!(daemon.jobs.reconcile_declarative(collected).await, (1, 0, 0));
+
+        // Unchanged reload is a no-op.
+        let collected = collect_declarative_jobs(&entries, &services);
+        assert_eq!(daemon.jobs.reconcile_declarative(collected).await, (0, 0, 0));
+
+        // Updating periodic_secs updates the existing declarative job.
+        std::fs::write(
+            &job_file,
+            "[Service]\nExecStart = \"/bin/true\"\n\n[Schedule]\nperiodic_secs = 3600\n",
+        )
+        .unwrap();
+        let collected = collect_declarative_jobs(&entries, &services);
+        assert_eq!(daemon.jobs.reconcile_declarative(collected).await, (0, 1, 0));
+
+        // Deleting acme.toml removes the declarative job while keeping runtime job.
+        std::fs::remove_file(&job_file).unwrap();
+        let collected = collect_declarative_jobs(&entries, &services);
+        assert!(collected.is_empty());
+        assert_eq!(daemon.jobs.reconcile_declarative(collected).await, (0, 0, 1));
+        let listed = daemon.jobs.list(euid).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["name"], json!("manual"));
+    }
 }
 
 #[derive(Deserialize)]
@@ -130,6 +209,155 @@ struct Spec {
     compartment: Option<String>,
     #[serde(default)]
     argv: Vec<String>,
+}
+
+fn validate_schedule(
+    schedule: &config::ScheduleConfig,
+    constraints: Option<&config::ConstraintConfig>,
+) -> Result<()> {
+    let period = schedule.periodic_secs;
+    let trigger = constraints.is_some_and(|c| !c.triggers.is_empty());
+    ensure!(
+        period.is_some_and(|p| p > 0) || (period.is_none() && trigger),
+        "expected a positive periodic_secs or recurring trigger"
+    );
+    ensure!(
+        schedule
+            .flex_secs
+            .is_none_or(|f| period.is_some_and(|p| f < p)),
+        "flex must be shorter than period"
+    );
+    ensure!(
+        period.is_some() || schedule.override_deadline_secs != Some(0),
+        "zero trigger deadline"
+    );
+    for secs in [
+        period,
+        schedule.minimum_latency_secs,
+        schedule.override_deadline_secs,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .is_some(),
+            "invalid interval"
+        );
+    }
+    Ok(())
+}
+
+/// Collect declarative service jobs from `<entry.dir>/jobs/*.toml`.
+///
+/// Precedence mirrors service loading: later trusted (`uid.is_none()`) config
+/// directories override earlier fallback directories by filename stem.
+/// Persisted runtime job files (those containing `[JobOwner]`) are skipped.
+pub(super) fn collect_declarative_jobs(
+    entries: &[config::ConfigDirEntry],
+    services: &HashMap<String, config::AppConfig>,
+) -> Vec<JobConfig> {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut jobs = Vec::new();
+
+    for entry in entries.iter().rev().filter(|e| e.uid.is_none()) {
+        let jobs_dir = Path::new(&entry.dir).join("jobs");
+        let read_dir = match std::fs::read_dir(&jobs_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(dir = %jobs_dir.display(), error = %e, "read_declarative_jobs_dir_failed");
+                continue;
+            }
+        };
+        let mut paths: Vec<PathBuf> = read_dir
+            .filter_map(|res| res.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !seen.insert(stem.clone()) {
+                continue;
+            }
+            if let Err(e) = mesh::config::validate_service_name(&stem) {
+                tracing::warn!(path = %path.display(), error = %e, "invalid_declarative_job_name");
+                continue;
+            }
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "read_declarative_job_failed");
+                    continue;
+                }
+            };
+            let parsed = match mesh::config::parse_service(&content, Some(&stem)) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "parse_declarative_job_failed");
+                    continue;
+                }
+            };
+            // Skip persisted runtime jobs written by `schedule_job` (e.g. non-root mode
+            // where `jobs_dir` coincides with `$HOME/etc/mesh-init/jobs`).
+            if parsed.job_owner.is_some() {
+                continue;
+            }
+            let Some(schedule) = parsed.schedule.clone() else {
+                tracing::warn!(path = %path.display(), "declarative_job_missing_schedule");
+                continue;
+            };
+            if let Err(e) = validate_schedule(&schedule, parsed.constraints.as_ref()) {
+                tracing::warn!(path = %path.display(), error = %e, "invalid_declarative_job_schedule");
+                continue;
+            }
+            let Some(svc) = services.get(&stem) else {
+                tracing::warn!(job = %stem, path = %path.display(), "declarative_job_service_missing");
+                continue;
+            };
+            if svc.tty_activate_on_input
+                || svc.restart != config::RestartPolicy::No
+                || svc.activation_mode == config::ServiceActivationMode::Managed
+            {
+                tracing::warn!(
+                    job = %stem,
+                    path = %path.display(),
+                    "declarative_job_requires_non_restarting_service"
+                );
+                continue;
+            }
+            jobs.push(JobConfig {
+                name: format!("{euid}-{stem}"),
+                command: stem,
+                args: Vec::new(),
+                job_owner: Some(config::JobOwner {
+                    uid: euid,
+                    gid: egid,
+                    service_uid: Some(service_uid(svc)),
+                    compartment: None,
+                }),
+                schedule: Some(schedule),
+                constraints: parsed.constraints,
+                backoff: parsed.backoff,
+                persisted: false,
+                save_result: parsed.save_result,
+                kill_signal: libc::SIGTERM,
+                ..Default::default()
+            });
+        }
+    }
+
+    jobs
 }
 
 pub(super) fn service_allowed(peer: u32, gid: u32, uid: u32, group: Option<u32>) -> bool {
@@ -229,40 +457,7 @@ impl Daemon {
                     let spec: Spec = decode(value)?;
                     let name = spec.name.clone();
                     mesh::config::validate_service_name(&name).map_err(anyhow::Error::msg)?;
-                    let period = spec.schedule.periodic_secs;
-                    let trigger = spec
-                        .constraints
-                        .as_ref()
-                        .is_some_and(|c| !c.triggers.is_empty());
-                    ensure!(
-                        period.is_some_and(|p| p > 0) || (period.is_none() && trigger),
-                        "expected a positive periodic_secs or recurring trigger"
-                    );
-                    ensure!(
-                        spec.schedule
-                            .flex_secs
-                            .is_none_or(|f| period.is_some_and(|p| f < p)),
-                        "flex must be shorter than period"
-                    );
-                    ensure!(
-                        period.is_some() || spec.schedule.override_deadline_secs != Some(0),
-                        "zero trigger deadline"
-                    );
-                    for secs in [
-                        period,
-                        spec.schedule.minimum_latency_secs,
-                        spec.schedule.override_deadline_secs,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        ensure!(
-                            std::time::Instant::now()
-                                .checked_add(std::time::Duration::from_secs(secs))
-                                .is_some(),
-                            "invalid interval"
-                        );
-                    }
+                    validate_schedule(&spec.schedule, spec.constraints.as_ref())?;
                     ensure!(
                         spec.argv.len() <= 256
                             && spec.argv.iter().map(String::len).sum::<usize>() <= 16384,

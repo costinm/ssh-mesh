@@ -10,21 +10,25 @@
     "outputSchema": {
       "properties": {
         "instructions": {
+          "description": "Optional concise usage guidance for clients and tools.",
           "type": "string",
           "x-protobuf-index": 4,
           "x-protobuf-type": "string"
         },
         "name": {
+          "description": "Canonical logical service name (for example \"mesh-init\" or \"ssh-mesh\").",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "title": {
+          "description": "Optional human-readable display title.",
           "type": "string",
           "x-protobuf-index": 3,
           "x-protobuf-type": "string"
         },
         "version": {
+          "description": "Service implementation version string.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -49,7 +53,7 @@
     "x-tier": "core"
   },
   {
-    "description": "Return the service's generated method catalog",
+    "description": "Return the service's public method catalog",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -59,6 +63,7 @@
     "outputSchema": {
       "properties": {
         "tools": {
+          "description": "Array of public method descriptor objects (name, description, component and method wire indices, and input/output schemas).",
           "type": "array",
           "x-protobuf-index": 1,
           "x-protobuf-type": "array"
@@ -93,11 +98,13 @@
     "outputSchema": {
       "properties": {
         "service": {
+          "description": "Canonical logical name of the responding service.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
         },
         "subscribed": {
+          "description": "Always true on success, confirming trace capability on this endpoint.",
           "type": "boolean",
           "x-protobuf-index": 1,
           "x-protobuf-type": "bool"
@@ -122,10 +129,11 @@
     "x-tier": "debug"
   },
   {
-    "description": "Set this process's reloadable tracing EnvFilter",
+    "description": "Update this process's dynamic tracing filter",
     "inputSchema": {
       "properties": {
         "level": {
+          "description": "Tracing filter directive string (for example \"debug\" or \"ssh_mesh=debug,warn\"). Empty string restores the startup default; omitting the field sets \"info\".",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
@@ -138,11 +146,13 @@
     "outputSchema": {
       "properties": {
         "level": {
+          "description": "Active filter string now applied to the process (non-empty custom filters may include an appended \",info\" floor for structured event counters).",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "message": {
+          "description": "Optional human-readable status message.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -167,7 +177,7 @@
     "x-tier": "debug"
   },
   {
-    "description": "Return this process's current configured tracing EnvFilter",
+    "description": "Return this process's current tracing filter",
     "inputSchema": {
       "properties": {},
       "required": [],
@@ -177,11 +187,13 @@
     "outputSchema": {
       "properties": {
         "level": {
+          "description": "Last successfully configured filter string, or the startup default if unchanged.",
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
         "message": {
+          "description": "Optional human-readable status note.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -210,6 +222,7 @@
     "inputSchema": {
       "properties": {
         "content_type": {
+          "description": "Optional accepted media type (MIME string or numeric CoAP content-format) when the resource offers multiple representations.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -240,15 +253,17 @@
     "x-tier": "core"
   },
   {
-    "description": "Send a body to a resource",
+    "description": "Submit a body to a resource",
     "inputSchema": {
       "properties": {
         "content_length": {
+          "description": "Optional number of body bytes that follow the request header on the stream.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"
         },
         "content_type": {
+          "description": "Optional media type of the request body.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -279,15 +294,17 @@
     "x-tier": "core"
   },
   {
-    "description": "Replace a resource",
+    "description": "Create or replace a resource",
     "inputSchema": {
       "properties": {
         "content_length": {
+          "description": "Optional number of body bytes that follow the request header on the stream.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"
         },
         "content_type": {
+          "description": "Optional media type of the request body.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -346,15 +363,17 @@
     "x-tier": "core"
   },
   {
-    "description": "Read a resource selected by a body",
+    "description": "Read a resource selected by a request body",
     "inputSchema": {
       "properties": {
         "content_length": {
+          "description": "Optional number of selection body bytes that follow the request header on the stream.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"
         },
         "content_type": {
+          "description": "Optional media type of the selection body.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"
@@ -385,15 +404,17 @@
     "x-tier": "core"
   },
   {
-    "description": "Change part of a resource",
+    "description": "Partially modify a resource",
     "inputSchema": {
       "properties": {
         "content_length": {
+          "description": "Optional number of patch body bytes that follow the request header on the stream.",
           "type": "integer",
           "x-protobuf-index": 1,
           "x-protobuf-type": "u64"
         },
         "content_type": {
+          "description": "Optional media type of the patch body.",
           "type": "string",
           "x-protobuf-index": 2,
           "x-protobuf-type": "string"

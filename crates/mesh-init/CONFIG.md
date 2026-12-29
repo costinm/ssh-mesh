@@ -346,6 +346,39 @@ mesh-init extension tables:
 - `[[Peer]]`: embedded auth peer. Supported fields are the same as `auth.toml`,
   including `uid`, `id`, `email`, and `delegate`.
 - `[[MeshImpersonation]]`: embedded impersonation rule with `from` and `to`.
+
+#### SSH Broker Delegation (`auth.toml`)
+
+At startup, `mesh-init` reads its app `etc/auth.toml` (default for root:
+`/home/mesh-init/etc/auth.toml`). Use one exact mapping per principal:
+
+```toml
+[[peer]]
+id = "admin"
+uid = 2900
+
+[[peer]]
+email = "owner@example.org"
+uid = 3101
+
+[[peer]]
+id = "user"
+uid = 3102
+```
+
+Use the actual local account UIDs. The file and all ancestor directories must be
+owned by `root` or `admin` (UID `2900`) when running as root (or `root` / the
+supervisor UID when unprivileged), with no symlinks and no group or other write
+access. Restart `mesh-init` to apply changes. Missing or invalid configuration
+denies delegated calls; a mapping grants only the mapped account's existing
+permissions.
+
+Only the `MESH_SSH_MESH_UID` socket peer may assert `from`. `mesh-init` checks
+each record, ignores any wire UID, and uses the mapped account's primary GID
+(or the numeric UID if no passwd entry exists). Anonymous, unmapped, ambiguous,
+and broker-UID mappings are denied. Unstamped broker requests are limited to
+`start`, `stop`, `prepare_activation`, `start_terminal` (with `home`, `uid`,
+and 1 or 3 FDs), `terminal_resize`, and `terminal_command`.
 - `[[Trigger]]`: bounded CEL policy chains attached to admission hooks:
   - Default builds evaluate pure synchronous predicates (no active calls) on
     `control.request`, `service.pre_start`, and `service.pre_stop`.
@@ -457,7 +490,7 @@ or application units are needed.
 Reserve 2000 for shell and 2900 for admin before deployment.
 See [UID settings](ENV.md#privileged-uids).
 
-The launcher sends [start_terminal](API.md#16-start_terminal--start-a-terminal-managed-template-or-compartment-with-seqpacket-descriptors)
+The launcher sends [start_terminal](API.md#16-start_terminal--start-a-terminal-managed-template-or-compartment-with-attached-file-descriptors)
 with a profile (1–100 ASCII letters, digits, `.`, `_`, `-`, starting with a
 letter or digit) and an argument vector. Every launch gets a separate cgroup.
 The profile shares one UID=GID, private HOME and `/run/user/UID`. Applications

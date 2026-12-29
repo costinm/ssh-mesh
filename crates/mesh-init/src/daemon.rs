@@ -1188,9 +1188,17 @@ impl Daemon {
         crate::netlink_route::spawn_rtnetlink_watcher(self.clone());
         crate::event_handlers::spawn_event_handler_dispatcher(self.clone());
 
-        // 3. Spawn child process manager before autostart so non-PID1 runs
-        // can register service PIDs for SIGCHLD reaping.
+        // 3. Load persisted + declarative jobs and spawn child process manager
+        // before autostart so non-PID1 runs can register service PIDs for SIGCHLD reaping.
         self.jobs.check_jobs().await?;
+        let declarative_jobs = {
+            let configs = self.configs.lock();
+            jobs::collect_declarative_jobs(&entries, &configs)
+        };
+        if !declarative_jobs.is_empty() {
+            let (added, updated, removed) = self.jobs.reconcile_declarative(declarative_jobs).await;
+            info!(added, updated, removed, "declarative_jobs_loaded");
+        }
         self.start_child_manager();
 
         // 4. Auto-start system services or start activation listeners.
@@ -3869,6 +3877,18 @@ impl Daemon {
         let replacement_handlers =
             crate::event_handlers::collect_event_handlers(&replacement, new_dirs);
         self.event_handlers.load_declarative(replacement_handlers);
+        let replacement_jobs = jobs::collect_declarative_jobs(new_dirs, &replacement);
+        let (jobs_added, jobs_updated, jobs_removed) =
+            self.jobs.reconcile_declarative(replacement_jobs).await;
+        if jobs_added + jobs_updated + jobs_removed > 0 {
+            info!(
+                added = jobs_added,
+                updated = jobs_updated,
+                removed = jobs_removed,
+                "declarative_jobs_reconciled"
+            );
+            self.wake_scheduler();
+        }
         {
             let mut services = self.services.lock();
             for name in &affected {
