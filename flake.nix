@@ -36,12 +36,29 @@
         # Filter source to Cargo/Rust files plus compile-time resources used by
         # include_str!/RustEmbed. This still excludes .git, target/, java/,
         # python/, etc.
+        rootPrefix = "${toString ./.}/";
+        relPath = path: pkgs.lib.removePrefix rootPrefix (toString path);
+
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
+            let rel = relPath path; in
             (craneLib.filterCargoSources path type)
-            || pkgs.lib.hasInfix "/resources/" (toString path)
-            || pkgs.lib.hasInfix "/web/" (toString path);
+            || pkgs.lib.hasInfix "/resources/" "/${rel}"
+            || pkgs.lib.hasInfix "/web/" "/${rel}";
+        };
+
+        distSrc = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            let rel = relPath path; in
+            (craneLib.filterCargoSources path type)
+            || pkgs.lib.hasInfix "/resources/" "/${rel}"
+            || pkgs.lib.hasInfix "/web/" "/${rel}"
+            || pkgs.lib.hasPrefix "bin/" rel
+            || pkgs.lib.hasPrefix "proto/" rel
+            || pkgs.lib.hasPrefix "crates/mesh-init/defaults/" rel
+            || rel == "scripts/build.sh";
         };
 
         nativeBuildInputs = with pkgs; [
@@ -92,51 +109,44 @@
         mkPackage = pname: cargoExtraArgs:
           craneLib.buildPackage (commonArgs // {
             inherit pname cargoArtifacts;
+            src = distSrc;
             cargoExtraArgs = cargoExtraArgs;
             cargoBuildCommand = zigBuildCommand;
+            doNotPostBuildInstallCargoBinaries = true;
+            dontPatchShebangs = true;
             buildPhaseCargoCommand = ''
-              cargoBuildLog=$(mktemp cargoBuildLogXXXX.json)
-              ${zigBuildCommand} --message-format json-render-diagnostics ${cargoExtraArgs} >"$cargoBuildLog"
+              ${zigBuildCommand} ${cargoExtraArgs}
               ${zigBuildCommand} -p fval-gen -p micro-cel -p nix-composefs -p cfs-oci --bins
             '';
-            postInstall = ''
-              target_dir="''${CARGO_TARGET_DIR:-target}/${muslTarget}/release"
-              install -Dm755 -t "$out/bin" \
-                "$target_dir/fval-gen" \
-                "$target_dir/celc" \
-                "$target_dir/cfs" \
-                "$target_dir/nix-cfs" \
-                "$target_dir/cfs-oci"
+            installPhaseCommand = ''
+              SSH_MESH_CARGO_TARGET_DIR="$(realpath "''${CARGO_TARGET_DIR:-target}")" \
+              MESH_BUILD_TARGET="${muslTarget}" \
+                bash ./scripts/build.sh dist "$TMPDIR/dist"
+              mkdir -p "$out"
+              cp -a "$TMPDIR/dist/." "$out/"
               mkdir -p "$out/share/ssh-mesh/nixos"
               cp ${./nixos/module.nix} "$out/share/ssh-mesh/nixos/module.nix"
               cp ${./nixos/example.nix} "$out/share/ssh-mesh/nixos/example.nix"
-              mkdir -p "$out/share/mesh-init/defaults"
-              cp -rL ${./crates}/mesh-init/defaults/. "$out/share/mesh-init/defaults/"
-              for app in ssh-mesh mesh-init mesh; do
-                if [ -d "${./crates}/$app/resources" ]; then
-                  mkdir -p "$out/share/mesh/schemas/$app/1"
-                  for schema in tools.json schema.json; do
-                    if [ -f "${./crates}/$app/resources/$schema" ]; then
-                      cp -L "${./crates}/$app/resources/$schema" \
-                        "$out/share/mesh/schemas/$app/1/$schema"
+              chmod -R +w "$out"
+            '';
+            postFixup = ''
+              for p in "$out"/bin/*; do
+                case "$p" in
+                  *.sh)
+                    if head -n 1 "$p" | grep -q '/nix/store/'; then
+                      echo "ERROR: ssh-mesh script $p has /nix/store shebang" >&2
+                      exit 1
                     fi
-                  done
-                  if [ -x "$out/bin/fval-gen" ] && [ -f "${./proto}/$app.proto" ]; then
-                    tmp_schema="$(mktemp)"
-                    "$out/bin/fval-gen" --proto "${./proto}/$app.proto" \
-                      --out-schema-fval "$tmp_schema"
-                    chmod 644 "$tmp_schema"
-                    mv "$tmp_schema" "$out/share/mesh/schemas/$app/1/schema.fval"
-                  elif [ -x "$out/bin/mesh-schema" ] && [ -f "$out/share/mesh/schemas/$app/1/tools.json" ]; then
-                    tmp_schema="$(mktemp)"
-                    "$out/bin/mesh-schema" export --dir "$out/share/mesh/schemas" \
-                      --format cbor "$app" > "$tmp_schema"
-                    chmod 644 "$tmp_schema"
-                    mv "$tmp_schema" "$out/share/mesh/schemas/$app/1/schema.fval"
-                  fi
+                    continue
+                    ;;
+                esac
+                test -x "$p"
+                headers=$(readelf -lW -dW "$p") || exit 1
+                if grep -Eq 'INTERP|[(]NEEDED[)]' <<< "$headers"; then
+                  echo "ERROR: ssh-mesh $p must be static" >&2
+                  exit 1
                 fi
               done
-              chmod -R +w "$out"
             '';
           });
 

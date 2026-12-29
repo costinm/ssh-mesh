@@ -218,7 +218,7 @@ dependencies = [
  "nom",
  "num-traits 0.2.19",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "time",
 ]
 
@@ -253,7 +253,7 @@ checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -559,7 +559,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfs-9p"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "tokio",
@@ -568,7 +568,7 @@ dependencies = [
 [[package]]
 name = "cfs-cas"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -603,7 +603,7 @@ dependencies = [
 [[package]]
 name = "cfs-oci"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -630,7 +630,7 @@ dependencies = [
 [[package]]
 name = "cfs-sig"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -722,7 +722,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -746,13 +746,13 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 [[package]]
 name = "composefs"
 version = "0.9.2"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "fs-verity",
  "hex",
  "rustix",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "xxhash-rust",
  "zerocopy",
 ]
@@ -764,13 +764,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6aad17a5f5c2c2f667c1c5cb543f6d6a5b5984fab651178eecc62b83008ebe6d"
 dependencies = [
  "rustix",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
 ]
 
 [[package]]
 name = "composefs-sync"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "cfs-9p",
@@ -1163,7 +1163,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1452,14 +1452,14 @@ dependencies = [
 [[package]]
 name = "fs-verity"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "composefs-ioctls",
  "hex",
  "rustix",
  "sha2 0.10.9",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "zerocopy",
 ]
 
@@ -1519,7 +1519,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2091,7 +2091,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
 ]
 
@@ -2154,7 +2154,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2169,7 +2169,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "windows-link 0.100.0",
 ]
 
@@ -2183,7 +2183,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2339,7 +2339,7 @@ dependencies = [
  "quote",
  "regex-automata",
  "regex-syntax",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2427,7 +2427,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "toml",
  "tracing",
@@ -2502,7 +2502,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "toml",
  "tracing",
@@ -2655,7 +2655,7 @@ dependencies = [
 [[package]]
 name = "mnt-rt"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "rustix",
 ]
@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "nix-composefs"
 version = "0.1.0"
-source = "git+https://github.com/costinm/nix-composefs#6689c6ed8df9085bc068a346b9cd579e2bb27b1a"
+source = "git+https://github.com/costinm/nix-composefs#5b626f8590ec7fb77c8707a4f019032f81ff3a15"
 dependencies = [
  "anyhow",
  "cfs-cas",
@@ -2955,7 +2955,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "windows",
  "windows-strings 0.5.1",
@@ -3065,7 +3065,7 @@ dependencies = [
  "pest_meta",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3114,7 +3114,7 @@ checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3346,7 +3346,7 @@ dependencies = [
  "logos",
  "miette",
  "prost-types",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
 ]
 
 [[package]]
@@ -3427,7 +3427,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "tracing",
  "web-time",
@@ -3449,7 +3449,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3789,7 +3789,7 @@ dependencies = [
  "ssh-encoding",
  "ssh-key",
  "subtle",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "typenum",
  "universal-hash 0.6.1",
@@ -3822,7 +3822,7 @@ dependencies = [
  "log",
  "serde",
  "serde_bytes",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "tokio-util",
  "wasm-bindgen-futures",
@@ -4141,7 +4141,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -4452,7 +4452,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "tokio",
  "whoami",
 ]
@@ -4619,9 +4619,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.11"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4656,7 +4656,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -4714,11 +4714,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "eed097e7ea265c0cc610729d5a2542355ca5767d9611d32047dd348bb81eb622"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.26",
 ]
 
 [[package]]
@@ -4734,13 +4734,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "9123361536d497a5b4cf8fec9ff0206aeeb0279cf109811f238a64a956fa8e16"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -4852,7 +4852,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -5061,7 +5061,7 @@ checksum = "56e3fe0775abb70cbc66b077673efaa6dcaaf562728ff553d61e82537737a554"
 dependencies = [
  "crossbeam-channel",
  "symlink",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "time",
  "tracing-subscriber",
 ]
@@ -5074,7 +5074,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -5355,7 +5355,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "wasm-bindgen-shared",
 ]
 
@@ -5815,7 +5815,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.26",
  "time",
 ]
 
@@ -5880,7 +5880,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure 0.14.0",
 ]
 
@@ -5921,7 +5921,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure 0.14.0",
 ]
 
@@ -5975,7 +5975,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]

@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 export CARGO_TARGET_DIR="${SSH_MESH_CARGO_TARGET_DIR:-$PWD/target}"
-export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export RUSTUP_AUTO_INSTALL=0
 TARGET="${MESH_BUILD_TARGET:-x86_64-unknown-linux-musl}"
 RELEASE="$CARGO_TARGET_DIR/$TARGET/release"
