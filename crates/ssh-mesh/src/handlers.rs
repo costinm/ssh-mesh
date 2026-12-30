@@ -220,9 +220,15 @@ fn mesh_routes(app_state: &AppState) -> Router<AppState> {
         .nest("/proxy", crate::generic_proxy::routes())
         .nest("/trace", crate::trace_proxy::routes())
         .route("/api/ssh/clients", get(get_ssh_clients))
+        // Manual sshc REST API is deprecated in favor of auto-translated FVal RPCs in proto/ssh-mesh.proto.
         .nest_service(
             "/api/sshc",
-            crate::sshc::sshc_routes(app_state.ssh_client_manager.clone()),
+            {
+                #[allow(deprecated)]
+                {
+                    crate::sshc::sshc_routes(app_state.ssh_client_manager.clone())
+                }
+            },
         )
         .route("/api/*path", get(serve_json))
 }
@@ -324,6 +330,8 @@ fn response_with_status(status: StatusCode, body: Body) -> Response {
     response
 }
 
+/// Deprecated: manual REST endpoint for active SSH clients; migrate to
+/// auto-translated JSON-to-FVal RPCs.
 async fn get_ssh_clients(State(app_state): State<AppState>) -> impl IntoResponse {
     let clients = app_state.ssh_server.connected_clients.lock().await;
     (StatusCode::OK, Json(clients.clone()))

@@ -14,6 +14,12 @@ pub struct MeshLifecycleRequest {
     /// API field `observed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<bool>,
+    /// API field `epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    /// API field `trim_level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_level: Option<String>,
 }
 
 /// Receive a supervisor lifecycle transition or freeze-preparation handshake
@@ -22,6 +28,15 @@ pub struct MeshLifecycleResponse {
     /// API field `subscribers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribers: Option<u64>,
+    /// API field `freeze`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<String>,
+    /// API field `epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    /// API field `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Receive a supervisor-accepted client socket descriptor via SCM_RIGHTS
@@ -66,18 +81,7 @@ pub struct MeshInitializeResponse {
     pub instructions: Option<String>,
 }
 
-/// Return the service's public method catalog
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct MeshToolsRequest;
-
-/// Return the service's public method catalog
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct MeshToolsResponse {
-    /// API field `tools`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<serde_json::Value>>,
-}
-
+/// Acknowledge trace-subscription capability on this control endpoint
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TraceSubscribeRequest;
 
@@ -125,82 +129,3 @@ pub struct TraceGetLevelResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpGetRequest {
-    /// API field `content_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-}
-
-/// Read a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpGetResponse;
-
-/// Submit a body to a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPostRequest {
-    /// API field `content_length`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_length: Option<u64>,
-    /// API field `content_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-}
-
-/// Submit a body to a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPostResponse;
-
-/// Create or replace a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPutRequest {
-    /// API field `content_length`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_length: Option<u64>,
-    /// API field `content_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-}
-
-/// Create or replace a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPutResponse;
-
-/// Remove a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpDeleteRequest;
-
-/// Remove a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpDeleteResponse;
-
-/// Read a resource selected by a request body
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpFetchRequest {
-    /// API field `content_length`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_length: Option<u64>,
-    /// API field `content_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-}
-
-/// Read a resource selected by a request body
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpFetchResponse;
-
-/// Partially modify a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPatchRequest {
-    /// API field `content_length`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_length: Option<u64>,
-    /// API field `content_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-}
-
-/// Partially modify a resource
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct HttpPatchResponse;

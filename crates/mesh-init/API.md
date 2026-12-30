@@ -1,5 +1,3 @@
-<!-- Generated from proto/mesh-init.proto via fval-gen; edit proto/mesh-init.proto instead. -->
-
 # `mesh-init` API (3)
 
 Control contract for the `mesh-init` process supervisor and isolation
@@ -22,17 +20,19 @@ Authorization tiers:
   call only the five job methods (`schedule_job`, `cancel_job`, `list_jobs`,
   `enqueue_work`, `job_finished`) scoped to their own profile.
 - Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`,
-  `register_namespace`) are owner-scoped to the service's effective UID/GID
-  (configured User/Group, else daemon UID), or privileged UIDs (`root` 0,
-  `admin` 2900, and the `ssh-mesh` broker UID). Compartment launchers may
-  also `stop`, `freeze`, and `unfreeze` instances they launched.
+  `prepare_activation`, `register_namespace`) are owner-scoped to the
+  service's effective UID/GID (configured User/Group, else daemon UID), or
+  privileged UIDs (`root` 0, `admin` 2900, and the `ssh-mesh` broker UID).
+  Compartment launchers may also `stop`, `freeze`, and `unfreeze` instances
+  they launched. For unknown service names, `prepare_activation` requires a
+  privileged UID or the daemon's own UID.
 - Daemon admin methods (`reload`, `shutdown`, `event`) require `root` (0) or
   `admin` (2900) on a root supervisor, or `root`/daemon UID when unprivileged.
 - `pivot` and mutating `config_dir` actions require `root` (0) on a root
   supervisor, or `root`/daemon UID when unprivileged.
 - `reconcile` and mutating observer methods (`cgroup_high`, `move_process`,
   `clear_refs`, `freeze_process`, `freeze_cgroup`) require `root` (0) or
-  `admin` (2900).
+  `admin` (2900) on a root supervisor, or `root`/daemon UID when unprivileged.
 
 Except for `reconcile`, responses currently carry untagged structured
 payloads inside the RPC response envelope as documented per method.
@@ -120,7 +120,8 @@ changed: N}`.
 
 **Response:** [`MeshInitReconcileResponse`](#meshinitreconcileresponse)
 
-Requires `root` (0) or `admin` (2900). Inspects all services expected to be
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. Inspects all services expected to be
 running, thaws any whose cgroup is unexpectedly frozen, and delivers an
 ordered pair of external `freeze` (`observed=true`) then `unfreeze`
 (`observed=false`) `mesh.lifecycle` notifications to each candidate so
@@ -176,18 +177,20 @@ pressure-policy level or policy action history.
 
 **Request:** [`MeshInitCgroupHighRequest`](#meshinitcgrouphighrequest)
 
-Requires `root` (0) or `admin` (2900). Reads `memory.current` in the full
-cgroup path `path` and sets `memory.high` to
-`floor(current * percentage / 100)` (or `"max"` when `percentage < 0`).
-When `interval > 0` and `percentage >= 0`, schedules an asynchronous reset
-to `"max"` after `interval` seconds. Returns an empty success
-acknowledgement.
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. `path` must canonicalize to a strict
+subdirectory under `/sys/fs/cgroup`. Reads `memory.current` in `path` and
+sets `memory.high` to `floor(current * percentage / 100)` (or `"max"` when
+`percentage < 0`). When `interval > 0` and `percentage >= 0`, schedules an
+asynchronous reset to `"max"` after `interval` seconds. Returns an empty
+success acknowledgement.
 
 ## 13. `move_process` — Move a process to a named cgroup scope
 
 **Request:** [`MeshInitMoveProcessRequest`](#meshinitmoveprocessrequest)
 
-Requires `root` (0) or `admin` (2900). Creates (if absent) a scope named
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. Creates (if absent) a scope named
 `cgroup_name` (default `<comm>-<pid>.scope`, appending `.scope` when no dot
 is present) under the target process UID's delegated slice and writes `pid`
 to its `cgroup.procs`. Existing memory charges stay with the prior cgroup.
@@ -249,6 +252,8 @@ preserving PID (including PID 1).
 
 **Request:** [`MeshInitPrepareActivationRequest`](#meshinitprepareactivationrequest)
 
+Owner-scoped to the target service's UID/GID (or privileged UID); for
+unknown service names, requires a privileged UID or the daemon's own UID.
 Appends `context` to a per-service FIFO queue (capped at 32 entries per
 service, dropping oldest, and 1024 entries globally across all services —
 returning an error at the global cap) to be consumed by the next
@@ -291,31 +296,35 @@ Read-only (blocked for compartment peers). Takes a full cgroup v2 directory
 path and returns an array of `ProcessInfo` records for PIDs listed in its
 `cgroup.procs` (empty array if unreadable or empty).
 
-## 24. `clear_refs` — Write to /proc/<pid>/clear_refs (requires root or admin UID)
+## 24. `clear_refs` — Write to /proc/<pid>/clear_refs
 
 **Request:** [`MeshInitClearRefsRequest`](#meshinitclearrefsrequest)
 
-Requires `root` (0) or `admin` (2900). Writes validated reset value
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. Writes validated reset value
 `"1"`–`"6"` (or `"1"` through `"5"` sequentially for `"7"`) to
 `/proc/<pid>/clear_refs`. Returns `{message}`.
 
-## 25. `freeze_process` — Stop or continue a single process via SIGSTOP or SIGCONT (requires root or admin UID)
+## 25. `freeze_process` — Stop or continue a single process via SIGSTOP or SIGCONT
 
 **Request:** [`MeshInitFreezeProcessRequest`](#meshinitfreezeprocessrequest)
 
-Requires `root` (0) or `admin` (2900). Sends `SIGSTOP` (`freeze=true`) or
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. Sends `SIGSTOP` (`freeze=true`) or
 `SIGCONT` (`freeze=false`) directly to `pid`. Does not freeze the process's
 cgroup and bypasses managed service lifecycle state. Returns an empty
 success acknowledgement.
 
-## 26. `freeze_cgroup` — Freeze or thaw a cgroup directory directly (requires root or admin UID)
+## 26. `freeze_cgroup` — Freeze or thaw a cgroup directory directly
 
 **Request:** [`MeshInitFreezeCgroupRequest`](#meshinitfreezecgrouprequest)
 
-Requires `root` (0) or `admin` (2900). Takes a full cgroup v2 directory
-path and writes `"1"` (`freeze=true`) or `"0"` (`freeze=false`) directly to
-its `cgroup.freeze` file, bypassing managed service lifecycle state and
-notifications. Returns an empty success acknowledgement.
+Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+daemon UID when unprivileged. `path` must canonicalize to a strict
+subdirectory under `/sys/fs/cgroup`. Writes `"1"` (`freeze=true`) or `"0"`
+(`freeze=false`) directly to its `cgroup.freeze` file, bypassing managed
+service lifecycle state and notifications. Returns an empty success
+acknowledgement.
 
 ## 27. `config_dir` — Add, remove, or list runtime configuration directories
 
@@ -363,55 +372,69 @@ returning `{unregistered: bool, name}`. `"list"` returns `{handlers}`
 containing active declarative and dynamic descriptors visible to the
 caller.
 
-## 30. `schedule_job` — Register a periodic or event-triggered job
+## 30. `schedule_job` — Register a periodic, delayed, deadline-bounded, or event-triggered job
 
-**Request:** [`MeshInitScheduleJobRequest`](#meshinitschedulejobrequest)
+**Request:** [`JobSpec`](#jobspec)
+**Response:** [`MeshInitScheduleJobResponse`](#meshinitschedulejobresponse)
 
 Available to local peers (including compartment UIDs `10000`–`19999`,
 scoped to their own profile) under a root supervisor, or to the daemon's
-own UID when unprivileged. Registers a periodic (`schedule.periodic_secs >
-0`) or trigger-driven (`constraints.triggers`) job unique within the
-calling UID's queue. Rejects unknown fields in `config`, non-restarting,
+own UID when unprivileged. Accepts flat `JobSpec` fields (`name`, either
+`service` or literal `argv` with optional `compartment`, plus `schedule`,
+`constraints`, `backoff`, `save_result`, `priority`) requiring a positive
+`schedule.periodic_secs`, `schedule.minimum_latency_secs`,
+`schedule.override_deadline_secs`, or non-empty `constraints.triggers`.
+Auto-persists admitted runtime jobs with supervisor-recorded `JobOwner`
+credentials in `MESH_INIT_JOBS_DIR` (preserving caller UID/GID with no
+extra permissions) and removes persisted state on terminal completion,
+max-retry failure, or cancellation. Rejects unknown fields, non-restarting,
 TTY-activated, or managed-template targets for `service` jobs, root `argv`
 jobs (root jobs must target a configured service), overrides on service
 jobs, and `argv` exceeding 256 items or 16 KiB total. Service job
 authorization: callers may target their own UID/GID units; `system` (1000)
 may also target compartment UIDs (`10000`–`19999`); `root` and `admin` may
-target any unit. Returns `{scheduled: true, name}` acknowledging admission
-only.
+target any unit. Returns `MeshInitScheduleJobResponse` (`{scheduled: true,
+name}`) acknowledging admission only.
 
 ## 31. `cancel_job` — Remove a job submitted by this UID
 
 **Request:** [`MeshInitCancelJobRequest`](#meshinitcanceljobrequest)
+**Response:** [`MeshInitCancelJobResponse`](#meshinitcanceljobresponse)
 
-Removes the named job from the calling UID's queue. Returns
-`{cancelled: bool}` (`false` if absent). Already-running instances of the
+Removes the named job and any auto-persisted definition/pending work from
+the calling UID's queue. Returns `MeshInitCancelJobResponse`
+(`{cancelled: bool}`, `false` if absent). Already-running instances of the
 job are not terminated.
 
 ## 32. `list_jobs` — List this UID's scheduled jobs
 
-Returns `{jobs}` containing entries owned by the calling UID, each with
-`{name, state, work_count, failures, next_eligible}` (Unix timestamp in
-seconds or null).
+**Response:** [`MeshInitListJobsResponse`](#meshinitlistjobsresponse)
+
+Returns `MeshInitListJobsResponse` (`{jobs}`) containing `JobStatus`
+entries owned by the calling UID (`name`, `state`, `work_count`,
+`failures`, `next_eligible` Unix timestamp in seconds or null).
 
 ## 33. `enqueue_work` — Queue a work item for the next eligible run of a job
 
 **Request:** [`MeshInitEnqueueWorkRequest`](#meshinitenqueueworkrequest)
+**Response:** [`MeshInitEnqueueWorkResponse`](#meshinitenqueueworkresponse)
 
-Appends a work item (`id` without commas, optional string map `data`,
-serialized JSON <= 1024 bytes) to an existing job owned by the calling UID.
-Returns `{queued: true}`. Dispatched runs receive queued items via
-`MESH_JOB_WORK_ITEMS` and `MESH_JOB_WORK_JSON`; failed runs retain their
-work items.
+Appends a `WorkItem` (`id` without commas, optional string map `data`,
+serialized JSON <= 1024 bytes) to an existing job (`name`) owned by the
+calling UID. Returns `MeshInitEnqueueWorkResponse` (`{queued: true}`).
+Dispatched runs receive queued items via `MESH_JOB_WORK_ITEMS` and
+`MESH_JOB_WORK_JSON`; failed runs retain their work items.
 
 ## 34. `job_finished` — Report results for the submitting UID's running job
 
 **Request:** [`MeshInitJobFinishedRequest`](#meshinitjobfinishedrequest)
+**Response:** [`MeshInitJobFinishedResponse`](#meshinitjobfinishedresponse)
 
-Reports completion status and optional result (`data` string map and `blob`
-byte array) for the calling UID's currently running job. Returns
-`{reported: true}`. Accepted at most once per run; process exit completes
-the run even without a report (nonzero exit requests a retry).
+Reports completion status and optional `WorkResult` (`data` string map and
+`blob` byte array) for the calling UID's currently running job. Returns
+`MeshInitJobFinishedResponse` (`{reported: true}`). Accepted at most once
+per run; process exit completes the run even without a report (nonzero exit
+requests a retry).
 
 
 # Types
@@ -665,13 +688,87 @@ Register, unregister, or list event-driven service handlers.
 | 10 | `cooldown_ms` | `u64` | no |  |  | Optional minimum interval between handler firings in milliseconds; default 1000. |
 | 11 | `once` | `bool` | no |  |  | Optional flag to disarm the handler after firing once; default false. |
 
-## `MeshInitScheduleJobRequest`
+## `ScheduleConfig`
 
-Register a periodic or event-triggered job in the calling UID's queue.
+Timing schedule for periodic, delayed, or deadline-bounded jobs.
 
 | Tag | Field | Type | Required | Default | Max | Description |
 |---:|---|---|---|---|---|---|
-| 1 | `config` | `object` | no |  |  | Required. Job specification object with name, schedule.periodic_secs or constraints.triggers, and either service or literal argv with optional compartment; accepts optional schedule, constraints, backoff, persisted, and save_result fields. |
+| 1 | `periodic_secs` | `u64` | no |  |  | Periodic execution interval in seconds (> 0 for recurring timer jobs). |
+| 2 | `flex_secs` | `u64` | no |  |  | Optional flex window before period end in seconds (must be < periodic_secs). |
+| 3 | `minimum_latency_secs` | `u64` | no |  |  | Optional minimum delay in seconds before the first eligible run. |
+| 4 | `override_deadline_secs` | `u64` | no |  |  | Optional maximum delay in seconds after which the job runs even if constraints are unmet (non-zero when periodic_secs is unset). |
+
+## `ConstraintConfig`
+
+Runtime host and event constraints gating when a job may execute.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `network_type` | `string` | no |  |  | Network requirement: "" or "none" (default), "any", "unmetered", "not_roaming", or "cellular". |
+| 2 | `requires_charging` | `bool` | no |  |  | Require external power / charging. |
+| 3 | `requires_device_idle` | `bool` | no |  |  | Require the host to be idle. |
+| 4 | `requires_battery_not_low` | `bool` | no |  |  | Require battery level not low. |
+| 5 | `requires_storage_not_low` | `bool` | no |  |  | Require storage not low. |
+| 6 | `triggers` | `string[]` | no |  |  | Event names that trigger execution when delivered via mesh-init.event. |
+| 7 | `trigger_max_delay_secs` | `u64` | no |  |  | Optional maximum trigger batching delay in seconds. |
+| 8 | `custom` | `map<string, bool>` | no |  |  | Custom boolean condition flags that must all match current host state. |
+
+## `BackoffConfig`
+
+Retry backoff policy applied after failed or rescheduled job runs.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `initial_secs` | `u64` | no |  |  | Initial retry delay in seconds (defaults to 1 when omitted or 0). |
+| 2 | `policy` | `string` | no |  |  | Retry backoff policy: "exponential" (default when omitted or empty) or "linear". |
+| 3 | `max_retries` | `u32` | no |  |  | Optional maximum retry attempts (0 or omitted means unlimited). |
+| 4 | `max_secs` | `u64` | no |  |  | Maximum retry delay ceiling in seconds (defaults to 86400 when omitted or 0). |
+
+## `JobSpec`
+
+Canonical job activation specification shared by declarative
+`<config_dir>/jobs/<name>.toml` files and `mesh-init.schedule_job`.
+
+A job with an activation condition or trigger is conceptually the same
+activation model as a regular service with an activation trigger.
+
+Declarative files under `<config_dir>/jobs/*.toml` are persistent
+operator/admin configuration reconciled on reload (never modified by RPC),
+targeting explicit configured services (which alone may run under configured
+service UIDs or permissions). In declarative files, `name` and `service`
+default to the filename stem when omitted, and `[owner]`/`[JobOwner]`,
+`argv`, and `compartment` are rejected.
+
+Jobs submitted via RPC are runtime activations: `mesh-init` auto-persists
+active jobs together with supervisor-recorded `JobOwner` credentials in its
+private state directory (`MESH_INIT_JOBS_DIR`, default `/var/lib/mesh-init/jobs`
+for root or `$XDG_STATE_HOME/mesh-init/jobs` / `$HOME/.local/state/mesh-init/jobs`
+non-root) so they survive supervisor restarts, and removes that state on
+terminal completion, max-retry failure, or cancellation. Persisted runtime
+jobs strictly preserve the submitting caller's UID/GID and cannot run as a
+different identity or gain any extra permissions.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `name` | `string` | no |  |  | Unique job name within the owning UID's queue (required on RPC; defaults to filename stem in declarative job files). |
+| 2 | `service` | `string` | no |  |  | Target configured non-restarting, non-TTY, non-managed service name. Mutually exclusive with `argv` and `compartment` (defaults to filename stem in declarative job files when `argv` is empty). |
+| 3 | `compartment` | `string` | no |  |  | Optional compartment profile name for literal `argv` execution. Mutually exclusive with `service`. |
+| 4 | `argv` | `string[]` | no |  |  | Literal executable at index 0 (absolute path) followed by literal arguments (max 256 items, 16 KiB total). Mutually exclusive with `service`; rejected for root callers. |
+| 5 | `schedule` | `ScheduleConfig` | no |  |  | Timing schedule (periodic interval, flex window, minimum latency, override deadline). |
+| 6 | `constraints` | `ConstraintConfig` | no |  |  | Optional execution constraints and event triggers. |
+| 7 | `backoff` | `BackoffConfig` | no |  |  | Optional retry backoff policy on failure or reschedule. |
+| 8 | `save_result` | `bool` | no |  |  | Retain completed work-item results reported via `job_finished` under the job's private state directory. |
+| 9 | `priority` | `u32` | no |  |  | Scheduling priority order (lower values dispatch earlier; default 0). |
+
+## `MeshInitScheduleJobResponse`
+
+Acknowledgement returned after admitting a job into the calling UID's queue.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `scheduled` | `bool` | no |  |  | True when the job was admitted. |
+| 2 | `name` | `string` | no |  |  | Registered job name within the calling UID's queue. |
 
 ## `MeshInitCancelJobRequest`
 
@@ -681,14 +778,70 @@ Remove a scheduled job from the calling UID's queue.
 |---:|---|---|---|---|---|---|
 | 1 | `name` | `string` | no |  |  | Required. Job name in the calling UID's queue. |
 
+## `MeshInitCancelJobResponse`
+
+Result of attempting to cancel a scheduled job.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `cancelled` | `bool` | no |  |  | True if a job with this name existed in the calling UID's queue and was removed. |
+
+## `JobStatus`
+
+Runtime status summary for one job owned by the calling UID.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `name` | `string` | no |  |  | Job name within the calling UID's queue. |
+| 2 | `state` | `string` | no |  |  | Current lifecycle state: "pending", "running", "completed", or "failed". |
+| 3 | `work_count` | `u32` | no |  |  | Number of queued work items waiting for delivery. |
+| 4 | `failures` | `u32` | no |  |  | Consecutive failure count since the last successful run. |
+| 5 | `next_eligible` | `u64` | no |  |  | Earliest next eligible run as a Unix timestamp in seconds (0 or omitted when immediately eligible or unscheduled). |
+
+## `MeshInitListJobsResponse`
+
+List of jobs owned by the calling UID.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `jobs` | `JobStatus[]` | no |  |  | Jobs owned by the calling UID. |
+
+## `WorkItem`
+
+Queued work payload delivered to the next eligible run of a job (and persisted under `<state_dir>/jobs/<key>/work/<id>.toml`).
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `id` | `string` | no |  |  | Unique work item identifier within the job (valid service-name characters, no commas). |
+| 2 | `data` | `map<string, string>` | no |  |  | Optional key-value string payload (total serialized item <= 1024 bytes). |
+| 3 | `enqueued_at` | `string` | no |  |  | Supervisor-assigned RFC 3339 enqueue timestamp (persisted metadata; overwritten by mesh-init on enqueue). |
+| 4 | `delivery_count` | `u32` | no |  |  | Supervisor-tracked delivery attempt count (persisted metadata; managed by mesh-init). |
+
 ## `MeshInitEnqueueWorkRequest`
 
 Enqueue a work item for the next eligible run of a job.
 
 | Tag | Field | Type | Required | Default | Max | Description |
 |---:|---|---|---|---|---|---|
-| 1 | `job_name` | `string` | no |  |  | Required. Existing job name owned by the calling UID. |
-| 2 | `work` | `object` | no |  |  | Required. Work item object with unique non-comma id and optional string map data, up to 1024 serialized bytes. |
+| 1 | `name` | `string` | no |  |  | Required. Existing job name owned by the calling UID. |
+| 2 | `work` | `WorkItem` | no |  |  | Required. Work item payload (serialized JSON <= 1024 bytes). |
+
+## `MeshInitEnqueueWorkResponse`
+
+Acknowledgement returned after enqueueing a work item.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `queued` | `bool` | no |  |  | True when the work item was accepted into the job's queue. |
+
+## `WorkResult`
+
+Optional completion result reported by a running job (and persisted under `<state_dir>/jobs/<key>/completed/<id>_result.toml` when `save_result` is true).
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `data` | `map<string, string>` | no |  |  | Optional key-value string result metadata. |
+| 2 | `blob` | `bytes` | no |  |  | Optional raw binary result payload. |
 
 ## `MeshInitJobFinishedRequest`
 
@@ -698,7 +851,15 @@ Report completion status and optional result data for a running job.
 |---:|---|---|---|---|---|---|
 | 1 | `name` | `string` | no |  |  | Required. Name of the calling UID's running job. |
 | 2 | `reschedule` | `bool` | no |  |  | Required. True to request a retry with backoff; false to mark the run succeeded. |
-| 3 | `result` | `object` | no |  |  | Optional result object with string map data and byte array blob. |
+| 3 | `result` | `WorkResult` | no |  |  | Optional structured result payload. |
+
+## `MeshInitJobFinishedResponse`
+
+Acknowledgement returned after recording a job completion report.
+
+| Tag | Field | Type | Required | Default | Max | Description |
+|---:|---|---|---|---|---|---|
+| 1 | `reported` | `bool` | no |  |  | True when the completion report was recorded. |
 
 ## `Empty`
 

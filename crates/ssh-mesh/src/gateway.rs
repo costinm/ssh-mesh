@@ -24,9 +24,10 @@ use mesh::{
 use quic_link::AssocCryptoConfig;
 
 const SSH_MESH_COMPONENT: u32 = 4;
-const METHOD_SSH_MESH_JSONL_CALL: u32 = 1;
 const METHOD_SSH_MESH_CERTS_RELOAD: u32 = 2;
 const METHOD_SSH_MESH_SSHC_CONNECT: u32 = 3;
+const METHOD_SSH_MESH_SSHC_EXEC: u32 = 4;
+const METHOD_SSH_MESH_SSHC_FORWARD: u32 = 5;
 
 #[derive(Clone)]
 struct SshMeshAdmin {
@@ -65,8 +66,9 @@ impl GatewayHandler {
         self
     }
 
-    /// Enable local `ssh-mesh` admin RPC methods (`certs/reload`, `sshc/connect`).
-    /// Attach only on local peer-UID-authorized IPC listeners.
+    /// Enable local `ssh-mesh` admin RPC methods (`certs_reload`, `sshc_connect`,
+    /// `sshc_exec`, `sshc_forward`; legacy `certs/reload`, `sshc/connect` aliases
+    /// remain accepted). Attach only on local peer-UID-authorized IPC listeners.
     pub fn with_admin(
         mut self,
         manager: Arc<crate::sshc::SshClientManager>,
@@ -186,32 +188,12 @@ impl GatewayHandler {
                     )
                 })));
             }
-            let is_tools = match &record.method {
-                NameOrTag::Name(m) => m == "tools" || m == "mesh.tools",
-                NameOrTag::Tag(t) => *t == mesh::generated_api_ids::METHOD_MESH_TOOLS,
-            };
-            if is_tools {
-                return Ok(Some((!one_way).then(|| {
-                    mesh::wire::response_ok(
-                        req_id,
-                        serde_json::json!({ "tools": ssh_mesh_compile_time_tools() }),
-                    )
-                })));
-            }
             let is_lifecycle = match &record.method {
                 NameOrTag::Name(m) => m == "lifecycle" || m == "mesh.lifecycle",
                 NameOrTag::Tag(t) => *t == mesh::generated_api_ids::METHOD_MESH_LIFECYCLE,
             };
             if is_lifecycle {
-                let mut fields = serde_json::Map::new();
-                for (name, tag) in [("action", 1_u32), ("cause", 2_u32), ("observed", 3_u32)] {
-                    if let Some(value) = probe_field(record, tag, name) {
-                        fields.insert(name.to_owned(), value.clone());
-                    }
-                }
-                let reply = match serde_json::from_value::<mesh::lifecycle::LifecycleEvent>(
-                    Value::Object(fields),
-                ) {
+                let reply = match mesh::lifecycle::LifecycleEvent::from_tagged_record(record) {
                     Ok(event) => mesh::wire::response_ok(
                         req_id,
                         serde_json::json!({ "1": mesh::lifecycle::publish(event) }),
@@ -236,7 +218,12 @@ impl GatewayHandler {
             return Ok(None);
         }
         let is_certs_reload = match &record.method {
-            NameOrTag::Name(m) => m == "certs/reload" || m == "ssh-mesh.certs/reload",
+            NameOrTag::Name(m) => {
+                m == "certs_reload"
+                    || m == "ssh-mesh.certs_reload"
+                    || m == "certs/reload"
+                    || m == "ssh-mesh.certs/reload"
+            }
             NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_CERTS_RELOAD,
         };
         if is_certs_reload {
@@ -283,7 +270,12 @@ impl GatewayHandler {
         }
 
         let is_sshc_connect = match &record.method {
-            NameOrTag::Name(m) => m == "sshc/connect" || m == "ssh-mesh.sshc/connect",
+            NameOrTag::Name(m) => {
+                m == "sshc_connect"
+                    || m == "ssh-mesh.sshc_connect"
+                    || m == "sshc/connect"
+                    || m == "ssh-mesh.sshc/connect"
+            }
             NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_SSHC_CONNECT,
         };
         if is_sshc_connect {
@@ -293,7 +285,7 @@ impl GatewayHandler {
                     return Ok(Some((!one_way).then(|| {
                         mesh::wire::response_error(
                             req_id,
-                            serde_json::json!({"error": "sshc/connect requires `host`"}),
+                            serde_json::json!({"error": "sshc_connect requires `host`"}),
                         )
                     })));
                 }
@@ -315,6 +307,34 @@ impl GatewayHandler {
             let server_key = probe_str(record, 4, "server_key").unwrap_or("");
             let reply = match admin.manager.connect(&host, port, user, server_key).await {
                 Ok(id) => mesh::wire::response_ok(req_id, serde_json::json!({ "id": id })),
+                Err(e) => {
+                    mesh::wire::response_error(req_id, serde_json::json!({ "error": e.to_string() }))
+                }
+            };
+            return Ok(Some((!one_way).then_some(reply)));
+        }
+
+        if is_local_sshc_exec_record(record) {
+            return Ok(Some((!one_way).then(|| {
+                mesh::wire::response_error(
+                    req_id,
+                    serde_json::json!({
+                        "error": "sshc_exec requires FVal stream mode or 1/3 SCM_RIGHTS file descriptors (unbounded buffered output is not supported)"
+                    }),
+                )
+            })));
+        }
+
+        let is_sshc_forward = match &record.method {
+            NameOrTag::Name(m) => m == "sshc_forward" || m == "ssh-mesh.sshc_forward",
+            NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_SSHC_FORWARD,
+        };
+        if is_sshc_forward {
+            let reply = match handle_sshc_forward_record(admin, record).await {
+                Ok((actual_port, id)) => mesh::wire::response_ok(
+                    req_id,
+                    serde_json::json!({ "actual_port": actual_port, "id": id }),
+                ),
                 Err(e) => {
                     mesh::wire::response_error(req_id, serde_json::json!({ "error": e.to_string() }))
                 }
@@ -1041,52 +1061,6 @@ async fn try_serve_files_seqpacket(
     }
 }
 
-fn ssh_mesh_compile_time_tools() -> Vec<Value> {
-    serde_json::json!([
-        {
-            "name": "ssh-mesh.jsonl_call",
-            "x-component-index": SSH_MESH_COMPONENT,
-            "x-method-index": METHOD_SSH_MESH_JSONL_CALL,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "socket_path": { "type": "string", "x-protobuf-index": 1 },
-                    "method_name": { "type": "string", "x-protobuf-index": 2 },
-                    "params": { "type": "object", "x-protobuf-index": 3 }
-                }
-            }
-        },
-        {
-            "name": "ssh-mesh.certs/reload",
-            "x-component-index": SSH_MESH_COMPONENT,
-            "x-method-index": METHOD_SSH_MESH_CERTS_RELOAD,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "certificates": { "type": "array", "x-protobuf-index": 1 }
-                }
-            }
-        },
-        {
-            "name": "ssh-mesh.sshc/connect",
-            "x-component-index": SSH_MESH_COMPONENT,
-            "x-method-index": METHOD_SSH_MESH_SSHC_CONNECT,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "host": { "type": "string", "x-protobuf-index": 1 },
-                    "port": { "type": "integer", "x-protobuf-index": 2 },
-                    "user": { "type": "string", "x-protobuf-index": 3 },
-                    "server_key": { "type": "string", "x-protobuf-index": 4 }
-                }
-            }
-        }
-    ])
-    .as_array()
-    .cloned()
-    .unwrap_or_default()
-}
-
 fn seqpacket_target_path(target: &str) -> Option<std::path::PathBuf> {
     if let Some(path) = target.strip_prefix("seqpacket://") {
         return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
@@ -1348,6 +1322,53 @@ fn resolve_forward_target(node: &MeshNode, to: &str) -> Result<ResolvedForwardTa
     })
 }
 
+fn resolve_probe_target_with_link(
+    node: &MeshNode,
+    effective_target: &str,
+    link: Option<&str>,
+) -> Result<ResolvedForwardTarget> {
+    let Some(raw_link) = link.map(str::trim).filter(|s| !s.is_empty()) else {
+        return resolve_forward_target(node, effective_target);
+    };
+    if has_explicit_transport_scheme(raw_link) {
+        let mut resolved = resolve_forward_target(node, raw_link)?;
+        if resolved.crypto.is_none()
+            && let Some(peer) = node.peers.resolve(effective_target)
+        {
+            resolved.crypto = node.peers.client_crypto_for_peer(&peer)?;
+        }
+        return Ok(resolved);
+    }
+    let link_key = raw_link.to_ascii_lowercase();
+    if let Some(peer) = node.peers.resolve(effective_target)
+        && let Some(endpoint) = peer.endpoints.get(&link_key)
+    {
+        return Ok(ResolvedForwardTarget {
+            target: endpoint.clone(),
+            crypto: node.peers.client_crypto_for_peer(&peer)?,
+            encoding: peer.encoding,
+        });
+    }
+    let scheme_matches = match link_key.as_str() {
+        "quic" => effective_target.starts_with("quic://"),
+        "udp" | "udp6" => effective_target.starts_with("udp://"),
+        "qmux" => {
+            effective_target.starts_with("qmux://") || effective_target.starts_with("mux+unix://")
+        }
+        "via" => effective_target.starts_with("via://"),
+        "tcp" => effective_target.starts_with("tcp://"),
+        "uds" => effective_target.starts_with("uds://") || effective_target.starts_with('/'),
+        "ssh" => effective_target.starts_with("ssh://"),
+        _ => false,
+    };
+    if scheme_matches {
+        return resolve_forward_target(node, effective_target);
+    }
+    anyhow::bail!(
+        "probe.start unsupported or unavailable link {raw_link:?} for target {effective_target:?}"
+    )
+}
+
 fn is_probe_start_record(record: &TaggedRecord) -> bool {
     let comp_ok = match &record.component {
         NameOrTag::Name(name) => name == "probe",
@@ -1522,7 +1543,7 @@ async fn run_probe_start_record(
     let hdr = &hdr_buf[..hdr_len];
 
     let timeout = Duration::from_millis(quic_tools::probe_timeout_ms(record.timeout, bytes));
-    let resolved = resolve_forward_target(node, &effective_target)?;
+    let resolved = resolve_probe_target_with_link(node, &effective_target, link_str.as_deref())?;
     let target_for_probe = resolved.target;
     let probe_crypto = resolved.crypto;
     let result = tokio::time::timeout(timeout, async move {
@@ -2034,10 +2055,284 @@ fn is_peer_closed_error(err: &anyhow::Error) -> bool {
     })
 }
 
+fn is_local_sshc_exec_record(record: &TaggedRecord) -> bool {
+    let has_to = record
+        .to
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_to {
+        return false;
+    }
+    let comp_ok = match &record.component {
+        NameOrTag::Name(c) => c.is_empty() || c == "ssh-mesh",
+        NameOrTag::Tag(t) => *t == SSH_MESH_COMPONENT,
+    };
+    let method_ok = match &record.method {
+        NameOrTag::Name(m) => m == "sshc_exec" || m == "ssh-mesh.sshc_exec",
+        NameOrTag::Tag(t) => *t == METHOD_SSH_MESH_SSHC_EXEC,
+    };
+    comp_ok && method_ok
+}
+
+fn nested_field<'a>(obj: &'a serde_json::Map<String, Value>, name: &str, tag: &str) -> Option<&'a Value> {
+    obj.get(tag).or_else(|| obj.get(name))
+}
+
+fn nested_str<'a>(obj: &'a serde_json::Map<String, Value>, name: &str, tag: &str) -> Option<&'a str> {
+    nested_field(obj, name, tag).and_then(Value::as_str)
+}
+
+fn nested_u16(obj: &serde_json::Map<String, Value>, name: &str, tag: &str) -> Result<Option<u16>> {
+    match nested_field(obj, name, tag) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .with_context(|| format!("invalid integer for forward.{name}"))?;
+            Ok(Some(
+                u16::try_from(n).with_context(|| format!("forward.{name} exceeds u16"))?,
+            ))
+        }
+    }
+}
+
+async fn handle_sshc_forward_record(admin: &SshMeshAdmin, record: &TaggedRecord) -> Result<(u32, u64)> {
+    let id = probe_u64(record, 1, "cid")?;
+    let target_host = probe_str(record, 2, "target_host");
+    let target_port = probe_u64(record, 3, "target_port")?
+        .map(u16::try_from)
+        .transpose()
+        .context("target_port exceeds u16")?
+        .unwrap_or(0);
+    let user = probe_str(record, 4, "user").unwrap_or("");
+    let server_key = probe_str(record, 5, "server_key").unwrap_or("");
+    let direction = probe_str(record, 6, "direction")
+        .context("sshc_forward requires `direction` (\"local\" or \"remote\")")?;
+    let forward = probe_field(record, 7, "forward")
+        .and_then(Value::as_object)
+        .context("sshc_forward requires `forward` object (bind_address, port, host, host_port)")?;
+    let bind_address = nested_str(forward, "bind_address", "1").unwrap_or("127.0.0.1");
+    let port = nested_u16(forward, "port", "2")?.unwrap_or(0);
+    let host = nested_str(forward, "host", "3")
+        .filter(|s| !s.trim().is_empty())
+        .context("sshc_forward requires `forward.host`")?;
+    let host_port = nested_u16(forward, "host_port", "4")?
+        .filter(|p| *p != 0)
+        .context("sshc_forward requires non-zero `forward.host_port`")?;
+
+    let conn_id = admin
+        .manager
+        .resolve_or_connect(id, target_host, target_port, user, server_key)
+        .await?;
+    let actual_port = match direction {
+        "local" => u32::from(
+            admin
+                .manager
+                .add_local_forward_with_bind(conn_id, bind_address, port, host, host_port)
+                .await?,
+        ),
+        "remote" => {
+            admin
+                .manager
+                .add_remote_forward_with_bind(conn_id, bind_address, port, host, host_port)
+                .await?
+        }
+        other => anyhow::bail!("unsupported sshc_forward direction {other:?}; expected \"local\" or \"remote\""),
+    };
+    Ok((actual_port, conn_id))
+}
+
+async fn try_serve_sshc_exec_seqpacket(
+    handler: &GatewayHandler,
+    record: &TaggedRecord,
+    fds: Vec<std::os::fd::OwnedFd>,
+    stream: &mesh::seqpacket::UnixSeqpacket,
+) -> Result<bool> {
+    let Some(admin) = &handler.admin else {
+        anyhow::bail!("unexpected sshc_exec on non-admin seqpacket connection");
+    };
+    let one_way = matches!(record.kind()?, RecordKind::Message);
+    let req_id = record.id.clone().unwrap_or_else(|| serde_json::json!(1));
+    let id = probe_u64(record, 1, "cid")?;
+    let target_host = probe_str(record, 2, "target_host");
+    let target_port = probe_u64(record, 3, "target_port")?
+        .map(u16::try_from)
+        .transpose()
+        .context("target_port exceeds u16")?
+        .unwrap_or(0);
+    let user = probe_str(record, 4, "user").unwrap_or("");
+    let server_key = probe_str(record, 5, "server_key").unwrap_or("");
+    let command = probe_str(record, 6, "command").unwrap_or("");
+    let pty = probe_bool(record, 7, "pty")?.unwrap_or(false);
+    let subsystem = probe_bool(record, 8, "subsystem")?.unwrap_or(false);
+    let term = probe_str(record, 9, "term").unwrap_or("xterm");
+    let col_width = probe_u64(record, 10, "col_width")?
+        .map(u32::try_from)
+        .transpose()
+        .context("col_width exceeds u32")?
+        .unwrap_or(80);
+    let row_height = probe_u64(record, 11, "row_height")?
+        .map(u32::try_from)
+        .transpose()
+        .context("row_height exceeds u32")?
+        .unwrap_or(24);
+    let declared_fd_count = probe_u64(record, 12, "fd_count")?
+        .map(u8::try_from)
+        .transpose()
+        .context("fd_count exceeds u8")?;
+
+    let spec = crate::sshc::ExecSessionSpec {
+        command,
+        pty,
+        subsystem,
+        term,
+        col_width,
+        row_height,
+    };
+
+    if !fds.is_empty() {
+        let valid_count = matches!(fds.len(), 1 | 3)
+            && declared_fd_count
+                .filter(|c| *c != 0)
+                .is_none_or(|c| usize::from(c) == fds.len());
+        if !valid_count {
+            if !one_way {
+                let reply = mesh::wire::response_error(
+                    req_id,
+                    serde_json::json!({
+                        "error": format!("sshc_exec expects 1 or 3 SCM_RIGHTS FDs matching fd_count (got {} fds, fd_count={declared_fd_count:?})", fds.len())
+                    }),
+                );
+                stream.send_fval_record(&reply, &[]).await?;
+            }
+            return Ok(false);
+        }
+        let outcome = async {
+            let conn_id = admin
+                .manager
+                .resolve_or_connect(id, target_host, target_port, user, server_key)
+                .await?;
+            let exit_code = admin.manager.run_session_with_fds(conn_id, &spec, fds).await?;
+            Ok::<_, anyhow::Error>((exit_code, conn_id))
+        }
+        .await;
+        if !one_way {
+            let reply = match outcome {
+                Ok((exit_code, conn_id)) => mesh::wire::response_ok(
+                    req_id,
+                    serde_json::json!({ "exit_code": exit_code, "id": conn_id }),
+                ),
+                Err(err) => {
+                    mesh::wire::response_error(req_id, serde_json::json!({ "error": err.to_string() }))
+                }
+            };
+            stream.send_fval_record(&reply, &[]).await?;
+        }
+        return Ok(false);
+    }
+
+    if declared_fd_count.is_some_and(|c| c != 0) {
+        if !one_way {
+            let reply = mesh::wire::response_error(
+                req_id,
+                serde_json::json!({
+                    "error": format!("sshc_exec declared fd_count={} but attached 0 FDs", declared_fd_count.unwrap())
+                }),
+            );
+            stream.send_fval_record(&reply, &[]).await?;
+        }
+        return Ok(false);
+    }
+
+    let opened = async {
+        let conn_id = admin
+            .manager
+            .resolve_or_connect(id, target_host, target_port, user, server_key)
+            .await?;
+        let channel = admin.manager.open_session_channel(conn_id, &spec).await?;
+        Ok::<_, anyhow::Error>((conn_id, channel))
+    }
+    .await;
+    let (conn_id, mut channel) = match opened {
+        Ok(pair) => pair,
+        Err(err) => {
+            if !one_way {
+                let reply = mesh::wire::response_error(
+                    req_id,
+                    serde_json::json!({ "error": err.to_string() }),
+                );
+                stream.send_fval_record(&reply, &[]).await?;
+            }
+            return Ok(false);
+        }
+    };
+
+    if !one_way {
+        let hdr = mesh::wire::response_ok(
+            req_id,
+            serde_json::json!({ "exit_code": 0, "id": conn_id }),
+        );
+        stream.send_fval_record(&hdr, &[]).await?;
+    }
+
+    let mut stdin_closed = false;
+    loop {
+        tokio::select! {
+            pkt = stream.recv_packet(), if !stdin_closed => {
+                match pkt {
+                    Ok(Some(pkt)) => {
+                        if !pkt.fds.is_empty() {
+                            bail!("unexpected file descriptors on sshc_exec stream");
+                        }
+                        if !pkt.bytes.is_empty() && channel.data(&pkt.bytes[..]).await.is_err() {
+                            stdin_closed = true;
+                        }
+                    }
+                    Ok(None) => {
+                        stdin_closed = true;
+                        let _ = channel.eof().await;
+                    }
+                    Err(err) if is_peer_closed_error(&err) => {
+                        stdin_closed = true;
+                        let _ = channel.eof().await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            msg = channel.wait() => {
+                match msg {
+                    Some(russh::ChannelMsg::Data { ref data }) => {
+                        if !one_way {
+                            for chunk in data.chunks(mesh::cbor::MAX_RECORD_LEN) {
+                                stream.send_packet(chunk, &[]).await?;
+                            }
+                        }
+                    }
+                    Some(russh::ChannelMsg::ExtendedData { ref data, ext }) if ext == 1 => {
+                        if !one_way {
+                            for chunk in data.chunks(mesh::cbor::MAX_RECORD_LEN) {
+                                stream.send_packet(chunk, &[]).await?;
+                            }
+                        }
+                    }
+                    Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = channel.close().await;
+    let _ = stream.shutdown_write();
+    Ok(true)
+}
+
 /// Serve pure FVal4 `SOCK_SEQPACKET` gateway/admin requests (no line/JSONL fallback).
 ///
 /// Supports sequential local/admin RPCs, `dgram://` forwarding, `seqpacket://`/`.fval`
-/// forwarding, local `files.read`/`files.write` body packets, multi-record `*subscribe`
+/// forwarding, local `files.read`/`files.write` body packets, local `sshc_exec`
+/// (`SCM_RIGHTS` 1/3 FDs or bidirectional packet stream), multi-record `*subscribe`
 /// replies, and concurrent packet-to-stream forwarding (supporting `--in`, `--out`,
 /// `--stream`, and egress translation to `TaggedCbor`, `JsonRpc`, or `Text`).
 pub async fn serve_gateway_seqpacket(
@@ -2046,11 +2341,17 @@ pub async fn serve_gateway_seqpacket(
 ) -> Result<()> {
     let router_caller = handler.router_caller();
     while let Some((mut record, fds)) = stream.recv_fval_record().await? {
+        handler.stamp_caller(&mut record);
+        if handler.admin.is_some() && is_local_sshc_exec_record(&record) {
+            if try_serve_sshc_exec_seqpacket(&handler, &record, fds, &stream).await? {
+                return Ok(());
+            }
+            continue;
+        }
         anyhow::ensure!(
             fds.is_empty(),
             "unexpected file descriptors on ssh-mesh FVal4 seqpacket connection"
         );
-        handler.stamp_caller(&mut record);
         let req_id = record.id.clone();
         let one_way = match record.kind()? {
             RecordKind::Request => false,
@@ -2820,6 +3121,47 @@ mod tests {
         quic_task.abort();
         tcp_task.abort();
         uds_task.abort();
+    }
+
+    #[test]
+    fn resolve_probe_target_with_link_selects_and_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers_dir = dir.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).unwrap();
+        std::fs::write(
+            peers_dir.join("demo.toml"),
+            concat!(
+                "name = \"demo\"\n",
+                "[endpoints]\n",
+                "quic = \"quic://127.0.0.1:5228\"\n",
+                "qmux = \"qmux://127.0.0.1:5229\"\n",
+            ),
+        )
+        .unwrap();
+        let node = MeshNode::new(
+            Some(dir.path().join("node")),
+            Some(crate::MeshNodeConfig {
+                peer_dirs: vec![peers_dir],
+                ..Default::default()
+            }),
+        );
+
+        let selected = resolve_probe_target_with_link(&node, "demo", Some("qmux")).unwrap();
+        assert_eq!(selected.target, "qmux://127.0.0.1:5229");
+
+        let explicit_match =
+            resolve_probe_target_with_link(&node, "quic://127.0.0.1:5228", Some("quic")).unwrap();
+        assert_eq!(explicit_match.target, "quic://127.0.0.1:5228");
+
+        let explicit_uri =
+            resolve_probe_target_with_link(&node, "demo", Some("udp://127.0.0.1:5228")).unwrap();
+        assert_eq!(explicit_uri.target, "udp://127.0.0.1:5228");
+
+        assert!(resolve_probe_target_with_link(&node, "demo", Some("ble")).is_err());
+        assert!(resolve_probe_target_with_link(&node, "demo", Some("espnow")).is_err());
+        assert!(
+            resolve_probe_target_with_link(&node, "quic://127.0.0.1:5228", Some("tcp")).is_err()
+        );
     }
 
     #[tokio::test]
@@ -4448,7 +4790,7 @@ uds = "{}"
             .await
             .unwrap();
         bad_conn
-            .send_packet(br#"{"jsonrpc":"2.0","id":9,"method":"mesh.tools"}"#, &[])
+            .send_packet(br#"{"jsonrpc":"2.0","id":9,"method":"mesh.initialize"}"#, &[])
             .await
             .unwrap();
         drop(bad_conn);

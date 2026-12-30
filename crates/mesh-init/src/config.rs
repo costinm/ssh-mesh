@@ -1363,8 +1363,9 @@ MeshGID = 1000
 
         let acme_job =
             std::fs::read_to_string(manifest_dir.join("defaults/jobs/acme.toml")).unwrap();
-        let job = parse_service(&acme_job, Some("acme")).unwrap();
+        let job = mesh::jobs::config::JobSpec::parse_declarative_toml(&acme_job, "acme").unwrap();
         assert_eq!(job.name, "acme");
+        assert_eq!(job.service.as_deref(), Some("acme"));
         assert_eq!(job.schedule.as_ref().unwrap().periodic_secs, Some(43200));
         assert_eq!(job.backoff.max_retries, Some(5));
     }

@@ -5,18 +5,28 @@ package mesh.mesh;
 
 // Notification payload sent by a supervisor to report or coordinate a service lifecycle transition.
 message MeshLifecycleRequest {
-  // Transition kind: "freeze", "unfreeze", or "stop", or an externally tagged object {"prepare_freeze": {"epoch": N}} or {"trim": {"level": "background", "ui", or "complete"}}.
+  // Transition kind: "freeze", "unfreeze", "stop", "prepare_freeze", or "trim".
   string action = 1;
   // Reason for the transition: "requested", "external", "idle", "pressure", or "activity".
   string cause = 2;
   // True when reporting an externally observed transition (for example after host resume); false for a supervisor-initiated transition.
   bool observed = 3;
+  // Freeze handshake epoch number; required when action is "prepare_freeze", omitted otherwise.
+  uint64 epoch = 4;
+  // Memory reclaim trim level: "background", "ui", or "complete"; required when action is "trim", omitted otherwise.
+  string trim_level = 5;
 }
 
-// Acknowledgement returned after receiving a broadcast lifecycle notification.
+// Acknowledgement or freeze-preparation handshake verdict returned by mesh.lifecycle.
 message MeshLifecycleResponse {
   // Number of local in-process listeners that received the broadcast notification.
   uint64 subscribers = 1;
+  // Freeze-preparation verdict returned in reply to "prepare_freeze": "ready" or "busy".
+  string freeze = 2;
+  // Echoed freeze handshake epoch when replying to "prepare_freeze".
+  uint64 epoch = 3;
+  // Optional human-readable reason or error detail accompanying a handshake reply.
+  string error = 4;
 }
 
 // Common identity and descriptive metadata reported by a mesh service.
@@ -31,10 +41,22 @@ message MeshInitializeResponse {
   string instructions = 4;
 }
 
-// Public method catalog exposed by the service.
-message MeshToolsResponse {
-  // Array of public method descriptor objects (name, description, component and method wire indices, and input/output schemas).
-  bytes tools = 1 [(fval.type) = "array"];
+// Metadata describing why a socket-activated service connection was initiated.
+message ActivationContext {
+  // Protocol or caller-specific activation kind (for example "ssh" or "route-stream").
+  string kind = 1;
+  // Authenticated incoming username or route identity.
+  string user = 2;
+  // Optional command that triggered the activation.
+  string command = 3;
+  // Optional certificate principal/user from the authenticated peer.
+  string certificate_user = 4;
+  // Optional fingerprint of the authenticated peer key.
+  string peer_key_sha = 5;
+  // Optional caller connection identifier.
+  uint64 client_id = 6;
+  // Additional environment variables to pass to the activated service.
+  map<string, string> env = 7;
 }
 
 // Supervisor handoff for one accepted client socket file descriptor attached via SCM_RIGHTS.
@@ -45,31 +67,32 @@ message MeshAcceptedFdRequest {
   string socket = 2;
   // Optional kernel peer UID of the accepted client socket, when available.
   uint32 peer_uid = 3;
-  // Optional activation context metadata object queued prior to the connection (fields such as kind, user, command, certificate_user, peer_key_sha, client_id, and env).
-  bytes context = 4 [(fval.type) = "object"];
+  // Optional activation context metadata queued prior to the connection.
+  ActivationContext context = 4;
 }
 
 // Empty payload for RPCs taking no request parameters or returning an empty acknowledgement.
 message Empty {}
 
 // Common service discovery and supervisor-to-service lifecycle component (2000),
-// reserved alongside `trace` (2001) and `http` (2002) so every service can expose
-// them beside its own numbered component. Public methods (`initialize`, `tools`)
-// are read-only discovery endpoints. Private methods (`lifecycle`, `accepted_fd`)
-// carry supervisor-to-service control traffic and must reject unauthorized peers.
+// reserved alongside `trace` (2001) so every service can expose them beside its
+// own numbered component. `initialize` is the public read-only discovery
+// endpoint. Method ID 2 ("tools") is retired; callers discover tools from
+// schema.fval or optional local tools.json files. Private methods (`lifecycle`,
+// `accepted_fd`) carry supervisor-to-service control traffic and must reject
+// unauthorized peers.
 service Mesh {
   option (fval.component) = "mesh";
   option (fval.component_id) = 2000;
   // Receive a supervisor lifecycle transition or freeze-preparation handshake
   // Private supervisor-to-service RPC (`visibility=private`, `tier=internal`).
-  // Delivers `freeze`, `unfreeze`, `stop`, `trim`, or `prepare_freeze` events
-  // over the service control socket. Broadcast notifications return
-  // `MeshLifecycleResponse` with the count of local subscribers. For
-  // `prepare_freeze`, the service pauses accepting new work, checks whether any
-  // request is in flight, and replies with an untagged handshake object
-  // containing `freeze` (`"ready"` or `"busy"`), the echoed `epoch`, and an
-  // optional `error` string. Unauthorized peers are rejected with permission
-  // denied.
+  // Delivers `freeze`, `unfreeze`, `stop`, `trim` (with `trim_level`), or
+  // `prepare_freeze` (with `epoch`) events over the service control socket.
+  // Broadcast notifications return `MeshLifecycleResponse` with `subscribers`.
+  // For `prepare_freeze`, the service pauses accepting new work, checks whether
+  // any request is in flight, and replies with `freeze` (`"ready"` or
+  // `"busy"`), the echoed `epoch`, and an optional `error` string. Unauthorized
+  // peers are rejected with permission denied.
   rpc Lifecycle(MeshLifecycleRequest) returns (MeshLifecycleResponse) {
     option (fval.method) = "lifecycle";
     option (fval.method_id) = 3;
@@ -96,15 +119,6 @@ service Mesh {
   rpc Initialize(Empty) returns (MeshInitializeResponse) {
     option (fval.method) = "initialize";
     option (fval.method_id) = 1;
-    option (fval.tier) = "core";
-  }
-  // Return the service's public method catalog
-  // Read-only discovery method returning the public tool descriptors served by
-  // this endpoint, including numeric component/method wire IDs and schemas.
-  // Private/internal methods are excluded.
-  rpc Tools(Empty) returns (MeshToolsResponse) {
-    option (fval.method) = "tools";
-    option (fval.method_id) = 2;
     option (fval.tier) = "core";
   }
 }

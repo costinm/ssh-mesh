@@ -205,8 +205,8 @@ Generated variables passed to activated services.
 
 ## Reloading HTTPS certificates
 
-After issuance or renewal, use the local admin JSONL `certs/reload` command
-(see [API.md](API.md)). It rereads known certificate paths without scanning
+After issuance or renewal, use the local admin JSONL `certs_reload` command
+(legacy alias `certs/reload` is also accepted; see [API.md](API.md)). It rereads known certificate paths without scanning
 any directory. For a new domain, supply `certificates` with the explicit full
 set of certificate paths to serve. A failed reload preserves the active set;
 existing connections stay open. There is no periodic certificate scan and no

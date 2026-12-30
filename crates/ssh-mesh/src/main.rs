@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_admin_serves_compile_time_mesh_tools() {
+    async fn local_admin_serves_mesh_initialize_and_omits_mesh_tools() {
         let setup = ssh_mesh::test_utils::setup_test_environment(None, false)
             .await
             .unwrap();
@@ -1264,25 +1264,32 @@ mod tests {
         let client = mesh::seqpacket::UnixSeqpacket::connect(&sock_path)
             .await
             .unwrap();
-        let req = mesh::tagged::TaggedRecord {
+        let init_req = mesh::tagged::TaggedRecord {
             component: mesh::tagged::NameOrTag::Name("mesh".to_owned()),
-            method: mesh::tagged::NameOrTag::Name("tools".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("initialize".to_owned()),
             id: Some(serde_json::json!(8)),
             ..Default::default()
         };
-        client.send_fval_record(&req, &[]).await.unwrap();
+        client.send_fval_record(&init_req, &[]).await.unwrap();
         let (reply, _) = client.recv_fval_record().await.unwrap().unwrap();
         assert_eq!(reply.id, Some(serde_json::json!(8)));
         let result = reply.result.unwrap();
-        let tools = result["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
-            .collect::<Vec<_>>();
-        assert!(tools.contains(&"ssh-mesh.jsonl_call"), "{result}");
-        assert!(tools.contains(&"ssh-mesh.certs/reload"), "{result}");
-        assert!(tools.contains(&"ssh-mesh.sshc/connect"), "{result}");
+        assert_eq!(result["name"], "ssh-mesh");
+        assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
+
+        let tools_req = mesh::tagged::TaggedRecord {
+            component: mesh::tagged::NameOrTag::Name("mesh".to_owned()),
+            method: mesh::tagged::NameOrTag::Name("tools".to_owned()),
+            id: Some(serde_json::json!(9)),
+            ..Default::default()
+        };
+        client.send_fval_record(&tools_req, &[]).await.unwrap();
+        let (tools_reply, _) = client.recv_fval_record().await.unwrap().unwrap();
+        assert_eq!(tools_reply.id, Some(serde_json::json!(9)));
+        assert!(
+            tools_reply.error.is_some(),
+            "mesh.tools must not be served: {tools_reply:?}"
+        );
 
         drop(client);
         service.await.unwrap().unwrap();
@@ -1361,7 +1368,7 @@ mod tests {
             .unwrap();
         bad_client
             .send_packet(
-                br#"{"jsonrpc":"2.0","id":1,"method":"mesh.tools"}"#,
+                br#"{"jsonrpc":"2.0","id":1,"method":"mesh.initialize"}"#,
                 &[],
             )
             .await

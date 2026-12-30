@@ -251,7 +251,7 @@ pub enum Request {
 
     /// Schedule a new job.
     #[serde(rename = "schedule_job")]
-    ScheduleJob { config: serde_json::Value },
+    ScheduleJob(crate::jobs::config::JobSpec),
 
     /// Cancel a scheduled job.
     #[serde(rename = "cancel_job")]
@@ -260,8 +260,8 @@ pub enum Request {
     /// Enqueue a work item to an existing job.
     #[serde(rename = "enqueue_work")]
     EnqueueWork {
-        job_name: String,
-        work: serde_json::Value,
+        name: String,
+        work: crate::jobs::config::WorkItem,
     },
 
     /// List all scheduled jobs.
@@ -273,7 +273,8 @@ pub enum Request {
     JobFinished {
         name: String,
         reschedule: bool,
-        result: Option<serde_json::Value>,
+        #[serde(default)]
+        result: Option<crate::jobs::config::WorkResult>,
     },
 
     /// Inject a system or custom event into `mesh-init`'s event/trigger processor.

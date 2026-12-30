@@ -770,13 +770,53 @@
     },
     {
       "properties": {
-        "config": {
-          "type": "object",
-          "x-protobuf-index": 1,
-          "x-protobuf-type": "object"
+        "argv": {
+          "type": "array",
+          "x-protobuf-index": 4,
+          "x-protobuf-type": "string[]"
+        },
+        "backoff": {
+          "type": "string",
+          "x-protobuf-index": 7,
+          "x-protobuf-type": "BackoffConfig"
+        },
+        "compartment": {
+          "type": "string",
+          "x-protobuf-index": 3,
+          "x-protobuf-type": "string"
+        },
+        "constraints": {
+          "type": "string",
+          "x-protobuf-index": 6,
+          "x-protobuf-type": "ConstraintConfig"
         },
         "method": {
           "const": "mesh-init.schedule_job"
+        },
+        "name": {
+          "type": "string",
+          "x-protobuf-index": 1,
+          "x-protobuf-type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "x-protobuf-index": 9,
+          "x-protobuf-type": "u32"
+        },
+        "save_result": {
+          "type": "boolean",
+          "x-protobuf-index": 8,
+          "x-protobuf-type": "bool"
+        },
+        "schedule": {
+          "type": "string",
+          "x-protobuf-index": 5,
+          "x-protobuf-type": "ScheduleConfig"
+        },
+        "service": {
+          "type": "string",
+          "x-protobuf-index": 2,
+          "x-protobuf-type": "string"
         }
       },
       "required": [
@@ -819,18 +859,18 @@
     },
     {
       "properties": {
-        "job_name": {
+        "method": {
+          "const": "mesh-init.enqueue_work"
+        },
+        "name": {
           "type": "string",
           "x-protobuf-index": 1,
           "x-protobuf-type": "string"
         },
-        "method": {
-          "const": "mesh-init.enqueue_work"
-        },
         "work": {
-          "type": "object",
+          "type": "string",
           "x-protobuf-index": 2,
-          "x-protobuf-type": "object"
+          "x-protobuf-type": "WorkItem"
         }
       },
       "required": [
@@ -856,9 +896,9 @@
           "x-protobuf-type": "bool"
         },
         "result": {
-          "type": "object",
+          "type": "string",
           "x-protobuf-index": 3,
-          "x-protobuf-type": "object"
+          "x-protobuf-type": "WorkResult"
         }
       },
       "required": [

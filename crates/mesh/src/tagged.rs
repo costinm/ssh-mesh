@@ -396,7 +396,9 @@ impl TaggedSchema {
         };
         for (name, value) in object {
             match name.as_str() {
-                "id" => record.id = Some(value.clone()),
+                "id" if !schema.is_some_and(|schema| schema.fields.contains_key("id")) => {
+                    record.id = Some(value.clone())
+                }
                 "to" if !schema.is_some_and(|schema| schema.fields.contains_key("to")) => {
                     record.to = Some(value.clone())
                 }
@@ -2896,5 +2898,56 @@ mod tests {
         assert_eq!(ping.component, NameOrTag::Tag(9));
         assert_eq!(ping.method, NameOrTag::Tag(4));
         assert_eq!(ping.env.get(&NameOrTag::Tag(3)), Some(&json!("host6")));
+    }
+
+    #[test]
+    fn record_from_value_preserves_declared_id_field() {
+        let with_id_catalog = TaggedCatalog::from_tools_json(&json!([
+            {
+                "name": "ssh-mesh.sshc_forward",
+                "x-component-index": 4,
+                "x-method-index": 5,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "x-protobuf-index": 1 },
+                        "direction": { "type": "string", "x-protobuf-index": 6 }
+                    }
+                }
+            },
+            {
+                "name": "demo.status",
+                "x-component-index": 9,
+                "x-method-index": 1,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "verbose": { "type": "boolean", "x-protobuf-index": 1 }
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+
+        let with_id = with_id_catalog
+            .record_from_value(
+                "ssh-mesh.sshc_forward",
+                &json!({"id": 42, "direction": "local"}),
+            )
+            .unwrap();
+        assert_eq!(with_id.id, None);
+        assert_eq!(with_id.env.get(&NameOrTag::Tag(1)), Some(&json!(42)));
+        assert_eq!(with_id.env.get(&NameOrTag::Tag(6)), Some(&json!("local")));
+
+        let without_id = with_id_catalog
+            .record_from_value("demo.status", &json!({"id": 7, "verbose": true}))
+            .unwrap();
+        assert_eq!(without_id.id, Some(json!(7)));
+        assert_eq!(without_id.env.get(&NameOrTag::Tag(1)), Some(&json!(true)));
+
+        let schemaless = TaggedCatalog::default()
+            .record_from_value("demo.status", &json!({"id": 8}))
+            .unwrap();
+        assert_eq!(schemaless.id, Some(json!(8)));
     }
 }

@@ -3,6 +3,7 @@ use super::{ProcMemInfo, ProcessInfo, read_process_info_from_proc};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -262,19 +263,21 @@ impl ProcessObserver {
         percentage: f64,
         interval_secs: u64,
     ) -> Result<(), ObserverError> {
-        let current_path = format!("{}/memory.current", cgroup_path);
-        let high_path = format!("{}/memory.high", cgroup_path);
+        let canonical = validate_cgroup_subpath(&cgroup_path)?;
+        let current_path = canonical.join("memory.current");
+        let high_path = canonical.join("memory.high");
 
         let current_str = fs::read_to_string(&current_path).map_err(|e| {
-            error!(path = %current_path, error = %e, "read_memory_current_failed");
-            ObserverError::CgroupError(format!("Failed to read {}: {}", current_path, e))
+            error!(path = %current_path.display(), error = %e, "read_memory_current_failed");
+            ObserverError::CgroupError(format!("Failed to read {}: {}", current_path.display(), e))
         })?;
 
         let current: u64 = current_str.trim().parse().map_err(|e| {
-            error!(path = %current_path, error = %e, "parse_memory_current_failed");
+            error!(path = %current_path.display(), error = %e, "parse_memory_current_failed");
             ObserverError::ParseError(format!(
                 "Failed to parse memory.current from {}: {}",
-                current_path, e
+                current_path.display(),
+                e
             ))
         })?;
 
@@ -292,14 +295,18 @@ impl ProcessObserver {
             s
         };
 
-        info!(val = %target_str, path = %high_path, "writing_memory_high");
+        info!(val = %target_str, path = %high_path.display(), "writing_memory_high");
         fs::write(&high_path, &target_str).map_err(|e| {
-            error!(path = %high_path, error = %e, "write_memory_high_failed");
-            ObserverError::CgroupError(format!("Failed to write to {}: {}", high_path, e))
+            error!(path = %high_path.display(), error = %e, "write_memory_high_failed");
+            ObserverError::CgroupError(format!(
+                "Failed to write to {}: {}",
+                high_path.display(),
+                e
+            ))
         })?;
 
         info!(
-            cgroup = %cgroup_path,
+            cgroup = %canonical.display(),
             val = %target_str,
             percentage,
             current,
@@ -309,16 +316,16 @@ impl ProcessObserver {
         if interval_secs > 0 && percentage >= 0.0 {
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
-                info!(path = %high_path, "memory_high_reset_interval_expired");
+                info!(path = %high_path.display(), "memory_high_reset_interval_expired");
                 if let Err(e) = tokio::fs::write(&high_path, "max").await {
                     error!(
-                        path = %high_path,
+                        path = %high_path.display(),
                         error = %e,
                         "reset_memory_high_failed"
                     );
                 } else {
                     info!(
-                        path = %high_path,
+                        path = %high_path.display(),
                         interval_secs,
                         "reset_memory_high_success"
                     );
@@ -503,13 +510,18 @@ impl ProcessObserver {
 
     /// Freeze or unfreeze a cgroup
     pub fn freeze_cgroup(&self, cgroup_path: &str, freeze: bool) -> Result<(), ObserverError> {
-        let freeze_path = format!("{}/cgroup.freeze", cgroup_path);
+        let canonical = validate_cgroup_subpath(cgroup_path)?;
+        let freeze_path = canonical.join("cgroup.freeze");
         let val = if freeze { "1" } else { "0" };
         fs::write(&freeze_path, val).map_err(|e| {
-            error!(path = %freeze_path, error = %e, "write_freeze_failed");
-            ObserverError::CgroupError(format!("Failed to write to {}: {}", freeze_path, e))
+            error!(path = %freeze_path.display(), error = %e, "write_freeze_failed");
+            ObserverError::CgroupError(format!(
+                "Failed to write to {}: {}",
+                freeze_path.display(),
+                e
+            ))
         })?;
-        info!(path = %freeze_path, val = %val, "freeze_value_set");
+        info!(path = %freeze_path.display(), val = %val, "freeze_value_set");
         Ok(())
     }
 
@@ -627,6 +639,50 @@ fn spawn_snapshot_checker(
     })
 }
 
+/// Validate that `cgroup_path` resolves to a strict subdirectory under
+/// `/sys/fs/cgroup`.
+fn validate_cgroup_subpath(cgroup_path: &str) -> Result<PathBuf, ObserverError> {
+    validate_cgroup_subpath_under(cgroup_path, Path::new("/sys/fs/cgroup"))
+}
+
+fn validate_cgroup_subpath_under(
+    cgroup_path: &str,
+    cgroup_root: &Path,
+) -> Result<PathBuf, ObserverError> {
+    if cgroup_path.is_empty() || cgroup_path.contains('\0') {
+        return Err(ObserverError::CgroupError(
+            "invalid empty or NUL-containing cgroup path".to_string(),
+        ));
+    }
+    let root_canon = fs::canonicalize(cgroup_root).map_err(|e| {
+        ObserverError::CgroupError(format!(
+            "Failed to canonicalize cgroup root {}: {}",
+            cgroup_root.display(),
+            e
+        ))
+    })?;
+    let resolved = fs::canonicalize(cgroup_path).map_err(|e| {
+        ObserverError::CgroupError(format!(
+            "Invalid cgroup path '{}': {}",
+            cgroup_path, e
+        ))
+    })?;
+    if !resolved.is_dir() {
+        return Err(ObserverError::CgroupError(format!(
+            "cgroup path '{}' is not a directory",
+            cgroup_path
+        )));
+    }
+    if !resolved.starts_with(&root_canon) || resolved == root_canon {
+        return Err(ObserverError::CgroupError(format!(
+            "cgroup path '{}' must be a subdirectory under {}",
+            cgroup_path,
+            root_canon.display()
+        )));
+    }
+    Ok(resolved)
+}
+
 /// Get refresh interval from config, defaulting to 20 seconds.
 fn get_refresh_interval(config: &Mutex<ProcCfg>) -> std::time::Duration {
     config
@@ -668,5 +724,33 @@ mod tests {
 
         let proc_err = ObserverError::ProcessNotFound(1234);
         assert!(proc_err.to_string().contains("1234"));
+    }
+
+    #[test]
+    fn test_validate_cgroup_subpath_under_containment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg_root = tmp.path().join("cgroup");
+        let child = cg_root.join("svc.slice/app.scope");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let ok = validate_cgroup_subpath_under(child.to_str().unwrap(), &cg_root).unwrap();
+        assert_eq!(ok, fs::canonicalize(&child).unwrap());
+
+        assert!(validate_cgroup_subpath_under("", &cg_root).is_err());
+        assert!(validate_cgroup_subpath_under("foo\0bar", &cg_root).is_err());
+        assert!(validate_cgroup_subpath_under(cg_root.to_str().unwrap(), &cg_root).is_err());
+        assert!(validate_cgroup_subpath_under(outside.to_str().unwrap(), &cg_root).is_err());
+
+        let traversal = format!("{}/../outside", cg_root.display());
+        assert!(validate_cgroup_subpath_under(&traversal, &cg_root).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = cg_root.join("escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(validate_cgroup_subpath_under(link.to_str().unwrap(), &cg_root).is_err());
+        }
     }
 }

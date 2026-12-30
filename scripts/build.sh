@@ -60,11 +60,16 @@ dist() {
     fi
     for name in mesh-init ssh-mesh mesh; do
         install -Dm644 -t "$dest/share/mesh/schemas/$name/1" \
-            "crates/$name/resources/schema.json" "crates/$name/resources/tools.json"
+            "crates/$name/resources/schema.json"
         if [[ -n $fval_gen && -f "proto/$name.proto" ]]; then
             tmp_schema="$(mktemp)"
-            "$fval_gen" --proto "proto/$name.proto" \
-                --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+            if [[ $name == mesh && -f "proto/trace.proto" ]]; then
+                "$fval_gen" --proto "proto/mesh.proto" --proto "proto/trace.proto" \
+                    --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+            else
+                "$fval_gen" --proto "proto/$name.proto" \
+                    --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+            fi
             chmod 644 "$tmp_schema"
             mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
         elif [[ -n $mesh_schema ]]; then

@@ -96,13 +96,13 @@ processes:
 
 ### APIs
 
-The mesh components define their own APIs in `API.md` files: ordinary
-Markdown documentation with tables that give every field a stable numeric tag.
-`fval-gen` generates Rust types, numeric IDs, JSON Schema and `tools.json`
-catalogs from them. Services can use the same approach, but it is optional:
-most services are expected to use JSON-RPC or other protocols, and `ssh-mesh`
-translates between protocols based on a `tools.json` catalog, however it was
-generated. MCP is added by a gateway (`mesh-mcp`) rather than by each worker.
+The mesh components define their own APIs in `.proto` files with stable
+numeric wire tags. `fval-gen` generates `schema.fval`, Rust types, numeric IDs,
+`API.md`, and JSON Schema from them. Services can use the same approach, but it
+is optional: most services are expected to use JSON-RPC or other protocols, and
+`ssh-mesh` translates between protocols based on `schema.fval` (or an optional
+local `tools.json` file override/fallback). MCP is added by a gateway
+(`mesh-mcp`) rather than by each worker.
 
 The mesh's own wire format is tagged-CBOR, a subset of CBOR equivalent to
 protobuf. JSONL/JSON-RPC and a structured text format are converted

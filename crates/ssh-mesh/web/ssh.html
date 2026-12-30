@@ -630,7 +630,7 @@
                         const cls = f.type || f.forward_type || 'local';
                         return cls === 'local'
                             ? `<span class="forward-badge local">L :${f.local_port}→${f.remote_host}:${f.remote_port}</span>`
-                            : `<span class="forward-badge remote">R :${f.remote_port}→${f.remote_host}:${f.local_port}</span>`;
+                            : `<span class="forward-badge remote">R ${f.remote_host}:${f.remote_port}→${f.local_host}:${f.local_port}</span>`;
                     }).join(' ');
 
                     body.innerHTML += `<tr>

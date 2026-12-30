@@ -81,12 +81,133 @@ fn spawn_daemon(
     ChildGuard::new(child)
 }
 
+fn extract_proto_option_str<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("option ({key}) = \"");
+    let start = block.find(&needle)? + needle.len();
+    let end = block[start..].find('"')?;
+    Some(&block[start..start + end])
+}
+
+fn extract_proto_option_u32(block: &str, key: &str) -> Option<u32> {
+    let needle = format!("option ({key}) = ");
+    let start = block.find(&needle)? + needle.len();
+    let end = block[start..].find(';')?;
+    block[start..start + end].trim().parse().ok()
+}
+
+fn proto_field_json_type(decl: &str, opt: Option<&str>) -> &'static str {
+    let tokens: Vec<&str> = decl.split_whitespace().collect();
+    if tokens.first().copied() == Some("repeated") {
+        return "array";
+    }
+    if tokens.first().is_some_and(|t| t.starts_with("map<")) {
+        return "object";
+    }
+    let ty = if tokens.len() >= 2 {
+        tokens[tokens.len() - 2]
+    } else {
+        ""
+    };
+    if let Some(opt) = opt {
+        if opt.contains("fval.type") && opt.contains("\"object\"") {
+            return "object";
+        }
+        if opt.contains("fval.type") && opt.contains("\"array\"") {
+            return "array";
+        }
+    }
+    if ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return "object";
+    }
+    match ty {
+        "bool" => "boolean",
+        "uint32" | "uint64" | "int32" | "int64" | "sint32" | "sint64" | "fixed32" | "fixed64"
+        | "sfixed32" | "sfixed64" => "integer",
+        "double" | "float" => "number",
+        _ => "string",
+    }
+}
+
 fn load_tools_catalog() -> mesh::tagged::TaggedCatalog {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
-    let tools_json: Value =
-        serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
-            .expect("valid tools.json");
-    mesh::tagged::TaggedCatalog::from_tools_json(&tools_json).expect("valid catalog")
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proto/mesh-init.proto");
+    let raw = std::fs::read_to_string(&path).expect("read proto/mesh-init.proto");
+    let stripped: String = raw
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut messages: std::collections::BTreeMap<String, Vec<(u32, String, &'static str)>> =
+        std::collections::BTreeMap::new();
+    let mut cursor = stripped.as_str();
+    while let Some(pos) = cursor.find("message ") {
+        let after = &cursor[pos + "message ".len()..];
+        let Some(brace) = after.find('{') else {
+            break;
+        };
+        let msg_name = after[..brace].trim().to_owned();
+        let rest = &after[brace + 1..];
+        let end = rest.find('}').expect("closing brace for message");
+        let body = &rest[..end];
+        let mut fields = Vec::new();
+        for stmt in body.split(';') {
+            let stmt = stmt.trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            let (lhs, opt) = match stmt.split_once('[') {
+                Some((l, r)) => (l, Some(r)),
+                None => (stmt, None),
+            };
+            let (decl, tag_str) = lhs.split_once('=').expect("field = tag");
+            let tag: u32 = tag_str.trim().parse().expect("numeric tag");
+            let name = decl.split_whitespace().last().expect("field name").to_owned();
+            fields.push((tag, name, proto_field_json_type(decl, opt)));
+        }
+        messages.insert(msg_name, fields);
+        cursor = &rest[end + 1..];
+    }
+
+    let svc_start = stripped.find("service MeshInit").expect("service MeshInit");
+    let svc_rest = &stripped[svc_start..];
+    let svc_body = &svc_rest[svc_rest.find('{').expect("opening brace") + 1..];
+    let comp_name = extract_proto_option_str(svc_body, "fval.component").expect("component");
+    let comp_id = extract_proto_option_u32(svc_body, "fval.component_id").expect("component_id");
+
+    let mut tools = Vec::new();
+    let mut rpc_cursor = svc_body;
+    while let Some(pos) = rpc_cursor.find("rpc ") {
+        let after = &rpc_cursor[pos + "rpc ".len()..];
+        let open_paren = after.find('(').expect("open paren");
+        let close_paren = open_paren + 1 + after[open_paren + 1..].find(')').expect("close paren");
+        let req_msg = after[open_paren + 1..close_paren].trim();
+        let block_open = close_paren + 1 + after[close_paren + 1..].find('{').expect("block open");
+        let block_close = block_open + 1 + after[block_open + 1..].find('}').expect("block close");
+        let block = &after[block_open + 1..block_close];
+        let method_name = extract_proto_option_str(block, "fval.method").expect("method");
+        let method_id = extract_proto_option_u32(block, "fval.method_id").expect("method_id");
+
+        let mut props = serde_json::Map::new();
+        if req_msg != "Empty" {
+            for (tag, name, ty) in messages.get(req_msg).expect("request message") {
+                props.insert(
+                    name.clone(),
+                    json!({ "type": ty, "x-protobuf-index": tag }),
+                );
+            }
+        }
+        tools.push(json!({
+            "name": format!("{comp_name}.{method_name}"),
+            "x-component-index": comp_id,
+            "x-method-index": method_id,
+            "inputSchema": {
+                "type": "object",
+                "properties": props,
+            }
+        }));
+        rpc_cursor = &after[block_close + 1..];
+    }
+    mesh::tagged::TaggedCatalog::from_tools_json(&Value::Array(tools)).expect("valid catalog")
 }
 
 fn try_rpc_call(sock: &Path, req: &Value) -> Result<Value, String> {
@@ -199,13 +320,32 @@ fn recurring_jobs_survive_disconnect_restart_and_cancel() {
         assert!(response["result"].is_object(), "{response}");
         response["result"].clone()
     };
-    let job = json!({"name":"timer","schedule":{"minimum_latency_secs":1,"periodic_secs":1},"service":"probe","persisted":true});
-    call("schedule_job", json!({"config":job}));
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let job = json!({"name":"timer","schedule":{"minimum_latency_secs":1,"periodic_secs":1},"service":"probe"});
+    let persisted_timer = base.join("jobs").join(format!("{uid}-timer.toml"));
+    call("schedule_job", job.clone());
+    assert!(persisted_timer.exists());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::symlink_metadata(&persisted_timer)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let raw = std::fs::read_to_string(&persisted_timer).unwrap();
+    assert!(raw.contains("[owner]"));
+    assert!(raw.contains("[spec]"));
+    assert!(!raw.contains("[Service]"));
     assert_eq!(call("list_jobs", json!({}))["jobs"][0]["name"], "timer");
     assert_eq!(
         call("cancel_job", json!({"name":"timer"}))["cancelled"],
         true
     );
+    assert!(!persisted_timer.exists());
     assert_eq!(
         call("cancel_job", json!({"name":"timer"}))["cancelled"],
         false
@@ -215,7 +355,7 @@ fn recurring_jobs_survive_disconnect_restart_and_cancel() {
     if !nix::unistd::Uid::effective().is_root() {
         call(
             "schedule_job",
-            json!({"config":json!({"name":"own","argv":["/bin/touch", literal],"schedule":{"periodic_secs":60}}).to_string()}),
+            json!({"name":"own","argv":["/bin/touch", literal],"schedule":{"periodic_secs":60}}),
         );
     }
     std::thread::sleep(Duration::from_millis(1100));
@@ -224,9 +364,9 @@ fn recurring_jobs_survive_disconnect_restart_and_cancel() {
         assert!(literal.exists());
         call("cancel_job", json!({"name":"own"}));
     }
-    call("schedule_job", json!({"config":job}));
+    call("schedule_job", job);
     assert!(!marker.exists());
-    call("enqueue_work", json!({"job_name":"timer","work":{"id":"first"}}));
+    call("enqueue_work", json!({"name":"timer","work":{"id":"first"}}));
     drop(child);
     child = spawn_daemon(&mesh_init_bin(), base, &sock, &config, &base.join("logs"), &[]);
     wait_for_control_ready(&sock, &mut child);
@@ -242,7 +382,23 @@ fn recurring_jobs_survive_disconnect_restart_and_cancel() {
     assert_eq!(call("list_jobs",json!({}))["jobs"][0]["work_count"],0);
     call("cancel_job",json!({"name":"timer"}));
     assert_eq!(call("list_jobs", json!({}))["jobs"], json!([]));
-    call("schedule_job",json!({"config":{"name":"events","constraints":{"triggers":["sync"]},"service":"probe"}}));
+
+    // One-shot delayed job auto-persists on schedule and cleans up on completion.
+    let once_file = base.join("jobs").join(format!("{uid}-once.toml"));
+    call(
+        "schedule_job",
+        json!({"name":"once","service":"probe","schedule":{"minimum_latency_secs":1}}),
+    );
+    assert!(once_file.exists());
+    let end = Instant::now() + Duration::from_secs(5);
+    while (!marker.exists() || once_file.exists()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(marker.exists());
+    assert!(!once_file.exists());
+    std::fs::remove_file(&marker).unwrap();
+
+    call("schedule_job",json!({"name":"events","constraints":{"triggers":["sync"]},"service":"probe"}));
     for _ in 0..2 {
         call("event",json!({"name":"sync"}));
         let end = Instant::now() + Duration::from_secs(3);

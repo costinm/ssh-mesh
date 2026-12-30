@@ -1,26 +1,19 @@
-[Service]
-ExecStart = "echo 'Mocking sync data!'"
-OOMScoreAdjust = -700
-
-persisted = true
+service = "sync-data"
 save_result = true
 
-[Schedule]
+[schedule]
 periodic_secs = 3600
 flex_secs = 900
 
-[Constraints]
+[constraints]
 network_type = "unmetered"
 requires_charging = false
 requires_battery_not_low = true
 
-[Constraints.custom]
+[constraints.custom]
 vpn_connected = true
 
-[Backoff]
+[backoff]
 initial_secs = 30
 policy = "exponential"
 max_retries = 5
-
-[Environment]
-SYNC_MODE = "incremental"

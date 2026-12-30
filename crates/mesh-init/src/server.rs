@@ -259,7 +259,17 @@ const MESH_INIT_METHODS: &[(u32, &str, &[(u32, &str)])] = &[
     (
         METHOD_MESH_INIT_SCHEDULE_JOB,
         "schedule_job",
-        &[(FIELD_MESH_INIT_SCHEDULE_JOB_CONFIG, "config")],
+        &[
+            (FIELD_MESH_INIT_SCHEDULE_JOB_NAME, "name"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_SERVICE, "service"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_COMPARTMENT, "compartment"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_ARGV, "argv"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_SCHEDULE, "schedule"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_CONSTRAINTS, "constraints"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_BACKOFF, "backoff"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_SAVE_RESULT, "save_result"),
+            (FIELD_MESH_INIT_SCHEDULE_JOB_PRIORITY, "priority"),
+        ],
     ),
     (
         METHOD_MESH_INIT_CANCEL_JOB,
@@ -271,7 +281,7 @@ const MESH_INIT_METHODS: &[(u32, &str, &[(u32, &str)])] = &[
         METHOD_MESH_INIT_ENQUEUE_WORK,
         "enqueue_work",
         &[
-            (FIELD_MESH_INIT_ENQUEUE_WORK_JOB_NAME, "job_name"),
+            (FIELD_MESH_INIT_ENQUEUE_WORK_NAME, "name"),
             (FIELD_MESH_INIT_ENQUEUE_WORK_WORK, "work"),
         ],
     ),
@@ -301,44 +311,8 @@ fn dispatch_common_record(
                 "2": env!("CARGO_PKG_VERSION"),
             }),
         ),
-        "mesh.tools" | "tools" => {
-            let tools: Vec<serde_json::Value> = MESH_INIT_METHODS
-                .iter()
-                .map(|(method_id, method_name, fields)| {
-                    let mut props = serde_json::Map::new();
-                    for (field_id, field_name) in *fields {
-                        props.insert(
-                            (*field_name).to_owned(),
-                            serde_json::json!({ "x-protobuf-index": field_id }),
-                        );
-                    }
-                    serde_json::json!({
-                        "name": format!("mesh-init.{method_name}"),
-                        "x-component-index": COMPONENT_MESH_INIT,
-                        "x-method-index": method_id,
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": props,
-                        },
-                    })
-                })
-                .collect();
-            response_ok(id, serde_json::json!({ "1": tools }))
-        }
         "mesh.lifecycle" | "lifecycle" => {
-            let mut fields = serde_json::Map::new();
-            for (name, tag) in [("action", 1_u32), ("cause", 2_u32), ("observed", 3_u32)] {
-                if let Some(value) = record
-                    .env
-                    .get(&NameOrTag::Tag(tag))
-                    .or_else(|| record.env.get(&NameOrTag::Name(name.to_owned())))
-                {
-                    fields.insert(name.to_owned(), value.clone());
-                }
-            }
-            match serde_json::from_value::<mesh::lifecycle::LifecycleEvent>(
-                serde_json::Value::Object(fields),
-            ) {
+            match mesh::lifecycle::LifecycleEvent::from_tagged_record(record) {
                 Ok(event) => response_ok(
                     id,
                     serde_json::json!({ "1": mesh::lifecycle::publish(event) }),
@@ -718,8 +692,6 @@ fn is_common_method_name(method: &str) -> bool {
         method,
         "mesh.initialize"
             | "initialize"
-            | "mesh.tools"
-            | "tools"
             | "mesh.lifecycle"
             | "lifecycle"
             | "trace.subscribe"
@@ -876,6 +848,7 @@ fn decode_tagged_request(record: &TaggedRecord) -> Result<ControlRequest> {
         };
         map.insert(field_name.to_owned(), value.clone());
     }
+    normalize_nested_job_fields(method_name, &mut map)?;
     map.insert(
         "method".to_owned(),
         serde_json::Value::String((*method_name).to_owned()),
@@ -887,6 +860,92 @@ fn decode_tagged_request(record: &TaggedRecord) -> Result<ControlRequest> {
     serde_json::from_value(value)
         .map(ControlRequest::Core)
         .context("deserialize tagged mesh-init request")
+}
+
+fn translate_numeric_object_keys(
+    value: &mut serde_json::Value,
+    fields: &[(u32, &str)],
+    label: &str,
+) -> Result<()> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(());
+    };
+    let mut translated = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in std::mem::take(obj) {
+        let key = if let Ok(tag) = k.parse::<u32>() {
+            fields
+                .iter()
+                .find(|(id, _)| *id == tag)
+                .map(|(_, name)| (*name).to_owned())
+                .with_context(|| format!("unknown field tag {tag} for {label}"))?
+        } else {
+            k
+        };
+        translated.insert(key, v);
+    }
+    *obj = translated;
+    Ok(())
+}
+
+fn normalize_nested_job_fields(
+    method_name: &str,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    const SCHEDULE_FIELDS: &[(u32, &str)] = &[
+        (1, "periodic_secs"),
+        (2, "flex_secs"),
+        (3, "minimum_latency_secs"),
+        (4, "override_deadline_secs"),
+    ];
+    const CONSTRAINT_FIELDS: &[(u32, &str)] = &[
+        (1, "network_type"),
+        (2, "requires_charging"),
+        (3, "requires_device_idle"),
+        (4, "requires_battery_not_low"),
+        (5, "requires_storage_not_low"),
+        (6, "triggers"),
+        (7, "trigger_max_delay_secs"),
+        (8, "custom"),
+    ];
+    const BACKOFF_FIELDS: &[(u32, &str)] = &[
+        (1, "initial_secs"),
+        (2, "policy"),
+        (3, "max_retries"),
+        (4, "max_secs"),
+    ];
+    const WORK_ITEM_FIELDS: &[(u32, &str)] = &[
+        (1, "id"),
+        (2, "data"),
+        (3, "enqueued_at"),
+        (4, "delivery_count"),
+    ];
+    const WORK_RESULT_FIELDS: &[(u32, &str)] = &[(1, "data"), (2, "blob")];
+
+    match method_name {
+        "schedule_job" => {
+            if let Some(v) = map.get_mut("schedule") {
+                translate_numeric_object_keys(v, SCHEDULE_FIELDS, "ScheduleConfig")?;
+            }
+            if let Some(v) = map.get_mut("constraints") {
+                translate_numeric_object_keys(v, CONSTRAINT_FIELDS, "ConstraintConfig")?;
+            }
+            if let Some(v) = map.get_mut("backoff") {
+                translate_numeric_object_keys(v, BACKOFF_FIELDS, "BackoffConfig")?;
+            }
+        }
+        "enqueue_work" => {
+            if let Some(v) = map.get_mut("work") {
+                translate_numeric_object_keys(v, WORK_ITEM_FIELDS, "WorkItem")?;
+            }
+        }
+        "job_finished" => {
+            if let Some(v) = map.get_mut("result") {
+                translate_numeric_object_keys(v, WORK_RESULT_FIELDS, "WorkResult")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -970,11 +1029,121 @@ mod tests {
 
     use super::*;
 
+    fn proto_field_json_type(decl: &str, opt: Option<&str>) -> &'static str {
+        let tokens: Vec<&str> = decl.split_whitespace().collect();
+        if tokens.first().copied() == Some("repeated") {
+            return "array";
+        }
+        if tokens.first().is_some_and(|t| t.starts_with("map<")) {
+            return "object";
+        }
+        let ty = if tokens.len() >= 2 {
+            tokens[tokens.len() - 2]
+        } else {
+            ""
+        };
+        if let Some(opt) = opt {
+            if opt.contains("fval.type") && opt.contains("\"object\"") {
+                return "object";
+            }
+            if opt.contains("fval.type") && opt.contains("\"array\"") {
+                return "array";
+            }
+        }
+        if ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return "object";
+        }
+        match ty {
+            "bool" => "boolean",
+            "uint32" | "uint64" | "int32" | "int64" | "sint32" | "sint64" | "fixed32"
+            | "fixed64" | "sfixed32" | "sfixed64" => "integer",
+            "double" | "float" => "number",
+            _ => "string",
+        }
+    }
+
     fn load_test_catalog() -> mesh::tagged::TaggedCatalog {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
-        let tools: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        mesh::tagged::TaggedCatalog::from_tools_json(&tools).unwrap()
+        let proto_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proto/mesh-init.proto");
+        let raw = std::fs::read_to_string(&proto_path).expect("read proto/mesh-init.proto");
+        let stripped: String = raw
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut messages: BTreeMap<String, Vec<(u32, String, &'static str)>> = BTreeMap::new();
+        let mut cursor = stripped.as_str();
+        while let Some(pos) = cursor.find("message ") {
+            let after = &cursor[pos + "message ".len()..];
+            let Some(brace) = after.find('{') else {
+                break;
+            };
+            let msg_name = after[..brace].trim().to_owned();
+            let rest = &after[brace + 1..];
+            let Some(end) = rest.find('}') else {
+                panic!("unterminated message {msg_name}");
+            };
+            let body = &rest[..end];
+            let mut fields = Vec::new();
+            for stmt in body.split(';') {
+                let stmt = stmt.trim();
+                if stmt.is_empty() {
+                    continue;
+                }
+                let (lhs, opt) = match stmt.split_once('[') {
+                    Some((l, r)) => (l, Some(r)),
+                    None => (stmt, None),
+                };
+                let (decl, tag_str) = lhs.split_once('=').expect("field = tag");
+                let tag: u32 = tag_str.trim().parse().expect("numeric tag");
+                let name = decl.split_whitespace().last().expect("field name").to_owned();
+                fields.push((tag, name, proto_field_json_type(decl, opt)));
+            }
+            messages.insert(msg_name, fields);
+            cursor = &rest[end + 1..];
+        }
+
+        let svc_start = stripped.find("service MeshInit").expect("service MeshInit");
+        let svc_rest = &stripped[svc_start..];
+        let svc_body = &svc_rest[svc_rest.find('{').expect("opening brace") + 1..];
+        let comp_name = extract_proto_option_str(svc_body, "fval.component").unwrap();
+        let comp_id = extract_proto_option_u32(svc_body, "fval.component_id").unwrap();
+
+        let mut tools = Vec::new();
+        let mut rpc_cursor = svc_body;
+        while let Some(pos) = rpc_cursor.find("rpc ") {
+            let after = &rpc_cursor[pos + "rpc ".len()..];
+            let open_paren = after.find('(').unwrap();
+            let close_paren = open_paren + 1 + after[open_paren + 1..].find(')').unwrap();
+            let req_msg = after[open_paren + 1..close_paren].trim();
+            let block_open = close_paren + 1 + after[close_paren + 1..].find('{').unwrap();
+            let block_close = block_open + 1 + after[block_open + 1..].find('}').unwrap();
+            let block = &after[block_open + 1..block_close];
+            let method_name = extract_proto_option_str(block, "fval.method").unwrap();
+            let method_id = extract_proto_option_u32(block, "fval.method_id").unwrap();
+
+            let mut props = serde_json::Map::new();
+            if req_msg != "Empty" {
+                for (tag, name, ty) in messages.get(req_msg).expect("request message") {
+                    props.insert(
+                        name.clone(),
+                        json!({ "type": ty, "x-protobuf-index": tag }),
+                    );
+                }
+            }
+            tools.push(json!({
+                "name": format!("{comp_name}.{method_name}"),
+                "x-component-index": comp_id,
+                "x-method-index": method_id,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": props,
+                }
+            }));
+            rpc_cursor = &after[block_close + 1..];
+        }
+        mesh::tagged::TaggedCatalog::from_tools_json(&serde_json::Value::Array(tools)).unwrap()
     }
 
     #[test]
@@ -1100,6 +1269,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decode_tagged_job_requests_supports_named_and_numeric_nested_fields() {
+        let named = TaggedRecord {
+            component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+            method: NameOrTag::Tag(METHOD_MESH_INIT_SCHEDULE_JOB),
+            id: Some(json!(1)),
+            env: [
+                (NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_NAME), json!("sync")),
+                (NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_SERVICE), json!("probe")),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_SCHEDULE),
+                    json!({"periodic_secs": 60, "flex_secs": 10}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        match decode_tagged_request(&named).unwrap() {
+            ControlRequest::Core(Request::ScheduleJob(spec)) => {
+                assert_eq!(spec.name, "sync");
+                assert_eq!(spec.service.as_deref(), Some("probe"));
+                assert_eq!(spec.schedule.unwrap().periodic_secs, Some(60));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let numeric_nested = TaggedRecord {
+            component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+            method: NameOrTag::Tag(METHOD_MESH_INIT_SCHEDULE_JOB),
+            id: Some(json!(2)),
+            env: [
+                (NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_NAME), json!("sync2")),
+                (NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_ARGV), json!(["/bin/true"])),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_SCHEDULE),
+                    json!({"3": 5}),
+                ),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_CONSTRAINTS),
+                    json!({"6": ["ev"], "8": {"ok": true}}),
+                ),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_BACKOFF),
+                    json!({"1": 2, "2": "linear", "3": 3}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        match decode_tagged_request(&numeric_nested).unwrap() {
+            ControlRequest::Core(Request::ScheduleJob(spec)) => {
+                assert_eq!(spec.schedule.unwrap().minimum_latency_secs, Some(5));
+                assert_eq!(spec.constraints.unwrap().triggers, vec!["ev"]);
+                assert_eq!(spec.backoff.initial_secs, 2);
+                assert_eq!(spec.backoff.policy, mesh::config::BackoffPolicy::Linear);
+                assert_eq!(spec.backoff.max_retries, Some(3));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let enqueue = TaggedRecord {
+            component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+            method: NameOrTag::Tag(METHOD_MESH_INIT_ENQUEUE_WORK),
+            id: Some(json!(3)),
+            env: [
+                (NameOrTag::Tag(FIELD_MESH_INIT_ENQUEUE_WORK_NAME), json!("sync")),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_ENQUEUE_WORK_WORK),
+                    json!({"1": "w1", "2": {"k": "v"}}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        match decode_tagged_request(&enqueue).unwrap() {
+            ControlRequest::Core(Request::EnqueueWork { name, work }) => {
+                assert_eq!(name, "sync");
+                assert_eq!(work.id, "w1");
+                assert_eq!(work.data.get("k").map(String::as_str), Some("v"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let finished = TaggedRecord {
+            component: NameOrTag::Tag(COMPONENT_MESH_INIT),
+            method: NameOrTag::Tag(METHOD_MESH_INIT_JOB_FINISHED),
+            id: Some(json!(4)),
+            env: [
+                (NameOrTag::Tag(FIELD_MESH_INIT_JOB_FINISHED_NAME), json!("sync")),
+                (NameOrTag::Tag(FIELD_MESH_INIT_JOB_FINISHED_RESCHEDULE), json!(false)),
+                (
+                    NameOrTag::Tag(FIELD_MESH_INIT_JOB_FINISHED_RESULT),
+                    json!({"1": {"ok": "1"}, "2": "hex:cafebabe"}),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        match decode_tagged_request(&finished).unwrap() {
+            ControlRequest::Core(Request::JobFinished {
+                name,
+                reschedule,
+                result,
+            }) => {
+                assert_eq!(name, "sync");
+                assert!(!reschedule);
+                assert_eq!(result.unwrap().blob, vec![0xca, 0xfe, 0xba, 0xbe]);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        // Legacy wrapper / override keys must be rejected.
+        for bad in ["config", "uid", "persisted"] {
+            let record = TaggedRecord {
+                component: NameOrTag::Name("mesh-init".into()),
+                method: NameOrTag::Name("schedule_job".into()),
+                id: Some(json!(5)),
+                env: [(NameOrTag::Name(bad.into()), json!({}))].into_iter().collect(),
+                ..Default::default()
+            };
+            assert!(decode_tagged_request(&record).is_err(), "expected {bad} rejected");
+        }
+    }
+
     fn extract_proto_option_str<'a>(block: &'a str, key: &str) -> Option<&'a str> {
         let needle = format!("option ({key}) = \"");
         let start = block.find(&needle)? + needle.len();
@@ -1112,50 +1409,6 @@ mod tests {
         let start = block.find(&needle)? + needle.len();
         let end = block[start..].find(';')?;
         block[start..start + end].trim().parse().ok()
-    }
-
-    #[test]
-    fn generated_wire_table_matches_tools_json() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
-        let tools: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let arr = tools
-            .as_array()
-            .or_else(|| tools.get("tools").and_then(serde_json::Value::as_array))
-            .expect("tools array");
-        assert_eq!(
-            arr.len(),
-            MESH_INIT_METHODS.len(),
-            "method count drift between MESH_INIT_METHODS and resources/tools.json"
-        );
-        for tool in arr {
-            let full = tool["name"].as_str().expect("tool name");
-            let method = full.strip_prefix("mesh-init.").expect("mesh-init prefix");
-            let method_id = tool["x-method-index"].as_u64().expect("method index") as u32;
-            let comp_id = tool["x-component-index"]
-                .as_u64()
-                .expect("component index") as u32;
-            assert_eq!(comp_id, COMPONENT_MESH_INIT, "{full}");
-            let (_, _, fields) = MESH_INIT_METHODS
-                .iter()
-                .find(|(id, name, _)| *id == method_id && *name == method)
-                .unwrap_or_else(|| panic!("missing ({method_id}, {method}) in MESH_INIT_METHODS"));
-            let props = tool["inputSchema"]["properties"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            assert_eq!(props.len(), fields.len(), "field count drift for {full}");
-            for (prop_name, prop_val) in props {
-                let tag = prop_val["x-protobuf-index"]
-                    .as_u64()
-                    .unwrap_or_else(|| panic!("missing tag on {full}.{prop_name}"))
-                    as u32;
-                assert!(
-                    fields.iter().any(|(id, n)| *id == tag && *n == prop_name),
-                    "missing field ({tag}, {prop_name}) for {full}"
-                );
-            }
-        }
     }
 
     #[tokio::test]
@@ -1311,15 +1564,47 @@ mod tests {
 
     #[test]
     fn compartment_job_allowlist_accepts_only_job_methods() {
-        for (tag, field) in [
-            (30, Some(json!({"name":"probe","argv":["/bin/true"]}))),
-            (31, Some(json!("probe"))),
-            (32, None),
+        for (tag, env) in [
+            (
+                30,
+                vec![
+                    (NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_NAME), json!("probe")),
+                    (
+                        NameOrTag::Tag(FIELD_MESH_INIT_SCHEDULE_JOB_ARGV),
+                        json!(["/bin/true"]),
+                    ),
+                ],
+            ),
+            (
+                31,
+                vec![(NameOrTag::Tag(FIELD_MESH_INIT_CANCEL_JOB_NAME), json!("probe"))],
+            ),
+            (32, vec![]),
+            (
+                33,
+                vec![
+                    (NameOrTag::Tag(FIELD_MESH_INIT_ENQUEUE_WORK_NAME), json!("probe")),
+                    (
+                        NameOrTag::Tag(FIELD_MESH_INIT_ENQUEUE_WORK_WORK),
+                        json!({"id": "w1"}),
+                    ),
+                ],
+            ),
+            (
+                34,
+                vec![
+                    (NameOrTag::Tag(FIELD_MESH_INIT_JOB_FINISHED_NAME), json!("probe")),
+                    (
+                        NameOrTag::Tag(FIELD_MESH_INIT_JOB_FINISHED_RESCHEDULE),
+                        json!(false),
+                    ),
+                ],
+            ),
         ] {
             let request = decode_tagged_request(&TaggedRecord {
                 component: NameOrTag::Tag(3),
                 method: NameOrTag::Tag(tag),
-                env: field.into_iter().map(|v| (NameOrTag::Tag(1), v)).collect(),
+                env: env.into_iter().collect(),
                 ..Default::default()
             })
             .unwrap();
@@ -1893,19 +2178,17 @@ mod tests {
             .unwrap();
         let (tools_resp, _) = client.recv_cbor_record().await.unwrap().unwrap();
         assert_eq!(tools_resp.id, Some(json!(62)));
-        assert!(tools_resp.error.is_none(), "unexpected error: {:?}", tools_resp.error);
-        let tools_arr = tools_resp.result.unwrap()["1"]
-            .as_array()
-            .expect("tools array")
-            .clone();
-        assert_eq!(tools_arr.len(), MESH_INIT_METHODS.len());
-        let tools = tools_arr
-            .iter()
-            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert!(tools.iter().any(|name| name == "mesh-init.status"));
-        assert!(tools.iter().any(|name| name == "mesh-init.freeze_cgroup"));
+        let tools_res = tools_resp.result.expect("wrapped mesh-init error response");
+        assert_eq!(
+            tools_res["success"], false,
+            "retired mesh.tools (2000, 2) must be rejected: {tools_res:?}"
+        );
+        assert!(
+            tools_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("outside the public catalog")),
+            "unexpected rejection reason: {tools_res:?}"
+        );
 
         client
             .send_cbor_record(

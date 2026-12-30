@@ -35,7 +35,7 @@ bind either port. HTTP-01 writes files, not DNS records. Verify a test file
 under `www/.well-known/acme-challenge/` is readable over the domain's port 80
 before requesting a certificate.
 
-After issuance, ssh-mesh's `certs/reload` command installs certificates without
+After issuance, ssh-mesh's `certs_reload` command (legacy alias `certs/reload`) installs certificates without
 a restart. Supply the explicit certificate paths for a newly added domain;
 reload without paths only rereads the previously installed set. Issuance and
 renewal do not call reload automatically. Scheduling `renew` is separate from

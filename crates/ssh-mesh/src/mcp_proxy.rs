@@ -205,9 +205,36 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let _guard = McpDirGuard::set(dir.path());
-        let src_tools = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tools.json");
-        let dst_tools = dir.path().join("tools.json");
-        std::fs::copy(&src_tools, &dst_tools).unwrap();
+        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+            "ssh-mesh",
+            &[
+                json!({
+                    "name": "ssh-mesh.certs_reload",
+                    "description": "Reload TLS certificates",
+                    "x-component-index": 4,
+                    "x-method-index": 2,
+                    "x-mcp": true,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+                json!({
+                    "name": "ssh-mesh.sshc_connect",
+                    "description": "Open outbound SSH client connection",
+                    "x-component-index": 4,
+                    "x-method-index": 3,
+                    "x-mcp": true,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+                json!({
+                    "name": "ssh-mesh.internal_only",
+                    "description": "Hidden from MCP",
+                    "x-component-index": 4,
+                    "x-method-index": 99,
+                    "x-mcp": false,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+            ],
+        );
+        std::fs::write(dir.path().join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
 
         let listed = post_mcp(&state, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
         let names: Vec<String> = listed["result"]["tools"]
@@ -217,10 +244,9 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .map(str::to_owned)
             .collect();
-        assert_eq!(names.len(), 3, "{names:?}");
-        assert!(names.iter().any(|n| n == "ssh-mesh.jsonl_call"));
-        assert!(names.iter().any(|n| n == "ssh-mesh.certs/reload"));
-        assert!(names.iter().any(|n| n == "ssh-mesh.sshc/connect"));
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|n| n == "ssh-mesh.certs_reload"));
+        assert!(names.iter().any(|n| n == "ssh-mesh.sshc_connect"));
 
         // Drop in a new JSON tool file without restarting.
         let extra = dir.path().join("extra.json");

@@ -468,11 +468,6 @@ pub const COMMON_METHODS: &[(u64, u64, &str)] = &[
     ),
     (
         crate::generated_api_ids::COMPONENT_MESH as u64,
-        crate::generated_api_ids::METHOD_MESH_TOOLS as u64,
-        "mesh.tools",
-    ),
-    (
-        crate::generated_api_ids::COMPONENT_MESH as u64,
         crate::generated_api_ids::METHOD_MESH_LIFECYCLE as u64,
         "mesh.lifecycle",
     ),
@@ -555,7 +550,13 @@ impl ServiceRegistry {
                 .to_string(),
         };
         let tagged_fields: &[(&str, u32)] = match method.as_str() {
-            "mesh.lifecycle" => &[("action", 1), ("cause", 2), ("observed", 3)],
+            "mesh.lifecycle" => &[
+                ("action", 1),
+                ("cause", 2),
+                ("observed", 3),
+                ("epoch", 4),
+                ("trim_level", 5),
+            ],
             "trace.set_level" => &[("level", 1)],
             _ => &[],
         };
@@ -578,8 +579,12 @@ impl ServiceRegistry {
                 ("title", 3),
                 ("instructions", 4),
             ],
-            "mesh.tools" => &[("tools", 1)],
-            "mesh.lifecycle" => &[("subscribers", 1)],
+            "mesh.lifecycle" => &[
+                ("subscribers", 1),
+                ("freeze", 2),
+                ("epoch", 3),
+                ("error", 4),
+            ],
             "trace.set_level" | "trace.get_level" => &[("level", 1), ("message", 2)],
             "trace.subscribe" => &[("subscribed", 1), ("service", 2)],
             _ => &[],
@@ -622,9 +627,7 @@ impl ServiceRegistry {
     ) -> CommonDispatch {
         let response = match method {
             "mesh.lifecycle" | "lifecycle" => {
-                match serde_json::from_value::<crate::lifecycle::LifecycleEvent>(Value::Object(
-                    fields.clone(),
-                )) {
+                match crate::lifecycle::LifecycleEvent::from_fields(fields) {
                     Ok(event) => Response::ok_with_data(json!({
                         "subscribers": crate::lifecycle::publish(event),
                     })),
@@ -632,7 +635,6 @@ impl ServiceRegistry {
                 }
             }
             "mesh.initialize" | "initialize" => self.initialize(),
-            "mesh.tools" | "tools" => self.tools().await,
             "trace.set_level" | "set_level" | "set_trace_level" | "set_source_level" => {
                 let level = fields
                     .get("level")

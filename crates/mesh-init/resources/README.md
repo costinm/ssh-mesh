@@ -1,8 +1,11 @@
 # mesh-init resources
 
-`tools.json` is the curated public command catalog for mesh-init control
-methods. It is not generated from `mesh::protocol::Request`; the catalog may
-hide dangerous or low-level methods, group related actions, or simplify schemas.
+`../../proto/mesh-init.proto` is the canonical contract for `mesh-init` and is
+compiled to `schema.fval` for packaging, discovery, and MCP catalog extraction.
+`mesh-mcp` extracts methods annotated with
+`option (fval.method_options) = "{\"mcp\":true}";` from `schema.fval`.
 
-When `../API.md` or `../USAGE.md` changes the user-facing control surface,
-update `tools.json` in the same change if the command catalog should change.
+Generated `tools.json` catalogs are no longer checked in or packaged
+(`mesh.tools` is retired). Optional local `tools.json` files placed in a
+resource directory may still be used by `mesh-mcp` or `ServiceRegistry` as a
+file-based fallback or higher-priority overlay.

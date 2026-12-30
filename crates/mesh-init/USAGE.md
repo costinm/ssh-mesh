@@ -197,16 +197,16 @@ mi() { mesh --rpc-format fval unix:///run/mesh/mesh-init/mesh.sock.fval mesh-ini
 
 ```sh
 # As a regular user, run every hour, starting after 60 seconds.
-mi schedule_job 'config={"name":"probe","schedule":{"minimum_latency_secs":60,"periodic_secs":3600},"argv":["/bin/sleep","5"]}'
-mi enqueue_work job_name=probe 'work={"id":"batch1","data":{"mode":"full"}}'
+mi schedule_job name=probe 'schedule={"minimum_latency_secs":60,"periodic_secs":3600}' 'argv=["/bin/sleep","5"]'
+mi enqueue_work name=probe 'work={"id":"batch1","data":{"mode":"full"}}'
 mi list_jobs
 mi cancel_job name=probe
 
 # As system, sync in the mail profile on each mail.changed event.
-mi schedule_job 'config={"name":"sync","constraints":{"triggers":["mail.changed"]},"compartment":"mail","argv":["/opt/mail/bin/sync"]}'
+mi schedule_job name=sync 'constraints={"triggers":["mail.changed"]}' compartment=mail 'argv=["/opt/mail/bin/sync"]'
 
-# As admin or root, schedule an installed root service and persist it.
-mi schedule_job 'config={"name":"backup","service":"backup","schedule":{"periodic_secs":86400},"persisted":true}'
+# As admin or root, schedule an installed root service (auto-persisted).
+mi schedule_job name=backup service=backup 'schedule={"periodic_secs":86400}'
 ```
 
 Use an absolute executable and separate arguments. Standard streams go to
@@ -216,7 +216,10 @@ for immediate service startup and `mi status name=probe` to check it.
 
 Use manual services with `Restart = "no"`. The scheduler retries failure
 with backoff and waits for exit before counting the next period.
-Each UID manages only its own jobs (64 per UID, 1024 total). Persisted
-definitions and queued work reload on startup; intervals restart at load.
-Keep `MESH_INIT_JOBS_DIR` private to the supervisor (root default
-`/var/lib/mesh-init/jobs`). See [recovery](RECOVERY.md).
+Each UID manages only its own jobs (64 per UID, 1024 total). Admitted
+runtime jobs auto-persist (with supervisor-recorded caller UID/GID and no
+extra permissions) under `MESH_INIT_JOBS_DIR` (root default
+`/var/lib/mesh-init/jobs`; non-root default `$XDG_STATE_HOME/mesh-init/jobs`
+or `$HOME/.local/state/mesh-init/jobs`), reload on startup with queued work
+(intervals restart at load), and are automatically removed on terminal
+completion, `max_retries` failure, or `cancel_job`. See [recovery](RECOVERY.md).

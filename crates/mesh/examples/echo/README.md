@@ -8,7 +8,7 @@ mesh features. Its application request and response encode directly with
 - framing and request correlation through `serve_cbor_session`;
 - named component/method dispatch with the request field tag declared by the
   handler and documented in [`API.md`](API.md);
-- `mesh.initialize`, `mesh.tools`, lifecycle, and trace methods installed by
+- `mesh.initialize`, lifecycle, and trace methods installed by
   `ServiceRegistry`;
 - the standard reloadable trace subscriber through `local_trace::init`.
 
@@ -36,14 +36,13 @@ beginning at fd 3. It finds `mesh-echo` through the service PATH, which begins w
 `/home/echo/bin` and `/home/echo/.nix-profile/bin`, and runs it with
 `/home/echo` as HOME and its default working directory.
 
-`tools.json` is an external discovery artifact for mesh-cli and gateways. It
-is generated from this example's API plus the common mesh API, but is not
-linked into the worker:
+`schema.fval` is the canonical external discovery artifact for `mesh-cli`,
+`mesh-mcp`, and gateways (generated `tools.json` files are no longer checked in
+or packaged). Callers may still place an optional local `tools.json` file in a
+resource directory as a fallback or override:
 
 ```sh
 source env.sh
-cargo run -p fval-gen -- \
-  --api crates/mesh/examples/echo/API.md \
-  --base-tools crates/mesh/resources/tools.json \
-  --out-tools crates/mesh/examples/echo/tools.json
+fval-gen --api crates/mesh/examples/echo/API.md \
+  --out-schema-fval crates/mesh/examples/echo/schema.fval
 ```

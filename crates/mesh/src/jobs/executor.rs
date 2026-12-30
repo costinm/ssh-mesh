@@ -20,15 +20,16 @@ pub struct CommandExecutor;
 #[async_trait]
 impl JobExecutor for CommandExecutor {
     async fn execute(&self, job: &JobConfig, work_items: &[WorkItem]) -> Result<()> {
-        info!("CommandExecutor starting job: {}", job.name);
+        info!("CommandExecutor starting job: {}", job.key);
 
-        let mut cmd = Command::new(&job.command);
-        cmd.args(&job.args);
-
-        // Pass environment variables
-        for (k, v) in &job.env {
-            cmd.env(k, v);
-        }
+        let (command, args): (&str, &[String]) = if let Some((cmd, rest)) = job.spec.argv.split_first() {
+            (cmd.as_str(), rest)
+        } else {
+            let cmd = job.spec.service.as_deref().unwrap_or(&job.spec.name);
+            (cmd, &[])
+        };
+        let mut cmd = Command::new(command);
+        cmd.args(args);
 
         // Pass work item IDs via env var, or just ignore for simple jobs
         if !work_items.is_empty() {
@@ -38,7 +39,7 @@ impl JobExecutor for CommandExecutor {
 
         match cmd.spawn() {
             Ok(mut child) => {
-                let name = job.name.clone();
+                let name = job.key.clone();
                 tokio::spawn(async move {
                     match child.wait().await {
                         Ok(status) => debug!("Job {} exited with status: {}", name, status),
@@ -48,8 +49,8 @@ impl JobExecutor for CommandExecutor {
                 Ok(())
             }
             Err(e) => {
-                error!("Failed to spawn job {}: {}", job.name, e);
-                Err(anyhow::anyhow!("Failed to spawn job {}: {}", job.name, e))
+                error!("Failed to spawn job {}: {}", job.key, e);
+                Err(anyhow::anyhow!("Failed to spawn job {}: {}", job.key, e))
             }
         }
     }
@@ -73,9 +74,10 @@ impl MeshInitExecutor {
 #[async_trait]
 impl JobExecutor for MeshInitExecutor {
     async fn execute(&self, job: &JobConfig, work_items: &[WorkItem]) -> Result<()> {
-        info!("MeshInitExecutor requesting start for job: {}", job.name);
+        let target_name = job.spec.service.as_deref().unwrap_or(&job.spec.name);
+        info!("MeshInitExecutor requesting start for job: {}", job.key);
 
-        let mut env = job.env.clone();
+        let mut env = std::collections::HashMap::new();
         if !work_items.is_empty() {
             let ids: Vec<String> = work_items.iter().map(|w| w.id.clone()).collect();
             env.insert("MESH_JOB_WORK_ITEMS".to_string(), ids.join(","));
@@ -95,11 +97,11 @@ impl JobExecutor for MeshInitExecutor {
             env: [
                 (
                     crate::tagged::NameOrTag::Name("name".to_string()),
-                    serde_json::json!(job.name),
+                    serde_json::json!(target_name),
                 ),
                 (
                     crate::tagged::NameOrTag::Name("args".to_string()),
-                    serde_json::json!(job.args),
+                    serde_json::json!(Vec::<String>::new()),
                 ),
                 (
                     crate::tagged::NameOrTag::Name("env".to_string()),
@@ -152,7 +154,12 @@ mod tests {
 
         let executor = MeshInitExecutor::new(sock_path.to_string_lossy().into_owned());
         let job = JobConfig {
-            name: "nightly-backup".to_string(),
+            key: "nightly-backup".to_string(),
+            spec: crate::jobs::config::JobSpec {
+                name: "nightly-backup".to_string(),
+                service: Some("nightly-backup".to_string()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         executor.execute(&job, &[]).await.unwrap();

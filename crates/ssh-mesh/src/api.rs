@@ -2,24 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Send a JSON-RPC request to a component Unix socket and return the unwrapped result
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct SshMeshJsonlCallRequest {
-    /// API field `socket_path`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket_path: Option<String>,
-    /// API field `method_name`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method_name: Option<String>,
-    /// API field `params`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<serde_json::Value>,
-}
-
-/// Send a JSON-RPC request to a component Unix socket and return the unwrapped result
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct SshMeshJsonlCallResponse;
-
 /// Reload HTTPS server certificates atomically without restarting
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct SshMeshCertsReloadRequest {
@@ -56,6 +38,95 @@ pub struct SshMeshSshcConnectRequest {
 /// Open an outbound SSH client connection
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct SshMeshSshcConnectResponse {
+    /// API field `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+/// Execute a remote command, subsystem, or shell via FDs or streaming
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcExecRequest {
+    /// API field `cid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<u64>,
+    /// API field `target_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// API field `target_port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<u16>,
+    /// API field `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// API field `server_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+    /// API field `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// API field `pty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty: Option<bool>,
+    /// API field `subsystem`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystem: Option<bool>,
+    /// API field `term`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<String>,
+    /// API field `col_width`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_width: Option<u32>,
+    /// API field `row_height`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<u32>,
+    /// API field `fd_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_count: Option<u8>,
+}
+
+/// Execute a remote command, subsystem, or shell via FDs or streaming
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcExecResponse {
+    /// API field `exit_code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    /// API field `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+/// Add a transient local or remote TCP port forward to an SSH client session
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcForwardRequest {
+    /// API field `cid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<u64>,
+    /// API field `target_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// API field `target_port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<u16>,
+    /// API field `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// API field `server_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+    /// API field `direction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// API field `forward`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<serde_json::Value>,
+}
+
+/// Add a transient local or remote TCP port forward to an SSH client session
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct SshMeshSshcForwardResponse {
+    /// API field `actual_port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_port: Option<u16>,
     /// API field `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,

@@ -664,6 +664,18 @@ fn collect_component_resources(root: &Path, root_canon: &Path, component: &str) 
     out
 }
 
+fn filter_mcp_schema_tools(tools: Vec<Value>) -> Vec<Value> {
+    let has_mcp_annotation = tools.iter().any(|t| t.get("x-mcp").is_some());
+    if has_mcp_annotation {
+        tools
+            .into_iter()
+            .filter(|t| t.get("x-mcp").and_then(Value::as_bool) == Some(true))
+            .collect()
+    } else {
+        tools
+    }
+}
+
 fn load_dir_tools(dir: &Path, root_canon: &Path) -> Vec<Value> {
     let mut tools = Vec::new();
     let mut seen_names = HashSet::new();
@@ -679,7 +691,7 @@ fn load_dir_tools(dir: &Path, root_canon: &Path) -> Vec<Value> {
             attempted_api_json = true;
             if let Some(parsed) = parse_tools_json_file(&path, root_canon) {
                 loaded_canonical = true;
-                for tool in parsed {
+                for tool in filter_mcp_schema_tools(parsed) {
                     push_unique_tool(&mut tools, &mut seen_names, tool);
                 }
                 break;
@@ -696,7 +708,7 @@ fn load_dir_tools(dir: &Path, root_canon: &Path) -> Vec<Value> {
         match tools_from_binary_schema(&bytes, &path) {
             Ok(parsed) => {
                 loaded_canonical = true;
-                for tool in parsed {
+                for tool in filter_mcp_schema_tools(parsed) {
                     push_unique_tool(&mut tools, &mut seen_names, tool);
                 }
                 break;
@@ -823,7 +835,6 @@ where
                     }
                     Response::ok_with_data(info)
                 }
-                "mesh.tools" | "tools" => catalog.tools().await,
                 _ => {
                     let mut direct = raw.params;
                     direct.insert("method".to_string(), json!(method));
@@ -1225,5 +1236,62 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "demo.ping");
         assert_eq!(tools[0]["description"], "override");
+    }
+
+    #[tokio::test]
+    async fn schema_fval_filters_by_x_mcp_annotation_when_present() {
+        let high = TempDir::new();
+        let low = TempDir::new();
+        let comp_dir = low.path().join("demo/1");
+        fs::create_dir_all(&comp_dir).unwrap();
+        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+            "demo",
+            &[
+                json!({
+                    "name": "demo.public_mcp",
+                    "description": "exposed",
+                    "x-component-index": 42,
+                    "x-method-index": 1,
+                    "x-mcp": true,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+                json!({
+                    "name": "demo.hidden_false",
+                    "description": "hidden",
+                    "x-component-index": 42,
+                    "x-method-index": 2,
+                    "x-mcp": false,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+                json!({
+                    "name": "demo.unannotated",
+                    "description": "not exposed when schema uses x-mcp",
+                    "x-component-index": 42,
+                    "x-method-index": 3,
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+            ],
+        );
+        fs::write(comp_dir.join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+
+        let catalog_only_schema = DynamicMcpCatalog::new("svc", vec![low.path().to_path_buf()]);
+        assert_eq!(
+            tool_names(catalog_only_schema.tools().await),
+            vec!["demo.public_mcp"]
+        );
+
+        fs::write(
+            high.path().join("tools.json"),
+            json!([{"name": "demo.file_override", "description": "file"}]).to_string(),
+        )
+        .unwrap();
+        let catalog_with_override = DynamicMcpCatalog::new(
+            "svc",
+            vec![high.path().to_path_buf(), low.path().to_path_buf()],
+        );
+        assert_eq!(
+            tool_names(catalog_with_override.tools().await),
+            vec!["demo.file_override", "demo.public_mcp"]
+        );
     }
 }

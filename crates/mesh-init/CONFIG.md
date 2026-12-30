@@ -398,33 +398,31 @@ and 1 or 3 FDs), `terminal_resize`, and `terminal_command`.
 
 ### Job Fields
 
-Use [schedule_job](USAGE.md#jobs) to register a job. The supervisor writes
-`[JobOwner]` in persisted definitions from socket credentials and the
-authorized target. Clients cannot supply it. Adding `[Schedule]` to a
-service alone does not register it.
+Declarative admin-managed jobs live under `<config_dir>/jobs/<name>.toml`
+(trusted directories only) and use the canonical `JobSpec` TOML schema shared
+with [schedule_job](USAGE.md#jobs). They target explicit configured services
+(`name` and `service` default to the filename stem when omitted) and reject
+`[owner]`/`[JobOwner]`, `argv`, and `compartment`. Legacy `[Service]` +
+`[Schedule]` job files remain readable with `[Service]` ignored.
 
-Job definitions use the same TOML parser and add mesh-init extension fields:
-place these top-level fields before the first table header.
-
-- `MeshPersisted`
-- `MeshPrefetch`
-- `MeshSaveResult`
-- `MeshTraceTag`
-- `MeshUserInitiated`
-- `MeshExpedited`
-- `MeshEstimatedDownloadBytes`
-- `MeshEstimatedUploadBytes`
-- `MeshMinimumNetworkChunkBytes`
-
-Job extension tables:
-
-- `[Schedule]`: `periodic_secs`, `flex_secs`, `minimum_latency_secs`,
+- Top-level fields: `name`, `service`, `save_result`, `priority` (runtime RPC
+  `schedule_job` also accepts `argv` and `compartment` for non-root callers).
+- `[schedule]`: `periodic_secs`, `flex_secs`, `minimum_latency_secs`,
   `override_deadline_secs`.
-- `[Constraints]`: `network_type`, `requires_charging`,
-  `requires_device_idle`, `requires_battery_not_low`,
-  `requires_storage_not_low`, `triggers`, `trigger_max_delay_secs`, and
-  `[Constraints.custom]`.
-- `[Backoff]`: `initial_secs`, `policy`, `max_retries`, `max_secs`.
+- `[constraints]`: `network_type` (`none`, `any`, `unmetered`, `not_roaming`,
+  `cellular`), `requires_charging`, `requires_device_idle`,
+  `requires_battery_not_low`, `requires_storage_not_low`, `triggers`,
+  `trigger_max_delay_secs`, and `[constraints.custom]`.
+- `[backoff]`: `initial_secs`, `policy` (`exponential`, `linear`),
+  `max_retries`, `max_secs`.
+
+Runtime jobs submitted via `schedule_job` are auto-persisted by `mesh-init`
+under `MESH_INIT_JOBS_DIR` as mode-`0600` `[owner]` + `[spec]` files inside a
+private `0700` directory. `[owner]` is recorded strictly from socket
+credentials; persisted runtime jobs preserve caller UID/GID, cannot run as a
+different identity or gain extra permissions, and are cleaned up on terminal
+completion, `max_retries` failure, or cancellation. Adding `[Schedule]` to a
+service unit file alone does not register a job.
 
 ### `[Socket]`
 

@@ -65,22 +65,31 @@ pub(crate) fn privileged_uids() -> Vec<u32> {
     uids
 }
 
-/// Require that the peer is root (0) or the admin UID.
+/// Require that the peer is authorized for system-wide observer mutations and
+/// reconciliation (`reconcile`, `freeze_process`, `move_process`,
+/// `cgroup_high`, `clear_refs`, `freeze_cgroup`).
 ///
-/// Used by system-wide observer methods (`freeze_process`, `move_process`,
-/// `cgroup_high`, `clear_refs`, `freeze_cgroup`) that operate on arbitrary
-/// PIDs or cgroup paths. The ssh-mesh UID is **not**
-/// sufficient for these operations — they must use the named-service APIs
-/// (`start`/`stop`/`freeze`/`unfreeze`) instead.
-fn require_admin_or_root(peer_uid: u32) -> Result<(), Response> {
-    if mesh::auth::is_admin_or_root(peer_uid) {
+/// Matches [`require_daemon_admin_authorized`]: on a root supervisor (UID 0),
+/// requires root or the admin UID; on an unprivileged supervisor, allows root
+/// or the daemon's own UID.
+fn require_admin_or_root_for(peer_uid: u32, current_uid: u32) -> Result<(), Response> {
+    let authorized = if current_uid == 0 {
+        mesh::auth::is_admin_or_root(peer_uid)
+    } else {
+        peer_uid == 0 || peer_uid == current_uid
+    };
+    if authorized {
         Ok(())
     } else {
         Err(Response::err(format!(
-            "permission denied: system-wide observer methods require root or admin UID; peer UID {} is not authorized",
+            "permission denied: system-wide observer methods require root or admin UID (or daemon UID when unprivileged); peer UID {} is not authorized",
             peer_uid
         )))
     }
+}
+
+fn require_admin_or_root(peer_uid: u32) -> Result<(), Response> {
+    require_admin_or_root_for(peer_uid, unsafe { libc::getuid() })
 }
 
 /// Require that the peer is authorized to perform daemon-level administrative
@@ -920,11 +929,15 @@ impl Daemon {
             ),
             Request::Unfreeze { name } => ("unfreeze", Some(name.as_str()), serde_json::json!({})),
             Request::Status { name } => ("status", name.as_deref(), serde_json::json!({})),
-            Request::ScheduleJob { .. } => ("schedule_job", None, serde_json::json!({})),
+            Request::ScheduleJob(spec) => (
+                "schedule_job",
+                Some(spec.name.as_str()).filter(|n| !n.is_empty()),
+                serde_json::json!({}),
+            ),
             Request::ListJobs => ("list_jobs", None, serde_json::json!({})),
-            Request::EnqueueWork { job_name, .. } => (
+            Request::EnqueueWork { name, .. } => (
                 "enqueue_work",
-                Some(job_name.as_str()),
+                Some(name.as_str()),
                 serde_json::json!({}),
             ),
             Request::JobFinished { name, .. } => {
@@ -1353,7 +1366,7 @@ impl Daemon {
                     .await
             }
             Request::PrepareActivation { name, context } => {
-                self.prepare_activation_context(name, context)
+                self.prepare_activation_context(name, context, peer_uid, peer_gid)
             }
             Request::StartTerminal { .. } => {
                 Response::err("start_terminal requires a passed file descriptor")
@@ -1462,7 +1475,7 @@ impl Daemon {
                 )
                 .await
             }
-            job @ (Request::ScheduleJob { .. }
+            job @ (Request::ScheduleJob(_)
             | Request::CancelJob { .. }
             | Request::ListJobs
             | Request::EnqueueWork { .. }
@@ -2088,7 +2101,41 @@ impl Daemon {
         }
     }
 
-    fn prepare_activation_context(&self, name: String, context: ActivationContext) -> Response {
+    fn prepare_activation_context(
+        &self,
+        name: String,
+        context: ActivationContext,
+        peer_uid: u32,
+        peer_gid: u32,
+    ) -> Response {
+        let target = {
+            let services = self.services.lock();
+            if let Some(proc) = services.get(&name) {
+                Some((service_uid(&proc.config), proc.config.gid))
+            } else {
+                drop(services);
+                self.configs
+                    .lock()
+                    .get(&name)
+                    .map(|cfg| (service_uid(cfg), cfg.gid))
+            }
+        };
+        match target {
+            Some((svc_uid, svc_gid)) => {
+                if let Err(resp) = check_impersonation(peer_uid, peer_gid, svc_uid, svc_gid, &name)
+                {
+                    return resp;
+                }
+            }
+            None => {
+                let current_uid = unsafe { libc::getuid() };
+                if !privileged_uids().contains(&peer_uid) && peer_uid != current_uid {
+                    return Response::err(format!(
+                        "permission denied: peer UID {peer_uid} may not prepare activation for unknown service '{name}'"
+                    ));
+                }
+            }
+        }
         let mut pending = self.pending_activation_contexts.lock();
         // Enforce a global cap across all services to prevent unbounded
         // HashMap growth from a peer creating contexts under many distinct
@@ -6221,9 +6268,15 @@ mod tests {
                     .env
                     .get(&mesh::tagged::NameOrTag::Tag(
                         mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_ACTION
-                    ))
-                    .and_then(|v| v.get("prepare_freeze"))
-                    .and_then(|v| v.get("epoch")),
+                    )),
+                Some(&serde_json::json!("prepare_freeze"))
+            );
+            assert_eq!(
+                request
+                    .env
+                    .get(&mesh::tagged::NameOrTag::Tag(
+                        mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_EPOCH
+                    )),
                 Some(&serde_json::json!(1))
             );
             let reply = mesh::wire::response_ok(
@@ -6269,9 +6322,15 @@ mod tests {
                     .env
                     .get(&mesh::tagged::NameOrTag::Tag(
                         mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_ACTION
-                    ))
-                    .and_then(|v| v.get("prepare_freeze"))
-                    .and_then(|v| v.get("epoch")),
+                    )),
+                Some(&serde_json::json!("prepare_freeze"))
+            );
+            assert_eq!(
+                request
+                    .env
+                    .get(&mesh::tagged::NameOrTag::Tag(
+                        mesh::generated_api_ids::FIELD_MESH_LIFECYCLE_EPOCH
+                    )),
                 Some(&serde_json::json!(1))
             );
             let reply = mesh::wire::response_ok(
@@ -8586,5 +8645,69 @@ WorkingDirectory = "/explicit"
         );
 
         close(&daemon).await;
+    }
+
+    #[test]
+    fn require_admin_or_root_matches_daemon_admin_policy() {
+        assert!(require_admin_or_root_for(0, 0).is_ok());
+        assert!(require_admin_or_root_for(mesh::auth::ADMIN_UID, 0).is_ok());
+        assert!(require_admin_or_root_for(424_242, 0).is_err());
+
+        assert!(require_admin_or_root_for(0, 1005).is_ok());
+        assert!(require_admin_or_root_for(1005, 1005).is_ok());
+        assert!(require_admin_or_root_for(2005, 1005).is_err());
+    }
+
+    #[test]
+    fn prepare_activation_enforces_owner_and_privileged_uid() {
+        let daemon = Daemon::new(DaemonConfig {
+            config_dirs: Vec::new(),
+            socket_path: "/tmp/mesh-init-test-prepare-activation-auth.sock".to_string(),
+        });
+        let mut cfg = AppConfig::default();
+        cfg.name = "owned".to_string();
+        cfg.uid = Some(5000);
+        cfg.gid = Some(5001);
+        daemon.configs.lock().insert("owned".to_string(), cfg);
+
+        let ctx = || ActivationContext {
+            kind: "ssh".to_string(),
+            user: "alice".to_string(),
+            ..Default::default()
+        };
+
+        let denied_other = daemon.prepare_activation_context("owned".to_string(), ctx(), 6000, 6000);
+        assert!(!denied_other.success);
+        assert!(
+            denied_other
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("permission denied"))
+        );
+        assert!(daemon.take_activation_context("owned").is_none());
+
+        let denied_gid = daemon.prepare_activation_context("owned".to_string(), ctx(), 5000, 6000);
+        assert!(!denied_gid.success);
+        assert!(daemon.take_activation_context("owned").is_none());
+
+        let denied_unknown =
+            daemon.prepare_activation_context("unknown".to_string(), ctx(), 424_242, 424_242);
+        assert!(!denied_unknown.success);
+        assert!(
+            denied_unknown
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("permission denied"))
+        );
+        assert!(daemon.take_activation_context("unknown").is_none());
+
+        let allowed_owner =
+            daemon.prepare_activation_context("owned".to_string(), ctx(), 5000, 5001);
+        assert!(allowed_owner.success, "{allowed_owner:?}");
+        assert_eq!(daemon.take_activation_context("owned").unwrap().user, "alice");
+
+        let allowed_priv = daemon.prepare_activation_context("owned".to_string(), ctx(), 0, 0);
+        assert!(allowed_priv.success, "{allowed_priv:?}");
+        assert_eq!(daemon.take_activation_context("owned").unwrap().user, "alice");
     }
 }

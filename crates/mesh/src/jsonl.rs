@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatches_tools_from_static_json() {
+    async fn registry_reads_static_tools_json_without_mesh_tools_rpc() {
         let registry = ServiceRegistry::new("test-service").with_tools_json(serde_json::json!([
             {
                 "name": "echo",
@@ -386,14 +386,17 @@ mod tests {
                 "inputSchema": {"type": "object"}
             }
         ]));
+        let tools_data = registry.tools().await.data.unwrap();
+        assert_eq!(tools_data["tools"][0]["name"], "echo");
+
         let (_format, response) = dispatch_request::<TestRequest, _, _>(
             r#"{"jsonrpc":"2.0","id":1,"method":"mesh.tools","params":{}}"#,
             &registry,
-            |_| async { Response::err("should not call direct handler") },
+            |_| async { Response::err("not handled") },
         )
         .await;
-        let data = response.unwrap().data.unwrap();
-        assert_eq!(data["tools"][0]["name"], "echo");
+        let response = response.unwrap();
+        assert!(!response.success, "mesh.tools must not dispatch as a common RPC");
     }
 
     #[tokio::test]

@@ -82,37 +82,37 @@ If HTTP is needed, it belongs in `ssh-mesh` or the application itself. The `mesh
 
 ## Tools Catalogs
 
-Services that expose a mesh command surface should keep structured `mesh-api`
-blocks in their human-readable `API.md`. Generated `resources/tools.json`
-catalogs are used by
-`mesh.tools`, optional protocol adapters, ssh-mesh web/admin pages, and the
-`mesh` CLI:
+Services define their wire contracts in `.proto` files (for example
+`proto/mesh.proto` and `proto/trace.proto`), which `fval-gen` compiles to
+`schema.fval` for packaging, discovery, and MCP extraction:
 
 Mesh-init service definitions are node-local client connection policy. Their
-`[Mesh]` section selects address, transport, encoding, and a local static tools
-catalog; `mesh FQDN help` reads that catalog without contacting the service.
-`ExecStart` is the local-exec connection mechanism. Existing process, socket,
-network, environment, and resource fields remain in place for now; a future
-`[Workload]` section is reserved for making provider runtime policy explicit.
+`[Mesh]` section selects address, transport, encoding, and an optional local
+static catalog; `mesh FQDN help` reads the schema without contacting the
+service. `ExecStart` is the local-exec connection mechanism. Existing process,
+socket, network, environment, and resource fields remain in place for now; a
+future `[Workload]` section is reserved for making provider runtime policy
+explicit.
 
 ```sh
 mesh example tools
 mesh example tool status
 ```
 
-`API.md` remains the source of truth and may mark methods public or private;
-the standalone `fval-gen` emits the public catalog, JSON Schema, and
-no-std numeric IDs. A documented Rust serde struct can generate a reviewed
-API.md block as an authoring convenience, but no generator/reflection
-dependency reaches services or firmware.
+`.proto` files are the source of truth and may mark methods public, private, or
+MCP-exposed (`option (fval.method_options) = "{\"mcp\":true}";`). `fval-gen`
+emits `schema.fval`, JSON Schema, `API.md`, Rust types, and no-std numeric IDs.
+No generator/reflection dependency reaches services or firmware.
 
-The core catalog is checked in at `resources/tools.json`, with matching
-`resources/schema.json` and `src/generated_api_ids.rs`. The `mesh-cli` build
-gate runs `fval-gen --check` against all three artifacts.
-During local development,
-`MESH_RES_DIR` can point at a crate's `resources/` directory for service-owned
-runtime resources. Client-side schema resolution uses a unified cache layout:
-`MESH_SCHEMA_DIR` (colon-separated override) or `$HOME/var/schemas` followed by
+Generated `resources/tools.json` files are no longer checked in or packaged
+(`mesh.tools` is retired). The checked-in inspection schema is at
+`resources/schema.json` alongside `src/generated_api_ids.rs`. Optional local
+`tools.json` files placed in a resource directory may still be consumed by
+`mesh-mcp` or `ServiceRegistry` as a fallback or higher-priority overlay.
+During local development, `MESH_RES_DIR` can point at a crate's `resources/`
+directory for service-owned runtime resources. Client-side schema resolution
+uses a unified cache layout: `MESH_SCHEMA_DIR` (colon-separated override) or
+`$HOME/var/schemas` followed by
 `/var/schemas`. Inside each root, schemas live under `<component>/<version>/`
 with canonical `api.cbor` plus optional `tools.json`, `API.md`, and `schema.json`;
 `config.toml` at the cache root configures on-demand sources for `mesh-schema get`.

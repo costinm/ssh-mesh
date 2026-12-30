@@ -96,6 +96,8 @@ pub struct ClientHandler {
     listeners: Arc<Mutex<Vec<Arc<dyn SshClientListener>>>>,
     /// Trusted transports such as vsock/UDS skip server key checks.
     trust_server_key: bool,
+    /// Canonical OpenSSH public key verified during handshake (None for trusted transports).
+    verified_server_key: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -125,6 +127,8 @@ impl client::Handler for ClientHandler {
                                 "Server certificate validated successfully for host {}",
                                 self.host
                             );
+                            *self.verified_server_key.lock().unwrap() =
+                                server_public_key.public_key().to_openssh().ok();
                             return Ok(true);
                         } else {
                             error!("Server certificate validation failed: {}", res.comment);
@@ -156,6 +160,7 @@ impl client::Handler for ClientHandler {
                     .to_openssh()
                     .context("Failed to serialize expected key")?;
                 if expected_str == actual_str {
+                    *self.verified_server_key.lock().unwrap() = Some(actual_str);
                     return Ok(true);
                 }
             }
@@ -174,7 +179,7 @@ impl client::Handler for ClientHandler {
                     host: self.host.clone(),
                     addr: Some(self.host.clone()),
                     port: self.port,
-                    public_key: actual_str,
+                    public_key: actual_str.clone(),
                     source: Some("tofu".to_string()),
                     discovered_at: Some(
                         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -203,6 +208,7 @@ impl client::Handler for ClientHandler {
                     "TOFU: Trusting server key on first use (no discovery_dir configured, not persisted)"
                 );
             }
+            *self.verified_server_key.lock().unwrap() = Some(actual_str);
             Ok(true)
         }
     }
@@ -268,13 +274,7 @@ impl client::Handler for ClientHandler {
 
         // Find the matching forward configuration (Default behavior)
         let forwards = self.forwards.lock().await;
-        // In most SSH server implementations, 'connected_port' is the port on the server
-        // that the client asked to listen on.
-        let forward_info = forwards.iter().find(|f| {
-            f.forward_type == "remote" && f.remote_port == connected_port as u16
-            // We could also check f.remote_host (bind address), but often that's "0.0.0.0" or "localhost"
-            // and connected_address be different. Port matching is usually sufficient per-connection.
-        });
+        let forward_info = match_remote_forward(&forwards, connected_address, connected_port as u16);
 
         if let Some(info) = forward_info {
             let target_host = info.local_host.clone();
@@ -328,12 +328,59 @@ struct SshClientConnection {
     host: String,
     port: u16,
     user: String,
+    verified_server_key: Arc<std::sync::Mutex<Option<String>>>,
     session: Arc<Mutex<client::Handle<ClientHandler>>>,
     forwards: Arc<Mutex<Vec<ForwardInfo>>>,
     /// Abort handles for local forward listener tasks.
     _forward_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Mux server for this connection (if mux_dir is configured).
     mux_server: Option<Arc<crate::mux::MuxServer>>,
+}
+
+fn normalize_bind_addr(addr: &str) -> String {
+    let trimmed = addr.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.to_ascii_lowercase()
+}
+
+fn is_wildcard_bind(addr: &str) -> bool {
+    matches!(addr, "" | "0.0.0.0" | "::" | "*")
+}
+
+fn is_loopback_bind(addr: &str) -> bool {
+    matches!(addr, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn match_remote_forward<'a>(
+    forwards: &'a [ForwardInfo],
+    connected_address: &str,
+    connected_port: u16,
+) -> Option<&'a ForwardInfo> {
+    let connected = normalize_bind_addr(connected_address);
+    let port_matches = |f: &&ForwardInfo| f.forward_type == "remote" && f.remote_port == connected_port;
+    forwards
+        .iter()
+        .filter(port_matches)
+        .find(|f| normalize_bind_addr(&f.remote_host) == connected)
+        .or_else(|| {
+            forwards
+                .iter()
+                .filter(port_matches)
+                .find(|f| is_wildcard_bind(&normalize_bind_addr(&f.remote_host)))
+        })
+        .or_else(|| {
+            if is_loopback_bind(&connected) {
+                forwards
+                    .iter()
+                    .filter(port_matches)
+                    .find(|f| normalize_bind_addr(&f.remote_host) == "localhost")
+            } else {
+                None
+            }
+        })
 }
 
 impl SshClientConnection {
@@ -591,6 +638,7 @@ impl SshClientManager {
         *next_id_lock += 1;
         drop(next_id_lock);
 
+        let verified_server_key = Arc::new(std::sync::Mutex::new(None));
         let handler = ClientHandler {
             discovery_file,
             expected_keys,
@@ -601,6 +649,7 @@ impl SshClientManager {
             conn_id: id,
             listeners: self.listeners.clone(),
             trust_server_key: false,
+            verified_server_key: verified_server_key.clone(),
         };
 
         let config = Arc::new(client::Config {
@@ -646,6 +695,7 @@ impl SshClientManager {
             host: connect_host.clone(),
             port: connect_port,
             user: connect_user.clone(),
+            verified_server_key,
             session,
             forwards,
             _forward_tasks: Vec::new(),
@@ -695,23 +745,109 @@ impl SshClientManager {
         }
     }
 
-    /// Add a local port forward.
-    ///
-    /// Listens on `local_port` locally; each connection is forwarded through
-    /// the SSH tunnel to `remote_host:remote_port`.
-    pub async fn add_local_forward(
+    /// Resolve an existing live connection by `id`, or reuse/open one for
+    /// `target_host` (honoring SSH config defaults when `target_port == 0` or
+    /// `user` is empty).
+    pub async fn resolve_or_connect(
+        &self,
+        id: Option<u64>,
+        target_host: Option<&str>,
+        target_port: u16,
+        user: &str,
+        server_key: &str,
+    ) -> Result<u64> {
+        let expected_server_key = if !server_key.trim().is_empty() {
+            Some(
+                RusshPublicKey::from_openssh(server_key.trim())
+                    .context("Failed to parse supplied server key")?
+                    .to_openssh()
+                    .context("Failed to serialize expected server key")?,
+            )
+        } else {
+            None
+        };
+        if let Some(id) = id.filter(|v| *v != 0) {
+            let conns = self.connections.lock().await;
+            let conn = conns
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("Connection {} not found", id))?;
+            if let Some(ref expected) = expected_server_key {
+                let actual = conn.verified_server_key.lock().unwrap();
+                anyhow::ensure!(
+                    actual.as_deref() == Some(expected.as_str()),
+                    "Connection {} server key mismatch",
+                    id
+                );
+            }
+            return Ok(id);
+        }
+        let host = target_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("requires connection `id` or `target_host`")?;
+        let (resolved_host, resolved_port, resolved_user) =
+            if let Some((cfg_host, cfg_port, cfg_user)) = self.lookup_ssh_config(host) {
+                let p = if target_port != 0 {
+                    target_port
+                } else {
+                    cfg_port
+                };
+                let u = if !user.is_empty() {
+                    user.to_string()
+                } else {
+                    cfg_user
+                };
+                (cfg_host, p, u)
+            } else {
+                let p = if target_port != 0 { target_port } else { 22 };
+                (host.to_string(), p, user.to_string())
+            };
+        let candidates: Vec<u64> = {
+            let conns = self.connections.lock().await;
+            conns
+                .values()
+                .filter_map(|c| {
+                    let host_ok = c.host == resolved_host && c.port == resolved_port;
+                    let user_ok = resolved_user.is_empty() || c.user == resolved_user;
+                    let key_ok = expected_server_key.is_none()
+                        || c.verified_server_key.lock().unwrap().as_deref()
+                            == expected_server_key.as_deref();
+                    (host_ok && user_ok && key_ok).then_some(c.id)
+                })
+                .collect()
+        };
+        for existing_id in candidates {
+            if self.is_alive(existing_id).await {
+                return Ok(existing_id);
+            }
+            let _ = self.disconnect(existing_id).await;
+        }
+        self.connect(host, resolved_port, &resolved_user, server_key)
+            .await
+    }
+
+    /// Add a local port forward bound to `bind_address` (defaults to `"127.0.0.1"`
+    /// when empty) and return the actual bound local port.
+    pub async fn add_local_forward_with_bind(
         &self,
         id: u64,
+        bind_address: &str,
         local_port: u16,
         remote_host: &str,
         remote_port: u16,
-    ) -> Result<()> {
+    ) -> Result<u16> {
+        let bind_addr = if bind_address.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            bind_address.trim()
+        };
         let mut conns = self.connections.lock().await;
         let conn = conns
             .get_mut(&id)
             .ok_or_else(|| anyhow::anyhow!("Connection {} not found", id))?;
 
-        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", local_port)).await?;
+        let listener =
+            tokio::net::TcpListener::bind(format!("{}:{}", bind_addr, local_port)).await?;
         let actual_port = listener.local_addr()?.port();
 
         let session = conn.session.clone();
@@ -746,29 +882,49 @@ impl SshClientManager {
             local_port: actual_port,
             remote_host: remote_host.to_string(),
             remote_port,
-            local_host: "127.0.0.1".to_string(),
+            local_host: bind_addr.to_string(),
             forward_type: "local".to_string(),
         });
         conn._forward_tasks.push(task);
 
         info!(
-            "Local forward: 127.0.0.1:{} -> {}:{} (conn={})",
-            actual_port, remote_host, remote_port, id
+            "Local forward: {}:{} -> {}:{} (conn={})",
+            bind_addr, actual_port, remote_host, remote_port, id
         );
-        Ok(())
+        Ok(actual_port)
     }
 
-    /// Add a remote port forward.
+    /// Add a local port forward.
     ///
-    /// Asks the SSH server to listen on `remote_port` and forward
-    /// connections back through the tunnel.
-    pub async fn add_remote_forward(
+    /// Listens on `127.0.0.1:local_port` locally; each connection is forwarded
+    /// through the SSH tunnel to `remote_host:remote_port`.
+    pub async fn add_local_forward(
         &self,
         id: u64,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<()> {
+        self.add_local_forward_with_bind(id, "127.0.0.1", local_port, remote_host, remote_port)
+            .await
+            .map(|_| ())
+    }
+
+    /// Add a remote port forward bound on the server to `bind_address`
+    /// (defaults to `"127.0.0.1"` when empty).
+    pub async fn add_remote_forward_with_bind(
+        &self,
+        id: u64,
+        bind_address: &str,
         remote_port: u16,
         local_host: &str,
         local_port: u16,
     ) -> Result<u32> {
+        let bind_addr = if bind_address.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            bind_address.trim()
+        };
         let mut conns = self.connections.lock().await;
         let conn = conns
             .get_mut(&id)
@@ -777,7 +933,7 @@ impl SshClientManager {
         let actual_port = {
             let session = conn.session.lock().await;
             let port = session
-                .tcpip_forward("127.0.0.1", remote_port as u32)
+                .tcpip_forward(bind_addr, remote_port as u32)
                 .await
                 .context("tcpip_forward failed")?;
             if port == 0 && remote_port != 0 {
@@ -790,20 +946,161 @@ impl SshClientManager {
         let mut forwards = conn.forwards.lock().await;
         forwards.push(ForwardInfo {
             local_port,
-            remote_host: local_host.to_string(),
+            remote_host: bind_addr.to_string(),
             remote_port: actual_port as u16,
             local_host: local_host.to_string(),
             forward_type: "remote".to_string(),
         });
 
         info!(
-            "Remote forward: server:{} -> {}:{} (conn={})",
-            actual_port, local_host, local_port, id
+            "Remote forward: {}:{} -> {}:{} (conn={})",
+            bind_addr, actual_port, local_host, local_port, id
         );
         Ok(actual_port)
     }
 
-    /// Execute a command on the remote server, returning (stdout, stderr, exit_code).
+    /// Add a remote port forward.
+    ///
+    /// Asks the SSH server to listen on `127.0.0.1:remote_port` and forward
+    /// connections back through the tunnel.
+    pub async fn add_remote_forward(
+        &self,
+        id: u64,
+        remote_port: u16,
+        local_host: &str,
+        local_port: u16,
+    ) -> Result<u32> {
+        self.add_remote_forward_with_bind(id, "127.0.0.1", remote_port, local_host, local_port)
+            .await
+    }
+
+    /// Open a remote SSH session channel matching ControlMaster mux semantics
+    /// (optional PTY, subsystem, command exec, or interactive shell).
+    pub async fn open_session_channel(
+        &self,
+        id: u64,
+        spec: &ExecSessionSpec<'_>,
+    ) -> Result<russh::Channel<client::Msg>> {
+        let channel = {
+            let conns = self.connections.lock().await;
+            let conn = conns
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("Connection {} not found", id))?;
+            let session = conn.session.lock().await;
+            session.channel_open_session().await?
+        };
+        if spec.pty {
+            let term = if spec.term.is_empty() {
+                "xterm"
+            } else {
+                spec.term
+            };
+            let cols = if spec.col_width == 0 {
+                80
+            } else {
+                spec.col_width
+            };
+            let rows = if spec.row_height == 0 {
+                24
+            } else {
+                spec.row_height
+            };
+            channel
+                .request_pty(false, term, cols, rows, 0, 0, &[])
+                .await?;
+        }
+        if !spec.command.is_empty() {
+            if spec.subsystem {
+                channel.request_subsystem(true, spec.command).await?;
+            } else {
+                channel.exec(true, spec.command).await?;
+            }
+        } else {
+            channel.request_shell(true).await?;
+        }
+        Ok(channel)
+    }
+
+    /// Run a remote SSH session bridged to 1 shared stdio/PTY FD or 3 separate
+    /// `(stdin, stdout, stderr)` FDs received via `SCM_RIGHTS` (ControlMaster
+    /// mux equivalent). Returns the remote exit code.
+    pub async fn run_session_with_fds(
+        &self,
+        id: u64,
+        spec: &ExecSessionSpec<'_>,
+        mut fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<u32> {
+        let (stdin_fd, stdout_fd, stderr_fd) = match fds.len() {
+            1 => {
+                let io_fd = fds.pop().unwrap();
+                let stdout_dup = io_fd.try_clone().context("clone shared stdio fd")?;
+                let stderr_dup = io_fd.try_clone().context("clone shared stdio fd for stderr")?;
+                (io_fd, stdout_dup, stderr_dup)
+            }
+            3 => {
+                let stderr_fd = fds.pop().unwrap();
+                let stdout_fd = fds.pop().unwrap();
+                let stdin_fd = fds.pop().unwrap();
+                (stdin_fd, stdout_fd, stderr_fd)
+            }
+            other => anyhow::bail!("sshc_exec expects 1 or 3 SCM_RIGHTS FDs, got {other}"),
+        };
+
+        let mut channel = self.open_session_channel(id, spec).await?;
+        let mut stdin = SessionFd::from_owned(stdin_fd)?;
+        let mut stdout = SessionFd::from_owned(stdout_fd)?;
+        let mut stderr = SessionFd::from_owned(stderr_fd)?;
+
+        let mut buf = [0u8; 32768];
+        let mut stdin_closed = false;
+        let mut exit_code: u32 = 0;
+
+        loop {
+            tokio::select! {
+                r = stdin.read_chunk(&mut buf), if !stdin_closed => {
+                    match r {
+                        Ok(0) => {
+                            stdin_closed = true;
+                            let _ = channel.eof().await;
+                        }
+                        Ok(n) => {
+                            if channel.data(&buf[..n]).await.is_err() {
+                                stdin_closed = true;
+                            }
+                        }
+                        Err(_) => {
+                            stdin_closed = true;
+                            let _ = channel.eof().await;
+                        }
+                    }
+                }
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { ref data }) => {
+                            let _ = stdout.write_all(data).await;
+                        }
+                        Some(ChannelMsg::ExtendedData { ref data, ext }) if ext == 1 => {
+                            let _ = stderr.write_all(data).await;
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = exit_status;
+                        }
+                        Some(ChannelMsg::Eof) => {}
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = channel.close().await;
+        Ok(exit_code)
+    }
+
+    /// Execute a command on the remote server, returning `(stdout, stderr, exit_code)`.
+    ///
+    /// Deprecated: buffers unbounded `stdout`/`stderr` in memory. Prefer
+    /// [`Self::run_session_with_fds`] (1 or 3 `SCM_RIGHTS` FDs) or
+    /// [`Self::open_session_channel`] (streaming) for new callers.
     pub async fn exec(&self, id: u64, command: &str) -> Result<ExecResult> {
         let conns = self.connections.lock().await;
         let conn = conns
@@ -1093,6 +1390,7 @@ impl SshClientManager {
         *next_id_lock += 1;
         drop(next_id_lock);
 
+        let verified_server_key = Arc::new(std::sync::Mutex::new(None));
         let mut handler = ClientHandler {
             discovery_file,
             expected_keys,
@@ -1103,6 +1401,7 @@ impl SshClientManager {
             conn_id: id,
             listeners: self.listeners.clone(),
             trust_server_key: false,
+            verified_server_key: verified_server_key.clone(),
         };
 
         let transport = cfg.transport.to_ascii_lowercase();
@@ -1216,6 +1515,7 @@ impl SshClientManager {
             host: connect_host.clone(),
             port: connect_port,
             user: connect_user.clone(),
+            verified_server_key,
             session,
             forwards,
             _forward_tasks: Vec::new(),
@@ -1231,7 +1531,7 @@ impl SshClientManager {
         // Set up local forwards
         for lf in &cfg.local_forward {
             if let Err(e) = self
-                .add_local_forward(id, lf.port, &lf.host, lf.host_port)
+                .add_local_forward_with_bind(id, &lf.bind_address, lf.port, &lf.host, lf.host_port)
                 .await
             {
                 error!(
@@ -1244,7 +1544,7 @@ impl SshClientManager {
         // Set up remote forwards
         for rf in &cfg.remote_forward {
             if let Err(e) = self
-                .add_remote_forward(id, rf.port, &rf.host, rf.host_port)
+                .add_remote_forward_with_bind(id, &rf.bind_address, rf.port, &rf.host, rf.host_port)
                 .await
             {
                 error!(
@@ -1457,7 +1757,100 @@ pub struct NodeConfig {
 // REST API Handlers
 // ---------------------------------------------------------------------------
 
-/// Build the SSH client REST API router.
+/// Parameters for opening a ControlMaster-equivalent SSH session channel.
+#[derive(Clone, Debug)]
+pub struct ExecSessionSpec<'a> {
+    /// Command to execute, or subsystem name when `subsystem` is true; empty opens a shell.
+    pub command: &'a str,
+    pub pty: bool,
+    pub subsystem: bool,
+    pub term: &'a str,
+    pub col_width: u32,
+    pub row_height: u32,
+}
+
+enum SessionFd {
+    Async(tokio::io::unix::AsyncFd<std::fs::File>),
+    Regular(std::fs::File),
+}
+
+impl SessionFd {
+    fn from_owned(fd: std::os::fd::OwnedFd) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let raw = fd.as_raw_fd();
+        let is_regular = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::fstat(raw, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        };
+        let file = std::fs::File::from(fd);
+        if is_regular {
+            return Ok(Self::Regular(file));
+        }
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+                let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        // SAFETY: `AsyncFd` takes exclusive ownership of `file` and deregisters it before closing.
+        match unsafe { tokio::io::unix::AsyncFd::register(file) } {
+            Ok(afd) => Ok(Self::Async(afd)),
+            Err(e) => Err(e).context("register fd with async reactor"),
+        }
+    }
+
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Read;
+        match self {
+            Self::Regular(file) => loop {
+                match file.read(buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            },
+            Self::Async(afd) => loop {
+                let mut guard = afd.readable().await?;
+                match guard.try_io(|inner| inner.get_ref().read(buf)) {
+                    Ok(Ok(n)) => return Ok(n),
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_would_block) => continue,
+                }
+            },
+        }
+    }
+
+    async fn write_all(&mut self, mut data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        match self {
+            Self::Regular(file) => file.write_all(data),
+            Self::Async(afd) => {
+                while !data.is_empty() {
+                    let mut guard = afd.writable().await?;
+                    match guard.try_io(|inner| inner.get_ref().write(data)) {
+                        Ok(Ok(0)) => {
+                            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                        }
+                        Ok(Ok(n)) => data = &data[n..],
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_would_block) => continue,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Build the deprecated manual SSH client REST API router.
+///
+/// All manual `sshc` REST endpoints (including buffered `/connections/:id/exec`)
+/// are deprecated in favor of auto-translated JSON-to-FVal calls against
+/// `proto/ssh-mesh.proto` (`sshc_connect`, `sshc_exec`, `sshc_forward`).
+#[deprecated(
+    note = "Manual sshc REST API is deprecated; migrate to auto-translated FVal RPCs in proto/ssh-mesh.proto"
+)]
 pub fn sshc_routes(manager: Arc<SshClientManager>) -> Router {
     Router::new()
         .route("/connect", post(handle_connect))
@@ -1583,6 +1976,9 @@ async fn handle_add_remote_forward(
 
 /// Execute a command on a remote SSH connection.
 ///
+/// Deprecated: buffers unbounded `stdout`/`stderr` in memory. Migrate to the
+/// `sshc_exec` FVal RPC (3-FD, 1-FD, or stream mode) in `proto/ssh-mesh.proto`.
+///
 /// * `id` — Connection ID.
 /// * `req` — Command to execute.
 async fn sshc_handle_exec(
@@ -1591,11 +1987,90 @@ async fn sshc_handle_exec(
     Json(req): Json<ExecRequest>,
 ) -> impl IntoResponse {
     match manager.exec(id, &req.command).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(result) => (
+            StatusCode::OK,
+            [(axum::http::header::HeaderName::from_static("deprecation"), "true")],
+            Json(result),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [(axum::http::header::HeaderName::from_static("deprecation"), "true")],
             Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(bind: &str, remote_port: u16, local_host: &str, local_port: u16) -> ForwardInfo {
+        ForwardInfo {
+            local_port,
+            remote_host: bind.to_string(),
+            remote_port,
+            local_host: local_host.to_string(),
+            forward_type: "remote".to_string(),
+        }
+    }
+
+    #[test]
+    fn match_remote_forward_distinguishes_binds_on_same_port() {
+        let forwards = vec![
+            remote("127.0.0.1", 8080, "127.0.0.1", 9001),
+            remote("127.0.0.2", 8080, "127.0.0.1", 9002),
+        ];
+        assert_eq!(
+            match_remote_forward(&forwards, "127.0.0.1", 8080).map(|f| f.local_port),
+            Some(9001)
+        );
+        assert_eq!(
+            match_remote_forward(&forwards, "127.0.0.2", 8080).map(|f| f.local_port),
+            Some(9002)
+        );
+        assert!(match_remote_forward(&forwards, "127.0.0.3", 8080).is_none());
+    }
+
+    #[test]
+    fn match_remote_forward_prefers_exact_over_wildcard_and_supports_localhost_alias() {
+        let wildcard_and_exact = vec![
+            remote("0.0.0.0", 8080, "127.0.0.1", 9000),
+            remote("127.0.0.1", 8080, "127.0.0.1", 9001),
+            remote("::", 8081, "127.0.0.1", 9002),
+            remote("", 8082, "127.0.0.1", 9003),
+        ];
+        assert_eq!(
+            match_remote_forward(&wildcard_and_exact, "127.0.0.1", 8080).map(|f| f.local_port),
+            Some(9001)
+        );
+        assert_eq!(
+            match_remote_forward(&wildcard_and_exact, "10.0.0.5", 8080).map(|f| f.local_port),
+            Some(9000)
+        );
+        assert_eq!(
+            match_remote_forward(&wildcard_and_exact, "[::1]", 8081).map(|f| f.local_port),
+            Some(9002)
+        );
+        assert_eq!(
+            match_remote_forward(&wildcard_and_exact, "127.0.0.1", 8082).map(|f| f.local_port),
+            Some(9003)
+        );
+
+        let localhost_only = vec![remote("localhost", 9090, "127.0.0.1", 7000)];
+        assert_eq!(
+            match_remote_forward(&localhost_only, "127.0.0.1", 9090).map(|f| f.local_port),
+            Some(7000)
+        );
+        assert_eq!(
+            match_remote_forward(&localhost_only, "::1", 9090).map(|f| f.local_port),
+            Some(7000)
+        );
+        assert_eq!(
+            match_remote_forward(&localhost_only, "LOCALHOST", 9090).map(|f| f.local_port),
+            Some(7000)
+        );
+        assert!(match_remote_forward(&localhost_only, "10.0.0.5", 9090).is_none());
     }
 }

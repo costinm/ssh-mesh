@@ -10,7 +10,7 @@ use anyhow::Result;
 use tokio::sync::Mutex;
 use tracing::{error, warn};
 
-use super::config::{JobConfig, NetworkType, WorkItem, WorkResult};
+use super::config::{JobConfig, NetworkType, PersistedJob, WorkItem, WorkResult};
 use super::event::{SystemEvent, SystemState};
 use super::executor::JobExecutor;
 
@@ -49,6 +49,7 @@ impl JobEntry {
     pub fn new(config: JobConfig) -> Self {
         let now = JobScheduler::now_secs();
         let delay = config
+            .spec
             .schedule
             .as_ref()
             .and_then(|s| s.minimum_latency_secs);
@@ -105,37 +106,49 @@ impl JobScheduler {
     }
 
     pub async fn schedule(&self, config: JobConfig) -> Result<()> {
-        let name = config.name.clone();
-        crate::config::validate_service_name(&name)
+        let key = config.key.clone();
+        crate::config::validate_service_name(&key)
             .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
+        if !config.spec.name.is_empty() {
+            crate::config::validate_service_name(&config.spec.name)
+                .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
+        }
         let mut jobs = self.jobs.lock().await;
-        if let Some(owner) = &config.job_owner {
-            anyhow::ensure!(!jobs.contains_key(&name), "job already scheduled");
+        let mut declarative = self.declarative_keys.lock().await;
+        if let Some(owner) = &config.owner {
+            anyhow::ensure!(!jobs.contains_key(&key), "job already scheduled");
             anyhow::ensure!(
                 jobs.len() < 1024
                     && jobs
                         .values()
-                        .filter(|e| e
-                            .config
-                            .job_owner
-                            .as_ref()
-                            .is_some_and(|o| o.uid == owner.uid))
+                        .filter(|e| e.config.owner.as_ref().is_some_and(|o| o.uid == owner.uid))
                         .count()
                         < 64,
                 "job limit reached"
             );
         }
-        if config.persisted {
+        if config.persist {
+            let owner = config
+                .owner
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("persisted job requires supervisor owner"))?;
             let mut dir = tokio::fs::DirBuilder::new();
             dir.recursive(true);
             #[cfg(unix)]
             dir.mode(0o700);
             dir.create(&self.jobs_dir).await?;
             self.check_directory()?;
-            config.save(&self.jobs_dir).await?;
+            let mut spec = config.spec.clone();
+            if spec.name.is_empty() {
+                spec.name = key.clone();
+            }
+            PersistedJob { owner, spec }
+                .save(&self.jobs_dir, &key)
+                .await?;
         }
 
-        jobs.insert(name, JobEntry::new(config));
+        declarative.remove(&key);
+        jobs.insert(key, JobEntry::new(config));
         Ok(())
     }
 
@@ -153,21 +166,22 @@ impl JobScheduler {
         let mut updated = 0;
         let mut removed = 0;
 
-        for config in configs {
-            let name = config.name.clone();
-            if let Err(e) = crate::config::validate_service_name(&name) {
-                warn!(job = %name, error = %e, "ignoring invalid declarative job name");
+        for mut config in configs {
+            config.persist = false;
+            let key = config.key.clone();
+            if let Err(e) = crate::config::validate_service_name(&key) {
+                warn!(job = %key, error = %e, "ignoring invalid declarative job name");
                 continue;
             }
-            if jobs.contains_key(&name) && !declarative.contains(&name) {
+            if jobs.contains_key(&key) && !declarative.contains(&key) {
                 warn!(
-                    job = %name,
+                    job = %key,
                     "declarative job collides with runtime job; keeping runtime job"
                 );
                 continue;
             }
-            next_keys.insert(name.clone());
-            if let Some(existing) = jobs.get_mut(&name) {
+            next_keys.insert(key.clone());
+            if let Some(existing) = jobs.get_mut(&key) {
                 if existing.config != config {
                     if existing.state == JobState::Running {
                         existing.config = config;
@@ -180,7 +194,7 @@ impl JobScheduler {
                     updated += 1;
                 }
             } else {
-                jobs.insert(name, JobEntry::new(config));
+                jobs.insert(key, JobEntry::new(config));
                 added += 1;
             }
         }
@@ -203,20 +217,45 @@ impl JobScheduler {
         (added, updated, removed)
     }
 
-    pub async fn enqueue(&self, job_name: &str, mut work: WorkItem) -> Result<()> {
-        crate::config::validate_service_name(job_name)
+    pub async fn enqueue(&self, job_key: &str, mut work: WorkItem) -> Result<()> {
+        crate::config::validate_service_name(job_key)
             .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
         let mut jobs = self.jobs.lock().await;
-        if let Some(entry) = jobs.get_mut(job_name) {
+        if let Some(entry) = jobs.get_mut(job_key) {
+            anyhow::ensure!(
+                entry.state != JobState::Failed,
+                "cannot enqueue work for failed job"
+            );
             crate::config::validate_service_name(&work.id).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 entry.work_items.len() < 64 && !entry.work_items.iter().any(|w| w.id == work.id),
                 "duplicate work ID or full queue"
             );
             work.enqueued_at = chrono::Utc::now().to_rfc3339();
+            work.delivery_count = 0;
 
-            if entry.config.persisted {
-                let job_dir = self.jobs_dir.join(job_name);
+            if entry.config.persist {
+                if entry.state == JobState::Completed {
+                    let owner = entry
+                        .config
+                        .owner
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("persisted job requires supervisor owner"))?;
+                    let mut dir = tokio::fs::DirBuilder::new();
+                    dir.recursive(true);
+                    #[cfg(unix)]
+                    dir.mode(0o700);
+                    dir.create(&self.jobs_dir).await?;
+                    self.check_directory()?;
+                    let mut spec = entry.config.spec.clone();
+                    if spec.name.is_empty() {
+                        spec.name = job_key.to_owned();
+                    }
+                    PersistedJob { owner, spec }
+                        .save(&self.jobs_dir, job_key)
+                        .await?;
+                }
+                let job_dir = self.jobs_dir.join(job_key);
                 work.save(&job_dir).await?;
             }
 
@@ -227,23 +266,40 @@ impl JobScheduler {
             }
             Ok(())
         } else {
-            anyhow::bail!("Job {} not found", job_name)
+            anyhow::bail!("Job {} not found", job_key)
         }
     }
 
-    pub async fn cancel(&self, job_name: &str) -> Result<bool> {
-        crate::config::validate_service_name(job_name)
-            .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
-        let mut jobs = self.jobs.lock().await;
-        if jobs.get(job_name).is_some_and(|j| j.config.persisted) {
-            let file_path = self.jobs_dir.join(format!("{}.toml", job_name));
-            tokio::fs::remove_file(&file_path).await?;
-            let dir = self.jobs_dir.join(job_name).join("work");
-            if dir.exists() {
-                tokio::fs::remove_dir_all(dir).await?;
+    async fn cleanup_persisted_job(&self, key: &str, remove_work: bool) -> Result<()> {
+        let file_path = self.jobs_dir.join(format!("{key}.toml"));
+        match tokio::fs::remove_file(&file_path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let job_dir = self.jobs_dir.join(key);
+        if remove_work {
+            let work_dir = job_dir.join("work");
+            match tokio::fs::remove_dir_all(&work_dir).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        Ok(jobs.remove(job_name).is_some())
+        let _ = tokio::fs::remove_dir(&job_dir).await;
+        Ok(())
+    }
+
+    pub async fn cancel(&self, job_key: &str) -> Result<bool> {
+        crate::config::validate_service_name(job_key)
+            .map_err(|e| anyhow::anyhow!("invalid job name: {e}"))?;
+        let mut jobs = self.jobs.lock().await;
+        let mut declarative = self.declarative_keys.lock().await;
+        if jobs.get(job_key).is_some_and(|j| j.config.persist) {
+            self.cleanup_persisted_job(job_key, true).await?;
+        }
+        declarative.remove(job_key);
+        Ok(jobs.remove(job_key).is_some())
     }
 
     pub async fn cancel_all(&self) -> Result<()> {
@@ -257,7 +313,9 @@ impl JobScheduler {
             anyhow::bail!("refusing to remove_dir_all on filesystem root");
         }
         let mut jobs = self.jobs.lock().await;
+        let mut declarative = self.declarative_keys.lock().await;
         jobs.clear();
+        declarative.clear();
         let _ = tokio::fs::remove_dir_all(&canonical).await;
         Ok(())
     }
@@ -288,31 +346,31 @@ impl JobScheduler {
 
         while let Some(file) = entries.next_entry().await? {
             let path = file.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("toml") {
-                if let Ok(config) = JobConfig::load(&path).await {
-                    let name = config.name.clone();
-                    if self.executor.is_none()
-                        && !config
-                            .job_owner
-                            .as_ref()
-                            .is_some_and(|o| name.starts_with(&format!("{}-", o.uid)))
-                    {
-                        warn!(%name, "ignoring job without matching owner");
-                        continue;
-                    }
-
-                    if !jobs_guard.contains_key(&name) {
-                        let mut entry = JobEntry::new(config);
-                        let job_dir = self.jobs_dir.join(&name);
-
-                        if let Ok(work_items) = WorkItem::load_all(&job_dir).await {
-                            entry.work_items = work_items;
-                        }
-
-                        jobs_guard.insert(name, entry);
-                    }
-                }
+            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
             }
+            let (key, persisted) = match PersistedJob::load(&path).await {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "ignoring invalid persisted job");
+                    continue;
+                }
+            };
+            if jobs_guard.contains_key(&key) {
+                continue;
+            }
+            let config = JobConfig {
+                key: key.clone(),
+                spec: persisted.spec,
+                owner: Some(persisted.owner),
+                persist: true,
+            };
+            let mut entry = JobEntry::new(config);
+            let job_dir = self.jobs_dir.join(&key);
+            if let Ok(work_items) = WorkItem::load_all(&job_dir).await {
+                entry.work_items = work_items;
+            }
+            jobs_guard.insert(key, entry);
         }
 
         Ok(())
@@ -325,11 +383,11 @@ impl JobScheduler {
             .ok_or_else(|| anyhow::anyhow!("managed scheduler requires claim"))?;
         let mut started = Vec::new();
         for (config, run) in self.claim(event).await {
-            started.push(config.name.clone());
+            started.push(config.key.clone());
             let executor = executor.clone();
             tokio::spawn(async move {
                 if let Err(e) = executor.execute(&config, &run.work).await {
-                    error!(job=%config.name, %e, "job_execution_failed");
+                    error!(job=%config.key, %e, "job_execution_failed");
                 }
             });
         }
@@ -341,17 +399,13 @@ impl JobScheduler {
             .lock()
             .await
             .values()
-            .filter(|e| {
-                e.config
-                    .job_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.uid == uid)
-            })
+            .filter(|e| e.config.owner.as_ref().is_some_and(|owner| owner.uid == uid))
             .map(|e| {
                 serde_json::json!({
-                    "name": e.config.name.split_once('-').map(|(_,name)|name),
+                    "name": e.config.spec.name,
                     "state": format!("{:?}", e.state).to_lowercase(),
-                    "work_count": e.work_items.len(), "failures": e.failure_count,
+                    "work_count": e.work_items.len(),
+                    "failures": e.failure_count,
                     "next_eligible": e.next_eligible,
                 })
             })
@@ -367,6 +421,7 @@ impl JobScheduler {
             .filter_map(|e| {
                 let when = e.next_eligible.or_else(|| {
                     e.config
+                        .spec
                         .schedule
                         .as_ref()?
                         .override_deadline_secs
@@ -386,7 +441,7 @@ impl JobScheduler {
 
         // Sort by priority (lowest number first)
         let mut job_refs: Vec<(&String, &mut JobEntry)> = jobs.iter_mut().collect();
-        job_refs.sort_by_key(|(_, entry)| entry.config.priority);
+        job_refs.sort_by_key(|(_, entry)| entry.config.spec.priority);
 
         for (name, entry) in job_refs {
             if entry.state != JobState::Pending {
@@ -405,6 +460,7 @@ impl JobScheduler {
 
             let deadline_passed = entry
                 .config
+                .spec
                 .schedule
                 .as_ref()
                 .and_then(|s| s.override_deadline_secs)
@@ -414,6 +470,7 @@ impl JobScheduler {
             let transient_trigger_fired = match &event {
                 SystemEvent::CustomCondition { key, value: true } => entry
                     .config
+                    .spec
                     .constraints
                     .as_ref()
                     .map_or(false, |c| c.triggers.contains(key)),
@@ -495,12 +552,9 @@ impl JobScheduler {
 
             if reschedule {
                 entry.failure_count = entry.failure_count.saturating_add(1);
-                // B19: Honor `max_retries`. When the failure count exceeds the
-                // configured limit, give up on rescheduling and mark the job
-                // completed/failed so the periodic scheduler doesn't hammer it
-                // forever with an unbounded backoff.
                 let exceeded_max = entry
                     .config
+                    .spec
                     .backoff
                     .max_retries
                     .is_some_and(|max| entry.failure_count > max);
@@ -508,18 +562,17 @@ impl JobScheduler {
                     warn!(
                         "Job '{}' hit max_retries ({}), stopping",
                         name,
-                        entry.config.backoff.max_retries.unwrap()
+                        entry.config.spec.backoff.max_retries.unwrap()
                     );
                     entry.state = JobState::Failed;
+                    if entry.config.persist {
+                        self.cleanup_persisted_job(name, true).await?;
+                    }
                     return Ok(());
                 }
 
-                // B19: Cap the exponent for exponential backoff to avoid u64
-                // overflow in `2.pow()` (panics in debug for shift >= 64, wraps
-                // in release producing wild values). Cap to 30 shifts and
-                // apply a hard `max_secs` ceiling.
-                let initial = entry.config.backoff.initial_secs;
-                let backoff_secs = match entry.config.backoff.policy {
+                let initial = entry.config.spec.backoff.initial_secs.max(1);
+                let backoff_secs = match entry.config.spec.backoff.policy {
                     super::config::BackoffPolicy::Linear => {
                         initial.saturating_mul(entry.failure_count as u64)
                     }
@@ -529,12 +582,17 @@ impl JobScheduler {
                         initial.saturating_mul(multiplier)
                     }
                 };
-                let backoff_secs = backoff_secs.min(entry.config.backoff.max_secs).max(1);
+                let max_secs = if entry.config.spec.backoff.max_secs == 0 {
+                    24 * 60 * 60
+                } else {
+                    entry.config.spec.backoff.max_secs
+                };
+                let backoff_secs = backoff_secs.min(max_secs).max(1);
                 entry.next_eligible = Some(now.saturating_add(backoff_secs));
             } else {
                 entry.failure_count = 0;
 
-                if let Some(schedule) = &entry.config.schedule {
+                if let Some(schedule) = &entry.config.spec.schedule {
                     if let Some(periodic) = schedule.periodic_secs {
                         entry.state = JobState::Pending;
                         let flex = schedule.flex_secs.unwrap_or(0).min(periodic);
@@ -546,29 +604,42 @@ impl JobScheduler {
 
             // If we are completed (not rescheduled), mark work items as complete
             if !reschedule {
-                if entry.config.persisted {
+                if entry.config.persist {
                     let job_dir = self.jobs_dir.join(name);
                     for item in &entry.work_items[..entry.delivered] {
-                        if entry.config.save_result {
+                        if entry.config.spec.save_result {
                             item.complete(&job_dir, result.clone()).await?;
                         } else {
-                            tokio::fs::remove_file(
+                            match tokio::fs::remove_file(
                                 job_dir.join("work").join(format!("{}.toml", item.id)),
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e.into()),
+                            }
                         }
                     }
                 }
                 entry.work_items.drain(..entry.delivered);
                 entry.delivered = 0;
+                if entry.state == JobState::Completed && !entry.work_items.is_empty() {
+                    entry.state = JobState::Pending;
+                    entry.next_eligible = None;
+                }
                 if entry.state == JobState::Completed
                     && entry
                         .config
+                        .spec
                         .constraints
                         .as_ref()
                         .is_some_and(|c| !c.triggers.is_empty())
                 {
                     entry.state = JobState::Pending;
+                }
+                if entry.state == JobState::Completed && entry.config.persist {
+                    self.cleanup_persisted_job(name, true).await?;
                 }
             }
 
@@ -585,7 +656,7 @@ impl JobScheduler {
         state: &SystemState,
         transient_trigger_fired: bool,
     ) -> bool {
-        let Some(c) = &config.constraints else {
+        let Some(c) = &config.spec.constraints else {
             return true;
         };
 

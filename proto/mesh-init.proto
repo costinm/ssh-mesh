@@ -263,10 +263,98 @@ message MeshInitHandlerRequest {
   bool once = 11;
 }
 
-// Register a periodic or event-triggered job in the calling UID's queue.
-message MeshInitScheduleJobRequest {
-  // Required. Job specification object with name, schedule.periodic_secs or constraints.triggers, and either service or literal argv with optional compartment; accepts optional schedule, constraints, backoff, persisted, and save_result fields.
-  bytes config = 1 [(fval.type) = "object"];
+// Timing schedule for periodic, delayed, or deadline-bounded jobs.
+message ScheduleConfig {
+  // Periodic execution interval in seconds (> 0 for recurring timer jobs).
+  uint64 periodic_secs = 1;
+  // Optional flex window before period end in seconds (must be < periodic_secs).
+  uint64 flex_secs = 2;
+  // Optional minimum delay in seconds before the first eligible run.
+  uint64 minimum_latency_secs = 3;
+  // Optional maximum delay in seconds after which the job runs even if constraints are unmet (non-zero when periodic_secs is unset).
+  uint64 override_deadline_secs = 4;
+}
+
+// Runtime host and event constraints gating when a job may execute.
+message ConstraintConfig {
+  // Network requirement: "" or "none" (default), "any", "unmetered", "not_roaming", or "cellular".
+  string network_type = 1;
+  // Require external power / charging.
+  bool requires_charging = 2;
+  // Require the host to be idle.
+  bool requires_device_idle = 3;
+  // Require battery level not low.
+  bool requires_battery_not_low = 4;
+  // Require storage not low.
+  bool requires_storage_not_low = 5;
+  // Event names that trigger execution when delivered via mesh-init.event.
+  repeated string triggers = 6;
+  // Optional maximum trigger batching delay in seconds.
+  uint64 trigger_max_delay_secs = 7;
+  // Custom boolean condition flags that must all match current host state.
+  map<string, bool> custom = 8;
+}
+
+// Retry backoff policy applied after failed or rescheduled job runs.
+message BackoffConfig {
+  // Initial retry delay in seconds (defaults to 1 when omitted or 0).
+  uint64 initial_secs = 1;
+  // Retry backoff policy: "exponential" (default when omitted or empty) or "linear".
+  string policy = 2;
+  // Optional maximum retry attempts (0 or omitted means unlimited).
+  uint32 max_retries = 3;
+  // Maximum retry delay ceiling in seconds (defaults to 86400 when omitted or 0).
+  uint64 max_secs = 4;
+}
+
+// Canonical job activation specification shared by declarative
+// `<config_dir>/jobs/<name>.toml` files and `mesh-init.schedule_job`.
+//
+// A job with an activation condition or trigger is conceptually the same
+// activation model as a regular service with an activation trigger.
+//
+// Declarative files under `<config_dir>/jobs/*.toml` are persistent
+// operator/admin configuration reconciled on reload (never modified by RPC),
+// targeting explicit configured services (which alone may run under configured
+// service UIDs or permissions). In declarative files, `name` and `service`
+// default to the filename stem when omitted, and `[owner]`/`[JobOwner]`,
+// `argv`, and `compartment` are rejected.
+//
+// Jobs submitted via RPC are runtime activations: `mesh-init` auto-persists
+// active jobs together with supervisor-recorded `JobOwner` credentials in its
+// private state directory (`MESH_INIT_JOBS_DIR`, default `/var/lib/mesh-init/jobs`
+// for root or `$XDG_STATE_HOME/mesh-init/jobs` / `$HOME/.local/state/mesh-init/jobs`
+// non-root) so they survive supervisor restarts, and removes that state on
+// terminal completion, max-retry failure, or cancellation. Persisted runtime
+// jobs strictly preserve the submitting caller's UID/GID and cannot run as a
+// different identity or gain any extra permissions.
+message JobSpec {
+  // Unique job name within the owning UID's queue (required on RPC; defaults to filename stem in declarative job files).
+  string name = 1;
+  // Target configured non-restarting, non-TTY, non-managed service name. Mutually exclusive with `argv` and `compartment` (defaults to filename stem in declarative job files when `argv` is empty).
+  string service = 2;
+  // Optional compartment profile name for literal `argv` execution. Mutually exclusive with `service`.
+  string compartment = 3;
+  // Literal executable at index 0 (absolute path) followed by literal arguments (max 256 items, 16 KiB total). Mutually exclusive with `service`; rejected for root callers.
+  repeated string argv = 4;
+  // Timing schedule (periodic interval, flex window, minimum latency, override deadline).
+  ScheduleConfig schedule = 5;
+  // Optional execution constraints and event triggers.
+  ConstraintConfig constraints = 6;
+  // Optional retry backoff policy on failure or reschedule.
+  BackoffConfig backoff = 7;
+  // Retain completed work-item results reported via `job_finished` under the job's private state directory.
+  bool save_result = 8;
+  // Scheduling priority order (lower values dispatch earlier; default 0).
+  uint32 priority = 9;
+}
+
+// Acknowledgement returned after admitting a job into the calling UID's queue.
+message MeshInitScheduleJobResponse {
+  // True when the job was admitted.
+  bool scheduled = 1;
+  // Registered job name within the calling UID's queue.
+  string name = 2;
 }
 
 // Remove a scheduled job from the calling UID's queue.
@@ -275,12 +363,64 @@ message MeshInitCancelJobRequest {
   string name = 1;
 }
 
+// Result of attempting to cancel a scheduled job.
+message MeshInitCancelJobResponse {
+  // True if a job with this name existed in the calling UID's queue and was removed.
+  bool cancelled = 1;
+}
+
+// Runtime status summary for one job owned by the calling UID.
+message JobStatus {
+  // Job name within the calling UID's queue.
+  string name = 1;
+  // Current lifecycle state: "pending", "running", "completed", or "failed".
+  string state = 2;
+  // Number of queued work items waiting for delivery.
+  uint32 work_count = 3;
+  // Consecutive failure count since the last successful run.
+  uint32 failures = 4;
+  // Earliest next eligible run as a Unix timestamp in seconds (0 or omitted when immediately eligible or unscheduled).
+  uint64 next_eligible = 5;
+}
+
+// List of jobs owned by the calling UID.
+message MeshInitListJobsResponse {
+  // Jobs owned by the calling UID.
+  repeated JobStatus jobs = 1;
+}
+
+// Queued work payload delivered to the next eligible run of a job (and persisted under `<state_dir>/jobs/<key>/work/<id>.toml`).
+message WorkItem {
+  // Unique work item identifier within the job (valid service-name characters, no commas).
+  string id = 1;
+  // Optional key-value string payload (total serialized item <= 1024 bytes).
+  map<string, string> data = 2;
+  // Supervisor-assigned RFC 3339 enqueue timestamp (persisted metadata; overwritten by mesh-init on enqueue).
+  string enqueued_at = 3;
+  // Supervisor-tracked delivery attempt count (persisted metadata; managed by mesh-init).
+  uint32 delivery_count = 4;
+}
+
 // Enqueue a work item for the next eligible run of a job.
 message MeshInitEnqueueWorkRequest {
   // Required. Existing job name owned by the calling UID.
-  string job_name = 1;
-  // Required. Work item object with unique non-comma id and optional string map data, up to 1024 serialized bytes.
-  bytes work = 2 [(fval.type) = "object"];
+  string name = 1;
+  // Required. Work item payload (serialized JSON <= 1024 bytes).
+  WorkItem work = 2;
+}
+
+// Acknowledgement returned after enqueueing a work item.
+message MeshInitEnqueueWorkResponse {
+  // True when the work item was accepted into the job's queue.
+  bool queued = 1;
+}
+
+// Optional completion result reported by a running job (and persisted under `<state_dir>/jobs/<key>/completed/<id>_result.toml` when `save_result` is true).
+message WorkResult {
+  // Optional key-value string result metadata.
+  map<string, string> data = 1;
+  // Optional raw binary result payload.
+  bytes blob = 2;
 }
 
 // Report completion status and optional result data for a running job.
@@ -289,8 +429,14 @@ message MeshInitJobFinishedRequest {
   string name = 1;
   // Required. True to request a retry with backoff; false to mark the run succeeded.
   bool reschedule = 2;
-  // Optional result object with string map data and byte array blob.
-  bytes result = 3 [(fval.type) = "object"];
+  // Optional structured result payload.
+  WorkResult result = 3;
+}
+
+// Acknowledgement returned after recording a job completion report.
+message MeshInitJobFinishedResponse {
+  // True when the completion report was recorded.
+  bool reported = 1;
 }
 
 // Empty payload for parameterless requests, or placeholder response type for RPCs returning untagged structured payloads documented on each RPC.
@@ -316,17 +462,19 @@ message Empty {}
 //   call only the five job methods (`schedule_job`, `cancel_job`, `list_jobs`,
 //   `enqueue_work`, `job_finished`) scoped to their own profile.
 // - Named-service lifecycle methods (`start`, `stop`, `freeze`, `unfreeze`,
-//   `register_namespace`) are owner-scoped to the service's effective UID/GID
-//   (configured User/Group, else daemon UID), or privileged UIDs (`root` 0,
-//   `admin` 2900, and the `ssh-mesh` broker UID). Compartment launchers may
-//   also `stop`, `freeze`, and `unfreeze` instances they launched.
+//   `prepare_activation`, `register_namespace`) are owner-scoped to the
+//   service's effective UID/GID (configured User/Group, else daemon UID), or
+//   privileged UIDs (`root` 0, `admin` 2900, and the `ssh-mesh` broker UID).
+//   Compartment launchers may also `stop`, `freeze`, and `unfreeze` instances
+//   they launched. For unknown service names, `prepare_activation` requires a
+//   privileged UID or the daemon's own UID.
 // - Daemon admin methods (`reload`, `shutdown`, `event`) require `root` (0) or
 //   `admin` (2900) on a root supervisor, or `root`/daemon UID when unprivileged.
 // - `pivot` and mutating `config_dir` actions require `root` (0) on a root
 //   supervisor, or `root`/daemon UID when unprivileged.
 // - `reconcile` and mutating observer methods (`cgroup_high`, `move_process`,
 //   `clear_refs`, `freeze_process`, `freeze_cgroup`) require `root` (0) or
-//   `admin` (2900).
+//   `admin` (2900) on a root supervisor, or `root`/daemon UID when unprivileged.
 //
 // Except for `reconcile`, responses currently carry untagged structured
 // payloads inside the RPC response envelope as documented per method.
@@ -415,7 +563,8 @@ service MeshInit {
     option (fval.method_id) = 6;
   }
   // Reconcile managed services after host resume or recovery
-  // Requires `root` (0) or `admin` (2900). Inspects all services expected to be
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. Inspects all services expected to be
   // running, thaws any whose cgroup is unexpectedly frozen, and delivers an
   // ordered pair of external `freeze` (`observed=true`) then `unfreeze`
   // (`observed=false`) `mesh.lifecycle` notifications to each candidate so
@@ -479,18 +628,20 @@ service MeshInit {
     option (fval.method_id) = 11;
   }
   // Set memory.high for a cgroup based on current memory usage
-  // Requires `root` (0) or `admin` (2900). Reads `memory.current` in the full
-  // cgroup path `path` and sets `memory.high` to
-  // `floor(current * percentage / 100)` (or `"max"` when `percentage < 0`).
-  // When `interval > 0` and `percentage >= 0`, schedules an asynchronous reset
-  // to `"max"` after `interval` seconds. Returns an empty success
-  // acknowledgement.
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. `path` must canonicalize to a strict
+  // subdirectory under `/sys/fs/cgroup`. Reads `memory.current` in `path` and
+  // sets `memory.high` to `floor(current * percentage / 100)` (or `"max"` when
+  // `percentage < 0`). When `interval > 0` and `percentage >= 0`, schedules an
+  // asynchronous reset to `"max"` after `interval` seconds. Returns an empty
+  // success acknowledgement.
   rpc CgroupHigh(MeshInitCgroupHighRequest) returns (Empty) {
     option (fval.method) = "cgroup_high";
     option (fval.method_id) = 12;
   }
   // Move a process to a named cgroup scope
-  // Requires `root` (0) or `admin` (2900). Creates (if absent) a scope named
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. Creates (if absent) a scope named
   // `cgroup_name` (default `<comm>-<pid>.scope`, appending `.scope` when no dot
   // is present) under the target process UID's delegated slice and writes `pid`
   // to its `cgroup.procs`. Existing memory charges stay with the prior cgroup.
@@ -552,6 +703,8 @@ service MeshInit {
     option (fval.method_id) = 18;
   }
   // Queue activation context for the next socket-activated connection
+  // Owner-scoped to the target service's UID/GID (or privileged UID); for
+  // unknown service names, requires a privileged UID or the daemon's own UID.
   // Appends `context` to a per-service FIFO queue (capped at 32 entries per
   // service, dropping oldest, and 1024 entries globally across all services —
   // returning an error at the global cap) to be consumed by the next
@@ -597,16 +750,18 @@ service MeshInit {
     option (fval.method) = "cgroup_procs";
     option (fval.method_id) = 23;
   }
-  // Write to /proc/<pid>/clear_refs (requires root or admin UID)
-  // Requires `root` (0) or `admin` (2900). Writes validated reset value
+  // Write to /proc/<pid>/clear_refs
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. Writes validated reset value
   // `"1"`–`"6"` (or `"1"` through `"5"` sequentially for `"7"`) to
   // `/proc/<pid>/clear_refs`. Returns `{message}`.
   rpc ClearRefs(MeshInitClearRefsRequest) returns (Empty) {
     option (fval.method) = "clear_refs";
     option (fval.method_id) = 24;
   }
-  // Stop or continue a single process via SIGSTOP or SIGCONT (requires root or admin UID)
-  // Requires `root` (0) or `admin` (2900). Sends `SIGSTOP` (`freeze=true`) or
+  // Stop or continue a single process via SIGSTOP or SIGCONT
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. Sends `SIGSTOP` (`freeze=true`) or
   // `SIGCONT` (`freeze=false`) directly to `pid`. Does not freeze the process's
   // cgroup and bypasses managed service lifecycle state. Returns an empty
   // success acknowledgement.
@@ -614,11 +769,13 @@ service MeshInit {
     option (fval.method) = "freeze_process";
     option (fval.method_id) = 25;
   }
-  // Freeze or thaw a cgroup directory directly (requires root or admin UID)
-  // Requires `root` (0) or `admin` (2900). Takes a full cgroup v2 directory
-  // path and writes `"1"` (`freeze=true`) or `"0"` (`freeze=false`) directly to
-  // its `cgroup.freeze` file, bypassing managed service lifecycle state and
-  // notifications. Returns an empty success acknowledgement.
+  // Freeze or thaw a cgroup directory directly
+  // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
+  // daemon UID when unprivileged. `path` must canonicalize to a strict
+  // subdirectory under `/sys/fs/cgroup`. Writes `"1"` (`freeze=true`) or `"0"`
+  // (`freeze=false`) directly to its `cgroup.freeze` file, bypassing managed
+  // service lifecycle state and notifications. Returns an empty success
+  // acknowledgement.
   rpc FreezeCgroup(MeshInitFreezeCgroupRequest) returns (Empty) {
     option (fval.method) = "freeze_cgroup";
     option (fval.method_id) = 26;
@@ -669,55 +826,63 @@ service MeshInit {
     option (fval.method) = "handler";
     option (fval.method_id) = 29;
   }
-  // Register a periodic or event-triggered job
+  // Register a periodic, delayed, deadline-bounded, or event-triggered job
   // Available to local peers (including compartment UIDs `10000`–`19999`,
   // scoped to their own profile) under a root supervisor, or to the daemon's
-  // own UID when unprivileged. Registers a periodic (`schedule.periodic_secs >
-  // 0`) or trigger-driven (`constraints.triggers`) job unique within the
-  // calling UID's queue. Rejects unknown fields in `config`, non-restarting,
+  // own UID when unprivileged. Accepts flat `JobSpec` fields (`name`, either
+  // `service` or literal `argv` with optional `compartment`, plus `schedule`,
+  // `constraints`, `backoff`, `save_result`, `priority`) requiring a positive
+  // `schedule.periodic_secs`, `schedule.minimum_latency_secs`,
+  // `schedule.override_deadline_secs`, or non-empty `constraints.triggers`.
+  // Auto-persists admitted runtime jobs with supervisor-recorded `JobOwner`
+  // credentials in `MESH_INIT_JOBS_DIR` (preserving caller UID/GID with no
+  // extra permissions) and removes persisted state on terminal completion,
+  // max-retry failure, or cancellation. Rejects unknown fields, non-restarting,
   // TTY-activated, or managed-template targets for `service` jobs, root `argv`
   // jobs (root jobs must target a configured service), overrides on service
   // jobs, and `argv` exceeding 256 items or 16 KiB total. Service job
   // authorization: callers may target their own UID/GID units; `system` (1000)
   // may also target compartment UIDs (`10000`–`19999`); `root` and `admin` may
-  // target any unit. Returns `{scheduled: true, name}` acknowledging admission
-  // only.
-  rpc ScheduleJob(MeshInitScheduleJobRequest) returns (Empty) {
+  // target any unit. Returns `MeshInitScheduleJobResponse` (`{scheduled: true,
+  // name}`) acknowledging admission only.
+  rpc ScheduleJob(JobSpec) returns (MeshInitScheduleJobResponse) {
     option (fval.method) = "schedule_job";
     option (fval.method_id) = 30;
   }
   // Remove a job submitted by this UID
-  // Removes the named job from the calling UID's queue. Returns
-  // `{cancelled: bool}` (`false` if absent). Already-running instances of the
+  // Removes the named job and any auto-persisted definition/pending work from
+  // the calling UID's queue. Returns `MeshInitCancelJobResponse`
+  // (`{cancelled: bool}`, `false` if absent). Already-running instances of the
   // job are not terminated.
-  rpc CancelJob(MeshInitCancelJobRequest) returns (Empty) {
+  rpc CancelJob(MeshInitCancelJobRequest) returns (MeshInitCancelJobResponse) {
     option (fval.method) = "cancel_job";
     option (fval.method_id) = 31;
   }
   // List this UID's scheduled jobs
-  // Returns `{jobs}` containing entries owned by the calling UID, each with
-  // `{name, state, work_count, failures, next_eligible}` (Unix timestamp in
-  // seconds or null).
-  rpc ListJobs(Empty) returns (Empty) {
+  // Returns `MeshInitListJobsResponse` (`{jobs}`) containing `JobStatus`
+  // entries owned by the calling UID (`name`, `state`, `work_count`,
+  // `failures`, `next_eligible` Unix timestamp in seconds or null).
+  rpc ListJobs(Empty) returns (MeshInitListJobsResponse) {
     option (fval.method) = "list_jobs";
     option (fval.method_id) = 32;
   }
   // Queue a work item for the next eligible run of a job
-  // Appends a work item (`id` without commas, optional string map `data`,
-  // serialized JSON <= 1024 bytes) to an existing job owned by the calling UID.
-  // Returns `{queued: true}`. Dispatched runs receive queued items via
-  // `MESH_JOB_WORK_ITEMS` and `MESH_JOB_WORK_JSON`; failed runs retain their
-  // work items.
-  rpc EnqueueWork(MeshInitEnqueueWorkRequest) returns (Empty) {
+  // Appends a `WorkItem` (`id` without commas, optional string map `data`,
+  // serialized JSON <= 1024 bytes) to an existing job (`name`) owned by the
+  // calling UID. Returns `MeshInitEnqueueWorkResponse` (`{queued: true}`).
+  // Dispatched runs receive queued items via `MESH_JOB_WORK_ITEMS` and
+  // `MESH_JOB_WORK_JSON`; failed runs retain their work items.
+  rpc EnqueueWork(MeshInitEnqueueWorkRequest) returns (MeshInitEnqueueWorkResponse) {
     option (fval.method) = "enqueue_work";
     option (fval.method_id) = 33;
   }
   // Report results for the submitting UID's running job
-  // Reports completion status and optional result (`data` string map and `blob`
-  // byte array) for the calling UID's currently running job. Returns
-  // `{reported: true}`. Accepted at most once per run; process exit completes
-  // the run even without a report (nonzero exit requests a retry).
-  rpc JobFinished(MeshInitJobFinishedRequest) returns (Empty) {
+  // Reports completion status and optional `WorkResult` (`data` string map and
+  // `blob` byte array) for the calling UID's currently running job. Returns
+  // `MeshInitJobFinishedResponse` (`{reported: true}`). Accepted at most once
+  // per run; process exit completes the run even without a report (nonzero exit
+  // requests a retry).
+  rpc JobFinished(MeshInitJobFinishedRequest) returns (MeshInitJobFinishedResponse) {
     option (fval.method) = "job_finished";
     option (fval.method_id) = 34;
   }

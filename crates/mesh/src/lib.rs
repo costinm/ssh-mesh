@@ -18,7 +18,6 @@ pub mod generated_api_ids;
 /// Well-known numeric IDs for `mesh-init` IPC components and methods.
 pub mod mesh_init_ids;
 pub mod hooks;
-pub mod http_ids;
 pub mod jobs;
 #[cfg(feature = "jsonl")]
 pub mod jsonl;

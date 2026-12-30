@@ -516,6 +516,7 @@ pub enum NetworkType {
     None,
     Any,
     Unmetered,
+    #[serde(rename = "not_roaming", alias = "notroaming")]
     NotRoaming,
     Cellular,
 }
@@ -530,6 +531,7 @@ pub enum BackoffPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackoffConfig {
+    #[serde(default = "default_initial_backoff_secs")]
     pub initial_secs: u64,
     #[serde(default)]
     pub policy: BackoffPolicy,
@@ -540,6 +542,10 @@ pub struct BackoffConfig {
     /// many failures. Set to override.
     #[serde(default = "default_max_backoff_secs")]
     pub max_secs: u64,
+}
+
+fn default_initial_backoff_secs() -> u64 {
+    1
 }
 
 fn default_max_backoff_secs() -> u64 {
@@ -1516,7 +1522,7 @@ fn parse_exec_start(exec_start: &str) -> Result<(String, Vec<String>), ConfigErr
     Ok((command.clone(), args.to_vec()))
 }
 
-fn split_exec_words(input: &str) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn split_exec_words(input: &str) -> Result<Vec<String>, ConfigError> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
