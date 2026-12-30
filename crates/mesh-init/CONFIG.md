@@ -488,7 +488,7 @@ or application units are needed.
 Reserve 2000 for shell and 2900 for admin before deployment.
 See [UID settings](ENV.md#privileged-uids).
 
-The launcher sends [start_terminal](API.md#16-start_terminal--start-a-terminal-managed-template-or-compartment-with-attached-file-descriptors)
+The launcher sends [start_terminal](../../proto/mesh-init.proto)
 with a profile (1–100 ASCII letters, digits, `.`, `_`, `-`, starting with a
 letter or digit) and an argument vector. Every launch gets a separate cgroup.
 The profile shares one UID=GID, private HOME and `/run/user/UID`. Applications

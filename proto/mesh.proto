@@ -3,6 +3,9 @@ syntax = "proto3";
 
 package mesh.mesh;
 
+import "google/api/visibility.proto";
+import "mesh/api/annotations.proto";
+
 // Notification payload sent by a supervisor to report or coordinate a service lifecycle transition.
 message MeshLifecycleRequest {
   // Transition kind: "freeze", "unfreeze", "stop", "prepare_freeze", or "trim".
@@ -82,43 +85,44 @@ message Empty {}
 // `accepted_fd`) carry supervisor-to-service control traffic and must reject
 // unauthorized peers.
 service Mesh {
-  option (fval.component) = "mesh";
-  option (fval.component_id) = 2000;
-  // Receive a supervisor lifecycle transition or freeze-preparation handshake
-  // Private supervisor-to-service RPC (`visibility=private`, `tier=internal`).
-  // Delivers `freeze`, `unfreeze`, `stop`, `trim` (with `trim_level`), or
-  // `prepare_freeze` (with `epoch`) events over the service control socket.
-  // Broadcast notifications return `MeshLifecycleResponse` with `subscribers`.
-  // For `prepare_freeze`, the service pauses accepting new work, checks whether
-  // any request is in flight, and replies with `freeze` (`"ready"` or
-  // `"busy"`), the echoed `epoch`, and an optional `error` string. Unauthorized
-  // peers are rejected with permission denied.
-  rpc Lifecycle(MeshLifecycleRequest) returns (MeshLifecycleResponse) {
-    option (fval.method) = "lifecycle";
-    option (fval.method_id) = 3;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-  }
-  // Receive a supervisor-accepted client socket descriptor via SCM_RIGHTS
-  // Private supervisor-to-service RPC (`visibility=private`, `tier=internal`).
-  // Sent by a supervisor in hybrid socket-activation mode over a Unix
-  // `SOCK_SEQPACKET` control socket with exactly one accepted client socket file
-  // descriptor attached via `SCM_RIGHTS`. Returns an empty success
-  // acknowledgement when the service takes ownership of the descriptor, or an
-  // RPC error if rejected.
-  rpc AcceptedFd(MeshAcceptedFdRequest) returns (Empty) {
-    option (fval.method) = "accepted_fd";
-    option (fval.method_id) = 4;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-  }
-  // Return common service identity and descriptive metadata
+  option (mesh.api.component_id) = 2000;
+
+  // Return common service identity and descriptive metadata.
+  //
   // Read-only discovery method returning the service's canonical name, version,
   // and optional title and usage instructions. Safe to call repeatedly with no
   // side effects.
   rpc Initialize(Empty) returns (MeshInitializeResponse) {
-    option (fval.method) = "initialize";
-    option (fval.method_id) = 1;
-    option (fval.tier) = "core";
+    option (mesh.api.id) = 1;
+    option (mesh.api.access) = ACCESS_ANON;
+  }
+
+  // Receive a supervisor lifecycle transition or freeze-preparation handshake.
+  //
+  // Private supervisor-to-service RPC delivering `freeze`, `unfreeze`, `stop`,
+  // `trim` (with `trim_level`), or `prepare_freeze` (with `epoch`) events over
+  // the service control socket. Broadcast notifications return
+  // `MeshLifecycleResponse` with `subscribers`. For `prepare_freeze`, the
+  // service pauses accepting new work, checks whether any request is in flight,
+  // and replies with `freeze` (`"ready"` or `"busy"`), the echoed `epoch`, and
+  // an optional `error` string. Unauthorized peers are rejected with permission
+  // denied.
+  rpc Lifecycle(MeshLifecycleRequest) returns (MeshLifecycleResponse) {
+    option (mesh.api.id) = 3;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
+    option (mesh.api.access) = ACCESS_SYSTEM;
+  }
+
+  // Receive a supervisor-accepted client socket descriptor via SCM_RIGHTS.
+  //
+  // Private supervisor-to-service RPC sent by a supervisor in hybrid
+  // socket-activation mode over a Unix `SOCK_SEQPACKET` control socket with
+  // exactly one accepted client socket file descriptor attached via
+  // `SCM_RIGHTS`. Returns an empty success acknowledgement when the service
+  // takes ownership of the descriptor, or an RPC error if rejected.
+  rpc AcceptedFd(MeshAcceptedFdRequest) returns (Empty) {
+    option (mesh.api.id) = 4;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
+    option (mesh.api.access) = ACCESS_SYSTEM;
   }
 }

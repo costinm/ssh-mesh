@@ -99,9 +99,10 @@ mesh example tools
 mesh example tool status
 ```
 
-`.proto` files are the source of truth and may mark methods public, private, or
-MCP-exposed (`option (fval.method_options) = "{\"mcp\":true}";`). `fval-gen`
-emits `schema.fval`, JSON Schema, `API.md`, Rust types, and no-std numeric IDs.
+`.proto` files are the source of truth and mark visibility (`google.api.method_visibility`),
+access (`mesh.api.access`), and MCP-exposed methods/fields (`@mcp:` doc comments). `fval-gen`
+emits `<stem>.schema.fval`, `<stem>.min.fval`, OpenAPI 3.1, MCP `tools.json`, Rust types,
+no-std numeric IDs, and C/Rust POD structs + vtables.
 No generator/reflection dependency reaches services or firmware.
 
 Generated `resources/tools.json` files are no longer checked in or packaged

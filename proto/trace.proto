@@ -3,6 +3,9 @@ syntax = "proto3";
 
 package mesh.trace;
 
+import "google/api/visibility.proto";
+import "mesh/api/annotations.proto";
+
 // Capability acknowledgement returned by trace.subscribe.
 message TraceSubscribeResponse {
   // Always true on success, confirming trace capability on this endpoint.
@@ -41,18 +44,20 @@ message Empty {}
 // are safe for monitoring; mutating calls (`set_level`) require administrative
 // or owner authorization on privileged daemons.
 service Trace {
-  option (fval.component) = "trace";
-  option (fval.component_id) = 2001;
-  // Acknowledge trace-subscription capability on this control endpoint
+  option (mesh.api.component_id) = 2001;
+
+  // Acknowledge trace-subscription capability on this control endpoint.
+  //
   // Read-only capability check. Returns `{subscribed: true, service}` without
   // streaming log records on this connection; live trace delivery uses the
   // separate local-trace pub/sub socket protocol.
   rpc Subscribe(Empty) returns (TraceSubscribeResponse) {
-    option (fval.method) = "subscribe";
-    option (fval.method_id) = 1;
-    option (fval.tier) = "debug";
+    option (mesh.api.id) = 1;
+    option (google.api.method_visibility).restriction = "DEBUG";
   }
-  // Update this process's dynamic tracing filter
+
+  // Update this process's dynamic tracing filter.
+  //
   // Replaces the process-wide reloadable tracing filter. An empty string
   // restores the process default filter; omitting `level` selects `"info"`.
   // Non-empty directives may have `,info` appended so structured event counters
@@ -60,16 +65,17 @@ service Trace {
   // the active filter if the directive is invalid or dynamic filter reload is
   // unavailable. Requires root or admin authorization on privileged daemons.
   rpc SetLevel(TraceSetLevelRequest) returns (TraceSetLevelResponse) {
-    option (fval.method) = "set_level";
-    option (fval.method_id) = 2;
-    option (fval.tier) = "debug";
+    option (mesh.api.id) = 2;
+    option (google.api.method_visibility).restriction = "DEBUG";
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
-  // Return this process's current tracing filter
+
+  // Return this process's current tracing filter.
+  //
   // Read-only query returning the last successfully configured filter string
   // (or the startup default).
   rpc GetLevel(Empty) returns (TraceGetLevelResponse) {
-    option (fval.method) = "get_level";
-    option (fval.method_id) = 3;
-    option (fval.tier) = "debug";
+    option (mesh.api.id) = 3;
+    option (google.api.method_visibility).restriction = "DEBUG";
   }
 }

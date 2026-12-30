@@ -3,7 +3,9 @@ syntax = "proto3";
 
 package mesh.mesh_init;
 
-option (fval.package) = "mesh.mesh-init";
+import "google/api/field_behavior.proto";
+import "google/protobuf/struct.proto";
+import "mesh/api/annotations.proto";
 
 // Query status for a single service or all loaded services.
 message MeshInitStatusRequest {
@@ -13,36 +15,36 @@ message MeshInitStatusRequest {
 
 // Start a configured service or re-arm a TTY-activated unit.
 message MeshInitStartRequest {
-  // Required. Configured service name to start.
-  string name = 1;
+  // Configured service name to start.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional string array of extra arguments appended to the unit's command arguments.
-  bytes args = 2 [(fval.type) = "array"];
+  repeated string args = 2;
   // Optional string map of extra environment variables; dangerous loader variables are scrubbed unless allowed by unit config.
-  bytes env = 3 [(fval.type) = "object"];
+  map<string, string> env = 3;
   // Optional activation context object projected into service environment variables.
-  bytes context = 4 [(fval.type) = "object"];
+  google.protobuf.Value context = 4;
 }
 
 // Stop or signal a running, frozen, or TTY-armed service or instance.
 message MeshInitStopRequest {
-  // Required. Name of the running, frozen, or TTY-armed service or instance to stop.
-  string name = 1;
+  // Name of the running, frozen, or TTY-armed service or instance to stop.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional POSIX signal number such as 15 or 9; defaults to the unit's configured kill signal, typically SIGTERM.
   int32 signal = 2;
 }
 
 // Freeze a running service or instance via its cgroup.
 message MeshInitFreezeRequest {
-  // Required. Name of the running service or instance to freeze.
-  string name = 1;
+  // Name of the running service or instance to freeze.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional freeze reason: "user" by default requiring explicit unfreeze, or "pressure" which may also thaw on activity or when pressure clears. Unknown values default to "user".
   string reason = 2;
 }
 
 // Resume a frozen or freezing service or instance.
 message MeshInitUnfreezeRequest {
-  // Required. Name of the frozen or freezing service or instance to resume.
-  string name = 1;
+  // Name of the frozen or freezing service or instance to resume.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Counts returned after reconciling unexpectedly frozen services.
@@ -57,30 +59,30 @@ message MeshInitReconcileResponse {
 
 // Identify a process to inspect with cgroup hierarchy details.
 message MeshInitProcessRequest {
-  // Required. Target Linux process ID to inspect.
-  uint32 pid = 1;
+  // Target Linux process ID to inspect.
+  uint32 pid = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Identify a cgroup v2 directory to inspect.
 message MeshInitCgroupRequest {
-  // Required. Full cgroup v2 directory path, for example "/sys/fs/cgroup/mesh.slice/demo.scope".
-  string path = 1;
+  // Full cgroup v2 directory path, for example "/sys/fs/cgroup/mesh.slice/demo.scope".
+  string path = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Adjust memory.high for a cgroup relative to its current usage.
 message MeshInitCgroupHighRequest {
-  // Required. Full cgroup v2 directory path whose memory.high limit will be adjusted.
-  string path = 1;
-  // Required. Target memory.high as a percentage of current memory usage when >= 0.0, or a negative value to reset memory.high to "max".
-  double percentage = 2;
+  // Full cgroup v2 directory path whose memory.high limit will be adjusted.
+  string path = 1 [(google.api.field_behavior) = REQUIRED];
+  // Target memory.high as a percentage of current memory usage when >= 0.0, or a negative value to reset memory.high to "max".
+  double percentage = 2 [(google.api.field_behavior) = REQUIRED];
   // Optional duration in seconds before automatically resetting memory.high back to "max" when > 0 and percentage >= 0.0; 0 disables automatic reset.
-  uint64 interval = 3;
+  uint64 interval = 3 [(mesh.api.unit) = "s"];
 }
 
 // Move a process into a named scope under its UID's delegated slice.
 message MeshInitMoveProcessRequest {
-  // Required. Target Linux process ID to move.
-  uint32 pid = 1;
+  // Target Linux process ID to move.
+  uint32 pid = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional scope name created under the target process UID's delegated cgroup slice, appending ".scope" if no dot is present; defaults to "<comm>-<pid>.scope".
   string cgroup_name = 2;
 }
@@ -98,9 +100,9 @@ message MeshInitStartTerminalRequest {
   // Terminal mode only: true treats the single attached FD as a PTY slave controlling terminal. Must be false or omitted in template and compartment modes.
   bool pty = 5;
   // Terminal mode only: optional string map of extra environment variables (dangerous loader variables are scrubbed). Must be omitted or empty in template and compartment modes.
-  bytes env = 6 [(fval.type) = "object"];
+  map<string, string> env = 6;
   // Terminal mode only: optional activation context object projected into child environment variables. Must be omitted in template and compartment modes.
-  bytes context = 7 [(fval.type) = "object"];
+  google.protobuf.Value context = 7;
   // Terminal mode only: optional shell command string executed with "-c" instead of starting a login shell. Must be omitted in template and compartment modes.
   string command = 8;
   // Optional expected count of attached SCM_RIGHTS FDs: 1 or 3 in terminal mode (1 when pty is true); 1 (or omitted) in template and compartment modes.
@@ -108,13 +110,13 @@ message MeshInitStartTerminalRequest {
   // Compartment mode only: persistent profile name (1 to 100 ASCII letters, digits, ".", "_", "-", starting with a letter or digit). Required together with argv; must be omitted in terminal and template modes.
   string compartment = 10;
   // Compartment mode only: string array with an absolute executable at index 0 followed by literal arguments. Required together with compartment; must be omitted in terminal and template modes.
-  bytes argv = 11 [(fval.type) = "array"];
+  repeated string argv = 11;
 }
 
 // Register an attached namespace file descriptor for a running managed service.
 message MeshInitRegisterNamespaceRequest {
-  // Required. Name of the running managed service.
-  string name = 1;
+  // Name of the running managed service.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional namespace kind: "net" by default, or "user".
   string kind = 2;
   // Optional PID inside the namespace used for network attachment; defaults to any previously registered namespace PID or the service's main PID.
@@ -126,9 +128,9 @@ message MeshInitPivotRequest {
   // Optional executable path; required (and resolved inside root) when root is set. When both command and root are omitted, re-execs the original executable path.
   string command = 1;
   // Optional string array of arguments passed to the replacement executable; defaults to original startup arguments on self re-exec.
-  bytes args = 2 [(fval.type) = "array"];
+  repeated string args = 2;
   // Optional string map of environment variable overrides applied before replacing the process.
-  bytes env = 3 [(fval.type) = "object"];
+  map<string, string> env = 3;
   // Whether to stop managed services before replacing the process; defaults to true.
   bool stop_services = 4;
   // Optional new root directory to switch into before executing command.
@@ -143,20 +145,20 @@ message MeshInitPivotRequest {
 
 // Queue activation context metadata for the next socket-activated connection.
 message MeshInitPrepareActivationRequest {
-  // Required. Service name whose next socket-activated connection will consume the queued context.
-  string name = 1;
-  // Required. Activation context object with fields such as kind, user, command, certificate_user, peer_key_sha, client_id, and env.
-  bytes context = 2 [(fval.type) = "object"];
+  // Service name whose next socket-activated connection will consume the queued context.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // Activation context object with fields such as kind, user, command, certificate_user, peer_key_sha, client_id, and env.
+  google.protobuf.Value context = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Update the PTY window dimensions of an active terminal session.
 message MeshInitTerminalResizeRequest {
-  // Required. Active terminal session ID returned by start_terminal.
-  string terminal_id = 1;
-  // Required. Terminal width in columns.
-  uint32 col_width = 2;
-  // Required. Terminal height in rows.
-  uint32 row_height = 3;
+  // Active terminal session ID returned by start_terminal.
+  string terminal_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // Terminal width in columns.
+  uint32 col_width = 2 [(google.api.field_behavior) = REQUIRED];
+  // Terminal height in rows.
+  uint32 row_height = 3 [(google.api.field_behavior) = REQUIRED];
   // Terminal width in pixels, or 0 if unknown.
   uint32 pix_width = 4;
   // Terminal height in pixels, or 0 if unknown.
@@ -165,48 +167,48 @@ message MeshInitTerminalResizeRequest {
 
 // Deliver a control command or signal to an active terminal session.
 message MeshInitTerminalCommandRequest {
-  // Required. Active terminal session ID returned by start_terminal.
-  string terminal_id = 1;
-  // Required. Control command: "close", "hup", or "signal".
-  string command = 2;
+  // Active terminal session ID returned by start_terminal.
+  string terminal_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // Control command: "close", "hup", or "signal".
+  string command = 2 [(google.api.field_behavior) = REQUIRED];
   // Optional payload object; required for command "signal" as {"signal": <i32>}.
-  bytes data = 3 [(fval.type) = "object"];
+  google.protobuf.Value data = 3;
 }
 
 // Identify a single process record to fetch without cgroup expansion.
 message MeshInitProcessOnlyRequest {
-  // Required. Target Linux process ID to inspect.
-  uint32 pid = 1;
+  // Target Linux process ID to inspect.
+  uint32 pid = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Identify a cgroup v2 directory whose member processes should be listed.
 message MeshInitCgroupProcsRequest {
-  // Required. Full cgroup v2 directory path, for example "/sys/fs/cgroup/mesh.slice/demo.scope".
-  string path = 1;
+  // Full cgroup v2 directory path, for example "/sys/fs/cgroup/mesh.slice/demo.scope".
+  string path = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Reset memory reference tracking bits for a process via /proc/<pid>/clear_refs.
 message MeshInitClearRefsRequest {
-  // Required. Target Linux process ID.
-  uint32 pid = 1;
-  // Required. Reset selector "1" through "7": 1 referenced, 2 anon, 3 file, 4 soft-dirty, 5 peak RSS, 6 huge pages, 7 applies 1 through 5 sequentially.
-  string value = 2;
+  // Target Linux process ID.
+  uint32 pid = 1 [(google.api.field_behavior) = REQUIRED];
+  // Reset selector "1" through "7": 1 referenced, 2 anon, 3 file, 4 soft-dirty, 5 peak RSS, 6 huge pages, 7 applies 1 through 5 sequentially.
+  string value = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Stop or continue a single process directly via POSIX signals.
 message MeshInitFreezeProcessRequest {
-  // Required. Target Linux process ID.
-  uint32 pid = 1;
-  // Required. True sends SIGSTOP; false sends SIGCONT.
-  bool freeze = 2;
+  // Target Linux process ID.
+  uint32 pid = 1 [(google.api.field_behavior) = REQUIRED];
+  // True sends SIGSTOP; false sends SIGCONT.
+  bool freeze = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Freeze or thaw a cgroup v2 directory directly.
 message MeshInitFreezeCgroupRequest {
-  // Required. Full cgroup v2 directory path.
-  string path = 1;
-  // Required. True freezes the cgroup; false thaws it.
-  bool freeze = 2;
+  // Full cgroup v2 directory path.
+  string path = 1 [(google.api.field_behavior) = REQUIRED];
+  // True freezes the cgroup; false thaws it.
+  bool freeze = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Add, remove, or list tracked runtime configuration directories.
@@ -232,9 +234,9 @@ message MeshInitEventRequest {
   // Optional origin label (defaults to "external").
   string source = 2;
   // Optional structured event payload object; schema depends on name (device, network, tagged job event, or custom fields).
-  bytes data = 3 [(fval.type) = "object"];
+  google.protobuf.Value data = 3;
   // Optional envelope object or string supplying fallback name, source, and data fields when top-level fields are omitted.
-  bytes event = 4 [(fval.type) = "object"];
+  google.protobuf.Value event = 4;
 }
 
 // Register, unregister, or list event-driven service handlers.
@@ -246,7 +248,7 @@ message MeshInitHandlerRequest {
   // Event name to subscribe to for "register" (for example "net.event", "device.event", "uevent", "service.exit", or a custom event).
   string event = 3;
   // Optional map of event field names to glob patterns (supporting "*" wildcards) that must all match.
-  bytes match = 4 [(fval.type) = "object"];
+  map<string, string> match = 4;
   // Optional reaction for "register": "call", "start", "restart", "stop", or "unfreeze". Defaults to "call" when call_method is set, else "start".
   string do = 5;
   // Target managed service name; required for "register". Cannot be "mesh-init" when do is "call".
@@ -254,11 +256,11 @@ message MeshInitHandlerRequest {
   // Target "<component>.<method>" RPC name; required when do is "call".
   string call_method = 7;
   // Optional RPC parameter object passed when do is "call".
-  bytes params = 8 [(fval.type) = "object"];
+  google.protobuf.Value params = 8;
   // Optional flag forwarding matched event fields to "start" (MESH_EVENT_* env vars) or "call" (event param); default false.
   bool pass_event = 9;
   // Optional minimum interval between handler firings in milliseconds; default 1000.
-  uint64 cooldown_ms = 10;
+  uint64 cooldown_ms = 10 [(mesh.api.unit) = "ms"];
   // Optional flag to disarm the handler after firing once; default false.
   bool once = 11;
 }
@@ -359,8 +361,8 @@ message MeshInitScheduleJobResponse {
 
 // Remove a scheduled job from the calling UID's queue.
 message MeshInitCancelJobRequest {
-  // Required. Job name in the calling UID's queue.
-  string name = 1;
+  // Job name in the calling UID's queue.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Result of attempting to cancel a scheduled job.
@@ -403,10 +405,10 @@ message WorkItem {
 
 // Enqueue a work item for the next eligible run of a job.
 message MeshInitEnqueueWorkRequest {
-  // Required. Existing job name owned by the calling UID.
-  string name = 1;
-  // Required. Work item payload (serialized JSON <= 1024 bytes).
-  WorkItem work = 2;
+  // Existing job name owned by the calling UID.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // Work item payload (serialized JSON <= 1024 bytes).
+  WorkItem work = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Acknowledgement returned after enqueueing a work item.
@@ -425,10 +427,10 @@ message WorkResult {
 
 // Report completion status and optional result data for a running job.
 message MeshInitJobFinishedRequest {
-  // Required. Name of the calling UID's running job.
-  string name = 1;
-  // Required. True to request a retry with backoff; false to mark the run succeeded.
-  bool reschedule = 2;
+  // Name of the calling UID's running job.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // True to request a retry with backoff; false to mark the run succeeded.
+  bool reschedule = 2 [(google.api.field_behavior) = REQUIRED];
   // Optional structured result payload.
   WorkResult result = 3;
 }
@@ -479,8 +481,7 @@ message Empty {}
 // Except for `reconcile`, responses currently carry untagged structured
 // payloads inside the RPC response envelope as documented per method.
 service MeshInit {
-  option (fval.component) = "mesh-init";
-  option (fval.component_id) = 3;
+  option (mesh.api.component_id) = 3;
   // Query status for one service or all loaded services
   // Read-only (blocked for compartment peers). Returns a single `ServiceStatus`
   // object when `name` is provided (or an error if not found), or an array of
@@ -493,8 +494,7 @@ service MeshInit {
   // optional `freeze_reason` (`user`, `idle`, or `pressure`), optional
   // `activity` counters, optional `idle` flag, and optional `memory_bytes`.
   rpc Status(MeshInitStatusRequest) returns (Empty) {
-    option (fval.method) = "status";
-    option (fval.method_id) = 1;
+    option (mesh.api.id) = 1;
   }
   // Start a configured service by name
   // Owner-scoped (or privileged peer). Reloads the unit definition from disk
@@ -508,8 +508,7 @@ service MeshInit {
   // Fails if the service is unknown, resources are insufficient, a policy hook
   // denies the start, or spawning fails.
   rpc Start(MeshInitStartRequest) returns (Empty) {
-    option (fval.method) = "start";
-    option (fval.method_id) = 2;
+    option (mesh.api.id) = 2;
   }
   // Gracefully terminate or signal a running service
   // Owner-scoped (or compartment launcher or privileged peer). Disarms any
@@ -519,8 +518,7 @@ service MeshInit {
   // completion. Fails if not found, not running/frozen/armed, denied by a
   // `service.pre_stop` hook, or `ExecStop`/signalling fails.
   rpc Stop(MeshInitStopRequest) returns (Empty) {
-    option (fval.method) = "stop";
-    option (fval.method_id) = 3;
+    option (mesh.api.id) = 3;
   }
   // Suspend a running service via cgroup freeze
   // Owner-scoped (or compartment launcher or privileged peer). Requires the
@@ -531,8 +529,7 @@ service MeshInit {
   // empty success acknowledgement; fails if not found, not running, lacking a
   // cgroup, or confirmation times out or fails.
   rpc Freeze(MeshInitFreezeRequest) returns (Empty) {
-    option (fval.method) = "freeze";
-    option (fval.method_id) = 4;
+    option (mesh.api.id) = 4;
   }
   // Resume a frozen or freezing service
   // Owner-scoped (or compartment launcher or privileged peer). Valid for frozen
@@ -542,8 +539,7 @@ service MeshInit {
   // empty success acknowledgement; fails if not found, not frozen/freezing,
   // denied by a hook, or thaw fails.
   rpc Unfreeze(MeshInitUnfreezeRequest) returns (Empty) {
-    option (fval.method) = "unfreeze";
-    option (fval.method_id) = 5;
+    option (mesh.api.id) = 5;
   }
   // Reload configuration and activation sockets without restarting
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -559,8 +555,8 @@ service MeshInit {
   // `KillMode=none` or `SendSIGKILL=false`. Returns `{reloaded: true,
   // changed: N}`.
   rpc Reload(Empty) returns (Empty) {
-    option (fval.method) = "reload";
-    option (fval.method_id) = 6;
+    option (mesh.api.id) = 6;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Reconcile managed services after host resume or recovery
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -571,8 +567,8 @@ service MeshInit {
   // services can recover after host suspend/resume. Returns
   // `MeshInitReconcileResponse`.
   rpc Reconcile(Empty) returns (MeshInitReconcileResponse) {
-    option (fval.method) = "reconcile";
-    option (fval.method_id) = 14;
+    option (mesh.api.id) = 14;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Gracefully stop all services and shut down mesh-init
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -580,8 +576,8 @@ service MeshInit {
   // Acknowledges immediately and closes the control connection, then
   // asynchronously stops all managed services and exits the supervisor.
   rpc Shutdown(Empty) returns (Empty) {
-    option (fval.method) = "shutdown";
-    option (fval.method_id) = 15;
+    option (mesh.api.id) = 15;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // List observed processes from the latest snapshot
   // Read-only (blocked for compartment peers). Returns an array of
@@ -589,8 +585,7 @@ service MeshInit {
   // `mem_info`, `uid`) from the observer's latest background snapshot. On
   // unprivileged supervisors, results are filtered to the supervisor's UID.
   rpc Processes(Empty) returns (Empty) {
-    option (fval.method) = "processes";
-    option (fval.method_id) = 7;
+    option (mesh.api.id) = 7;
   }
   // Return detailed information for one process and its cgroup hierarchy
   // Read-only (blocked for compartment peers). Inspects one live PID and
@@ -598,24 +593,21 @@ service MeshInit {
   // metrics and ancestor cgroups up to `/sys/fs/cgroup`. Fails if the PID does
   // not exist.
   rpc Process(MeshInitProcessRequest) returns (Empty) {
-    option (fval.method) = "process";
-    option (fval.method_id) = 8;
+    option (mesh.api.id) = 8;
   }
   // Return all observed cgroups and their memory statistics
   // Read-only (blocked for compartment peers). Scans active process cgroups and
   // `/sys/fs/cgroup`, returning a map from full cgroup directory path to memory
   // statistics (`ProcMemInfo`).
   rpc Cgroups(Empty) returns (Empty) {
-    option (fval.method) = "cgroups";
-    option (fval.method_id) = 9;
+    option (mesh.api.id) = 9;
   }
   // Return detailed information for one cgroup path
   // Read-only (blocked for compartment peers). Takes a full cgroup v2 directory
   // path and returns `{path, mem_info, memory_pressure, io_pressure,
   // cpu_pressure, pids}`. Fails if the directory does not exist.
   rpc Cgroup(MeshInitCgroupRequest) returns (Empty) {
-    option (fval.method) = "cgroup";
-    option (fval.method_id) = 10;
+    option (mesh.api.id) = 10;
   }
   // Return active per-cgroup PSI watch records
   // Read-only (blocked for compartment peers). Returns a map from watched
@@ -624,8 +616,7 @@ service MeshInit {
   // `total` (microseconds), and optional `raw`. Does not return host
   // pressure-policy level or policy action history.
   rpc Pressure(Empty) returns (Empty) {
-    option (fval.method) = "pressure";
-    option (fval.method_id) = 11;
+    option (mesh.api.id) = 11;
   }
   // Set memory.high for a cgroup based on current memory usage
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -636,8 +627,8 @@ service MeshInit {
   // asynchronous reset to `"max"` after `interval` seconds. Returns an empty
   // success acknowledgement.
   rpc CgroupHigh(MeshInitCgroupHighRequest) returns (Empty) {
-    option (fval.method) = "cgroup_high";
-    option (fval.method_id) = 12;
+    option (mesh.api.id) = 12;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Move a process to a named cgroup scope
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -647,8 +638,8 @@ service MeshInit {
   // to its `cgroup.procs`. Existing memory charges stay with the prior cgroup.
   // Returns an empty success acknowledgement.
   rpc MoveProcess(MeshInitMoveProcessRequest) returns (Empty) {
-    option (fval.method) = "move_process";
-    option (fval.method_id) = 13;
+    option (mesh.api.id) = 13;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Start a terminal, managed template, or compartment with attached file descriptors
   // Supports three mutually exclusive modes using attached `SCM_RIGHTS` file
@@ -674,8 +665,7 @@ service MeshInit {
   //   `freeze`, or `unfreeze` that instance. Admission failures match fixed
   //   templates.
   rpc StartTerminal(MeshInitStartTerminalRequest) returns (Empty) {
-    option (fval.method) = "start_terminal";
-    option (fval.method_id) = 16;
+    option (mesh.api.id) = 16;
   }
   // Register an attached namespace descriptor for a running service
   // Requires exactly 1 attached `SCM_RIGHTS` namespace file descriptor.
@@ -684,8 +674,7 @@ service MeshInit {
   // emits `net.event` hooks and broadcasts, and attaches the configured network
   // backend when applicable. Returns `{name, kind, registered: true}`.
   rpc RegisterNamespace(MeshInitRegisterNamespaceRequest) returns (Empty) {
-    option (fval.method) = "register_namespace";
-    option (fval.method_id) = 17;
+    option (mesh.api.id) = 17;
   }
   // Replace the mesh-init process in place with optional root switch
   // Requires `root` (0) on a root supervisor, or `root` / daemon UID when
@@ -699,8 +688,8 @@ service MeshInit {
   // default), switches root if requested, and executes the new binary
   // preserving PID (including PID 1).
   rpc Pivot(MeshInitPivotRequest) returns (Empty) {
-    option (fval.method) = "pivot";
-    option (fval.method_id) = 18;
+    option (mesh.api.id) = 18;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Queue activation context for the next socket-activated connection
   // Owner-scoped to the target service's UID/GID (or privileged UID); for
@@ -712,8 +701,7 @@ service MeshInit {
   // subject to `control.request` policy hooks. Returns an empty success
   // acknowledgement.
   rpc PrepareActivation(MeshInitPrepareActivationRequest) returns (Empty) {
-    option (fval.method) = "prepare_activation";
-    option (fval.method_id) = 19;
+    option (mesh.api.id) = 19;
   }
   // Resize an active PTY terminal session
   // Updates window dimensions for an active PTY session started via
@@ -722,8 +710,7 @@ service MeshInit {
   // unprivileged). Returns `{terminal_id}`; fails if the session is unknown,
   // caller is unauthorized, or session has no PTY.
   rpc TerminalResize(MeshInitTerminalResizeRequest) returns (Empty) {
-    option (fval.method) = "terminal_resize";
-    option (fval.method_id) = 20;
+    option (mesh.api.id) = 20;
   }
   // Send a control command or signal to an active terminal session
   // Allowed for the session owner (launching UID) or daemon admin
@@ -731,24 +718,21 @@ service MeshInit {
   // `"close"` and `"hup"` send `SIGHUP`; `"signal"` sends `data.signal`.
   // Returns `{terminal_id, pid, signal}`.
   rpc TerminalCommand(MeshInitTerminalCommandRequest) returns (Empty) {
-    option (fval.method) = "terminal_command";
-    option (fval.method_id) = 21;
+    option (mesh.api.id) = 21;
   }
   // Return a single process record without cgroup expansion
   // Read-only (blocked for compartment peers). Returns a single `ProcessInfo`
   // record for `pid` without cgroup or parent-cgroup expansion. Fails if the
   // PID does not exist.
   rpc ProcessOnly(MeshInitProcessOnlyRequest) returns (Empty) {
-    option (fval.method) = "process_only";
-    option (fval.method_id) = 22;
+    option (mesh.api.id) = 22;
   }
   // List process records for PIDs in a cgroup directory
   // Read-only (blocked for compartment peers). Takes a full cgroup v2 directory
   // path and returns an array of `ProcessInfo` records for PIDs listed in its
   // `cgroup.procs` (empty array if unreadable or empty).
   rpc CgroupProcs(MeshInitCgroupProcsRequest) returns (Empty) {
-    option (fval.method) = "cgroup_procs";
-    option (fval.method_id) = 23;
+    option (mesh.api.id) = 23;
   }
   // Write to /proc/<pid>/clear_refs
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -756,8 +740,8 @@ service MeshInit {
   // `"1"`–`"6"` (or `"1"` through `"5"` sequentially for `"7"`) to
   // `/proc/<pid>/clear_refs`. Returns `{message}`.
   rpc ClearRefs(MeshInitClearRefsRequest) returns (Empty) {
-    option (fval.method) = "clear_refs";
-    option (fval.method_id) = 24;
+    option (mesh.api.id) = 24;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Stop or continue a single process via SIGSTOP or SIGCONT
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -766,8 +750,8 @@ service MeshInit {
   // cgroup and bypasses managed service lifecycle state. Returns an empty
   // success acknowledgement.
   rpc FreezeProcess(MeshInitFreezeProcessRequest) returns (Empty) {
-    option (fval.method) = "freeze_process";
-    option (fval.method_id) = 25;
+    option (mesh.api.id) = 25;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Freeze or thaw a cgroup directory directly
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -777,8 +761,8 @@ service MeshInit {
   // service lifecycle state and notifications. Returns an empty success
   // acknowledgement.
   rpc FreezeCgroup(MeshInitFreezeCgroupRequest) returns (Empty) {
-    option (fval.method) = "freeze_cgroup";
-    option (fval.method_id) = 26;
+    option (mesh.api.id) = 26;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Add, remove, or list runtime configuration directories
   // `action` selects `"list"` (default, read-only), `"add"`, or `"remove"`.
@@ -793,8 +777,7 @@ service MeshInit {
   // so future reloads ignore it, and returns `{action: "remove", dir, stopped,
   // removed, changed, dirs}`. `"list"` returns `{dirs}`.
   rpc ConfigDir(MeshInitConfigDirRequest) returns (Empty) {
-    option (fval.method) = "config_dir";
-    option (fval.method_id) = 27;
+    option (mesh.api.id) = 27;
   }
   // Inject a system, device, network, job, or custom event
   // Requires `root` (0) or `admin` (2900) on a root supervisor, or `root` /
@@ -807,8 +790,8 @@ service MeshInit {
   // conditions, and invoke matching handlers. Returns `{name, source, verdict,
   // chains_evaluated, outputs, mutations, device_dispatched, net_dispatched}`.
   rpc Event(MeshInitEventRequest) returns (Empty) {
-    option (fval.method) = "event";
-    option (fval.method_id) = 28;
+    option (mesh.api.id) = 28;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
   // Register, unregister, or list kernel and service event handlers
   // `action` selects `"list"` (default), `"register"`, or `"unregister"`.
@@ -823,8 +806,7 @@ service MeshInit {
   // containing active declarative and dynamic descriptors visible to the
   // caller.
   rpc Handler(MeshInitHandlerRequest) returns (Empty) {
-    option (fval.method) = "handler";
-    option (fval.method_id) = 29;
+    option (mesh.api.id) = 29;
   }
   // Register a periodic, delayed, deadline-bounded, or event-triggered job
   // Available to local peers (including compartment UIDs `10000`–`19999`,
@@ -846,8 +828,7 @@ service MeshInit {
   // target any unit. Returns `MeshInitScheduleJobResponse` (`{scheduled: true,
   // name}`) acknowledging admission only.
   rpc ScheduleJob(JobSpec) returns (MeshInitScheduleJobResponse) {
-    option (fval.method) = "schedule_job";
-    option (fval.method_id) = 30;
+    option (mesh.api.id) = 30;
   }
   // Remove a job submitted by this UID
   // Removes the named job and any auto-persisted definition/pending work from
@@ -855,16 +836,14 @@ service MeshInit {
   // (`{cancelled: bool}`, `false` if absent). Already-running instances of the
   // job are not terminated.
   rpc CancelJob(MeshInitCancelJobRequest) returns (MeshInitCancelJobResponse) {
-    option (fval.method) = "cancel_job";
-    option (fval.method_id) = 31;
+    option (mesh.api.id) = 31;
   }
   // List this UID's scheduled jobs
   // Returns `MeshInitListJobsResponse` (`{jobs}`) containing `JobStatus`
   // entries owned by the calling UID (`name`, `state`, `work_count`,
   // `failures`, `next_eligible` Unix timestamp in seconds or null).
   rpc ListJobs(Empty) returns (MeshInitListJobsResponse) {
-    option (fval.method) = "list_jobs";
-    option (fval.method_id) = 32;
+    option (mesh.api.id) = 32;
   }
   // Queue a work item for the next eligible run of a job
   // Appends a `WorkItem` (`id` without commas, optional string map `data`,
@@ -873,8 +852,7 @@ service MeshInit {
   // Dispatched runs receive queued items via `MESH_JOB_WORK_ITEMS` and
   // `MESH_JOB_WORK_JSON`; failed runs retain their work items.
   rpc EnqueueWork(MeshInitEnqueueWorkRequest) returns (MeshInitEnqueueWorkResponse) {
-    option (fval.method) = "enqueue_work";
-    option (fval.method_id) = 33;
+    option (mesh.api.id) = 33;
   }
   // Report results for the submitting UID's running job
   // Reports completion status and optional `WorkResult` (`data` string map and
@@ -883,7 +861,6 @@ service MeshInit {
   // per run; process exit completes the run even without a report (nonzero exit
   // requests a retry).
   rpc JobFinished(MeshInitJobFinishedRequest) returns (MeshInitJobFinishedResponse) {
-    option (fval.method) = "job_finished";
-    option (fval.method_id) = 34;
+    option (mesh.api.id) = 34;
   }
 }

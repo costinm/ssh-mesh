@@ -81,13 +81,6 @@ fn spawn_daemon(
     ChildGuard::new(child)
 }
 
-fn extract_proto_option_str<'a>(block: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("option ({key}) = \"");
-    let start = block.find(&needle)? + needle.len();
-    let end = block[start..].find('"')?;
-    Some(&block[start..start + end])
-}
-
 fn extract_proto_option_u32(block: &str, key: &str) -> Option<u32> {
     let needle = format!("option ({key}) = ");
     let start = block.find(&needle)? + needle.len();
@@ -95,7 +88,22 @@ fn extract_proto_option_u32(block: &str, key: &str) -> Option<u32> {
     block[start..start + end].trim().parse().ok()
 }
 
-fn proto_field_json_type(decl: &str, opt: Option<&str>) -> &'static str {
+fn pascal_to_snake(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn proto_field_json_type(decl: &str, _opt: Option<&str>) -> &'static str {
     let tokens: Vec<&str> = decl.split_whitespace().collect();
     if tokens.first().copied() == Some("repeated") {
         return "array";
@@ -108,15 +116,7 @@ fn proto_field_json_type(decl: &str, opt: Option<&str>) -> &'static str {
     } else {
         ""
     };
-    if let Some(opt) = opt {
-        if opt.contains("fval.type") && opt.contains("\"object\"") {
-            return "object";
-        }
-        if opt.contains("fval.type") && opt.contains("\"array\"") {
-            return "array";
-        }
-    }
-    if ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if ty == "google.protobuf.Value" || ty.starts_with(|c: char| c.is_ascii_uppercase()) {
         return "object";
     }
     match ty {
@@ -171,21 +171,22 @@ fn load_tools_catalog() -> mesh::tagged::TaggedCatalog {
     let svc_start = stripped.find("service MeshInit").expect("service MeshInit");
     let svc_rest = &stripped[svc_start..];
     let svc_body = &svc_rest[svc_rest.find('{').expect("opening brace") + 1..];
-    let comp_name = extract_proto_option_str(svc_body, "fval.component").expect("component");
-    let comp_id = extract_proto_option_u32(svc_body, "fval.component_id").expect("component_id");
+    let comp_name = "mesh-init";
+    let comp_id = extract_proto_option_u32(svc_body, "mesh.api.component_id").expect("component_id");
 
     let mut tools = Vec::new();
     let mut rpc_cursor = svc_body;
     while let Some(pos) = rpc_cursor.find("rpc ") {
         let after = &rpc_cursor[pos + "rpc ".len()..];
         let open_paren = after.find('(').expect("open paren");
+        let rpc_name = after[..open_paren].trim();
         let close_paren = open_paren + 1 + after[open_paren + 1..].find(')').expect("close paren");
         let req_msg = after[open_paren + 1..close_paren].trim();
         let block_open = close_paren + 1 + after[close_paren + 1..].find('{').expect("block open");
         let block_close = block_open + 1 + after[block_open + 1..].find('}').expect("block close");
         let block = &after[block_open + 1..block_close];
-        let method_name = extract_proto_option_str(block, "fval.method").expect("method");
-        let method_id = extract_proto_option_u32(block, "fval.method_id").expect("method_id");
+        let method_name = pascal_to_snake(rpc_name);
+        let method_id = extract_proto_option_u32(block, "mesh.api.id").expect("method_id");
 
         let mut props = serde_json::Map::new();
         if req_msg != "Empty" {

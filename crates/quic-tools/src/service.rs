@@ -1,6 +1,6 @@
 //! Tagged-CBOR wire contract and response reader for the `probe` service (`component = 8`).
 //!
-//! Specification: `crates/quic-tools/API.md`.
+//! Specification: `proto/probe.proto`.
 
 use alloc::vec::Vec;
 use fval::wire::{Decoder, Encoder, Token};

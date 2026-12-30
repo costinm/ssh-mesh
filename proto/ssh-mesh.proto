@@ -3,7 +3,9 @@ syntax = "proto3";
 
 package mesh.ssh_mesh;
 
-option (fval.package) = "mesh.ssh-mesh";
+import "c.proto";
+import "google/api/field_behavior.proto";
+import "mesh/api/annotations.proto";
 
 // Parameters for reloading HTTPS TLS server certificates without restarting ssh-mesh.
 // Persistent certificate paths are configured in the ssh-mesh node config
@@ -11,6 +13,7 @@ option (fval.package) = "mesh.ssh-mesh";
 // are transient for the running process lifetime unless written to config.
 message SshMeshCertsReloadRequest {
   // Optional non-empty list of PEM certificate file paths replacing the active set; omit to reread the startup or previously installed paths.
+  // @mcp: Optional list of PEM certificate file paths to load instead of rereading existing paths.
   repeated string certificates = 1;
 }
 
@@ -25,13 +28,17 @@ message SshMeshCertsReloadResponse {
 // node config (/home/ssh-mesh/etc, $HOME/etc, or SSH_MESH_CONFIG). Connections
 // created via this RPC are transient and do not modify config files.
 message SshMeshSshcConnectRequest {
-  // Required. Remote SSH hostname, SSH config alias, or IP address.
-  string host = 1;
+  // Remote SSH hostname, SSH config alias, or IP address.
+  // @mcp: Remote SSH hostname, SSH config alias, or IP address to connect to.
+  string host = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional remote SSH TCP port (0 or omitted uses SSH config or default port).
-  uint32 port = 2 [(fval.type) = "u16"];
+  // @mcp: Optional remote SSH TCP port (omit or 0 for SSH config / default 22).
+  uint32 port = 2 [(c.type) = "u16"];
   // Optional remote SSH username (omitted or empty uses SSH config or default user).
+  // @mcp: Optional remote SSH username (omit for SSH config / default user).
   string user = 3;
   // Optional expected server public key in OpenSSH format; omit or pass empty string to verify via CA certificate, saved discovery key, or Trust-On-First-Use (TOFU).
+  // @mcp: Optional expected OpenSSH host public key for strict pinning.
   string server_key = 4;
 }
 
@@ -51,11 +58,11 @@ message SshForwardSpec {
   // Address to bind for listening (defaults to "127.0.0.1" when omitted or empty).
   string bind_address = 1;
   // Listening port (local port for "local" forwards; remote port for "remote" forwards; 0 requests an ephemeral port).
-  uint32 port = 2 [(fval.type) = "u16"];
+  uint32 port = 2 [(c.type) = "u16"];
   // Forwarding destination host (remote host for "local" forwards; local host for "remote" forwards).
   string host = 3;
   // Forwarding destination port (remote port for "local" forwards; local port for "remote" forwards).
-  uint32 host_port = 4 [(fval.type) = "u16"];
+  uint32 host_port = 4 [(c.type) = "u16"];
 }
 
 // Parameters for executing a command, subsystem, or shell over an outbound SSH
@@ -67,7 +74,7 @@ message SshMeshSshcExecRequest {
   // Optional remote SSH hostname or SSH config alias when cid is omitted or 0.
   string target_host = 2;
   // Optional remote SSH TCP port when connecting via target_host (0 uses SSH config or default port 22).
-  uint32 target_port = 3 [(fval.type) = "u16"];
+  uint32 target_port = 3 [(c.type) = "u16"];
   // Optional remote SSH username when connecting via target_host.
   string user = 4;
   // Optional expected server public key in OpenSSH format when connecting via target_host.
@@ -85,7 +92,7 @@ message SshMeshSshcExecRequest {
   // PTY height in rows (defaults to 24).
   uint32 row_height = 11;
   // Number of attached SCM_RIGHTS FDs: 3 (stdin, stdout, stderr matching ControlMaster mux), 1 (shared stdio/PTY), or 0/omitted (FVal stream mode).
-  uint32 fd_count = 12 [(fval.type) = "u8"];
+  uint32 fd_count = 12 [(c.type) = "u8"];
 }
 
 // Completion summary (1-FD / 3-FD modes) or pre-body header (stream mode) for sshc_exec.
@@ -104,25 +111,32 @@ message SshMeshSshcExecResponse {
 // or restarts.
 message SshMeshSshcForwardRequest {
   // Optional existing connection ID from sshc_connect (0 or omitted to reuse or auto-connect via target_host).
+  // @mcp: Existing SSH connection ID from sshc_connect (omit or 0 to connect via target_host).
   uint64 cid = 1;
   // Optional remote SSH hostname or SSH config alias when cid is omitted or 0.
+  // @mcp: Remote SSH hostname or alias when cid is omitted.
   string target_host = 2;
   // Optional remote SSH TCP port when connecting via target_host (0 uses SSH config or default port 22).
-  uint32 target_port = 3 [(fval.type) = "u16"];
+  // @mcp: Optional remote SSH TCP port when connecting via target_host.
+  uint32 target_port = 3 [(c.type) = "u16"];
   // Optional remote SSH username when connecting via target_host.
+  // @mcp: Optional remote SSH username when connecting via target_host.
   string user = 4;
   // Optional expected server public key in OpenSSH format when connecting via target_host.
+  // @mcp: Optional expected OpenSSH host public key.
   string server_key = 5;
   // Forward direction: "local" (listen locally, dial remotely) or "remote" (listen remotely, dial locally).
-  string direction = 6;
+  // @mcp: Forward direction: "local" or "remote".
+  string direction = 6 [(google.api.field_behavior) = REQUIRED];
   // Forward bind/target specification matching LocalForwardConfig / RemoteForwardConfig.
-  SshForwardSpec forward = 7;
+  // @mcp: Bind address/port and destination host/port specification.
+  SshForwardSpec forward = 7 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Result of establishing a transient local or remote TCP port forward.
 message SshMeshSshcForwardResponse {
   // Actual bound listening port (local port for "local"; server-assigned remote port for "remote").
-  uint32 actual_port = 1 [(fval.type) = "u16"];
+  uint32 actual_port = 1 [(c.type) = "u16"];
   // SSH client connection ID carrying the forward.
   uint64 id = 2;
 }
@@ -136,9 +150,10 @@ message SshMeshSshcForwardResponse {
 // and must not be reused. Manual `sshc` REST endpoints are deprecated in favor
 // of auto-translated JSON-to-FVal calls against this contract.
 service SshMesh {
-  option (fval.component) = "ssh-mesh";
-  option (fval.component_id) = 4;
-  // Reload HTTPS server certificates atomically without restarting
+  option (mesh.api.component_id) = 4;
+
+  // Reload HTTPS server certificates atomically without restarting.
+  //
   // Local admin RPC available on peer-UID-authorized IPC control sockets. Omit
   // `certificates` to reread the paths discovered at startup or installed by
   // the last successful reload; supply a non-empty list of certificate paths to
@@ -149,12 +164,14 @@ service SshMesh {
   // key-match error leaves the active certificate set unchanged and returns an
   // error. Existing TLS connections remain open; new TLS handshakes use the
   // replacement set. Legacy alias `certs/reload` is also accepted.
+  // @mcp: Reload HTTPS TLS server certificates on ssh-mesh without restarting.
   rpc CertsReload(SshMeshCertsReloadRequest) returns (SshMeshCertsReloadResponse) {
-    option (fval.method) = "certs_reload";
-    option (fval.method_id) = 2;
-    option (fval.method_options) = "{\"mcp\":true}";
+    option (mesh.api.id) = 2;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
-  // Open an outbound SSH client connection
+
+  // Open an outbound SSH client connection.
+  //
   // Local admin RPC available on peer-UID-authorized IPC control sockets.
   // Resolves optional `port` and `user` defaults from SSH config when omitted,
   // validates the server host key (CA certificate if configured and presented,
@@ -163,32 +180,35 @@ service SshMesh {
   // assigned connection `id`. Fails with an error if `host` is missing,
   // connection/handshake fails, host key verification fails, or authentication
   // is rejected. Legacy alias `sshc/connect` is also accepted.
+  // @mcp: Open a transient outbound SSH client connection and return its connection ID.
   rpc SshcConnect(SshMeshSshcConnectRequest) returns (SshMeshSshcConnectResponse) {
-    option (fval.method) = "sshc_connect";
-    option (fval.method_id) = 3;
-    option (fval.method_options) = "{\"mcp\":true}";
+    option (mesh.api.id) = 3;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
-  // Execute a remote command, subsystem, or shell via FDs or streaming
-  // Local admin RPC over `SOCK_SEQPACKET` (`execution=stream`) avoiding
-  // unbounded buffered stdout/stderr strings. Uses ControlMaster-equivalent
-  // session setup (`pty`, `subsystem`, `term`, `col_width`, `row_height`).
-  // Attach 3 `SCM_RIGHTS` FDs (stdin, stdout, stderr) for `fd_count=3`, 1 shared
-  // stdio/PTY FD for `fd_count=1`, or omit FDs (`fd_count=0`) to stream packets
-  // bidirectionally after the pre-body response header.
-  rpc SshcExec(SshMeshSshcExecRequest) returns (SshMeshSshcExecResponse) {
-    option (fval.method) = "sshc_exec";
-    option (fval.method_id) = 4;
-    option (fval.execution) = "stream";
+
+  // Execute a remote command, subsystem, or shell via FDs or streaming.
+  //
+  // Local admin RPC over `SOCK_SEQPACKET` avoiding unbounded buffered
+  // stdout/stderr strings. Uses ControlMaster-equivalent session setup (`pty`,
+  // `subsystem`, `term`, `col_width`, `row_height`). Attach 3 `SCM_RIGHTS` FDs
+  // (stdin, stdout, stderr) for `fd_count=3`, 1 shared stdio/PTY FD for
+  // `fd_count=1`, or omit FDs (`fd_count=0`) to stream packets bidirectionally
+  // after the pre-body response header.
+  rpc SshcExec(stream SshMeshSshcExecRequest) returns (stream SshMeshSshcExecResponse) {
+    option (mesh.api.id) = 4;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
-  // Add a transient local or remote TCP port forward to an SSH client session
+
+  // Add a transient local or remote TCP port forward to an SSH client session.
+  //
   // Local admin RPC available on peer-UID-authorized IPC control sockets.
   // Matches `LocalForwardConfig` / `RemoteForwardConfig` (`bind_address`,
   // `port`, `host`, `host_port`). Does not persist to the ssh-mesh node config;
   // persistent forwards belong under `clients.<name>.local_forward` or
   // `clients.<name>.remote_forward`.
+  // @mcp: Establish a transient local or remote TCP port forward over an SSH session.
   rpc SshcForward(SshMeshSshcForwardRequest) returns (SshMeshSshcForwardResponse) {
-    option (fval.method) = "sshc_forward";
-    option (fval.method_id) = 5;
-    option (fval.method_options) = "{\"mcp\":true}";
+    option (mesh.api.id) = 5;
+    option (mesh.api.access) = ACCESS_ADMIN;
   }
 }
