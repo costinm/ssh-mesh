@@ -14,7 +14,7 @@ cd "$REPO"
 
 cfg="$REPO/.cargo/config.toml"
 hook_src="$REPO/scripts/pre-commit.sh"
-UPSTREAM_CRATES='^(fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel|nix-composefs|cfs-9p|cfs-cas|cfs-oci|cfs-sig|composefs|composefs-sync|fs-verity|mnt-rt)$'
+UPSTREAM_CRATES='^(fval|frpc|fval-convert|fval-gen|micro-cel|nix-composefs|cfs-9p|cfs-cas|cfs-oci|cfs-sig|composefs|composefs-sync|fs-verity|mnt-rt)$'
 
 resolve_fval() {
     local dir="${FVAL_DIR:-}"
@@ -149,7 +149,6 @@ on)
 [patch."$url"]
 fval = { path = "$dir/crates/fval" }
 frpc = { path = "$dir/crates/frpc" }
-fval-schema = { path = "$dir/crates/fval-schema" }
 fval-convert = { path = "$dir/crates/fval-convert" }
 fval-gen = { path = "$dir/crates/fval-gen" }
 micro-cel = { path = "$dir/crates/cel" }

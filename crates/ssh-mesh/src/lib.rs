@@ -275,11 +275,7 @@ pub struct MeshNodeConfig {
     /// Trusted SSH listener over a Unix domain socket.
     pub trusted_uds_path: Option<PathBuf>,
 
-    /// Path to the sftp server binary. Not using built-in to
-    /// keep server isolated.
-    pub sftp_server_path: Option<String>,
-
-    /// Root directory for SFTP access.
+    /// Root directory for built-in SFTP access (`SFTP_ROOT` overrides).
     pub sftp_root: Option<PathBuf>,
 
     /// Optional list of authorized public keys (OpenSSH format lines).
@@ -329,6 +325,10 @@ pub struct MeshNodeConfig {
     /// list. Defaults to `<acme_home>/.local/share/caddy/certificates`.
     #[serde(default)]
     pub cert_dir: Option<PathBuf>,
+    /// PEM CA bundle file used to verify mTLS client certificates on HTTPS listeners.
+    /// `SSH_MESH_HTTPS_CA` overrides; defaults to `<base_dir>/authorized_cas`.
+    #[serde(default)]
+    pub https_ca: Option<PathBuf>,
     /// Authentication of the HTTP(S) listeners. See [`httpauth`].
     #[serde(default)]
     pub http_auth: httpauth::HttpAuthConfig,
@@ -391,6 +391,34 @@ pub struct MeshNodeConfig {
     /// CEL trigger chains attached to node routing, HTTP ingress, and SSH policy hooks.
     #[serde(default)]
     pub triggers: Vec<mesh::hooks::TriggerConfig>,
+
+    /// OpenSSH client config file path loaded by `sshc` (`SSH_CONFIG` overrides; default `<base_dir>/config`).
+    #[serde(default)]
+    pub ssh_config: Option<PathBuf>,
+
+    /// Directory holding OpenSSH ControlMaster mux sockets managed by `sshc` (`SSH_MUX` overrides).
+    #[serde(default)]
+    pub ssh_mux: Option<PathBuf>,
+
+    /// External mesh services exposed over the HTTP gateway (`catalog -> target`; `SSH_MESH_MESH_SERVICES` overrides).
+    #[serde(default)]
+    pub mesh_services: HashMap<String, String>,
+
+    /// Development directory overriding embedded web-admin static assets (`MESH_HTTP_WEB_DIR` overrides).
+    #[serde(default)]
+    pub web_dir: Option<PathBuf>,
+
+    /// Serve trusted SSH directly on stdin/stdout (`SSH_MESH_TRUSTED_STDIO` overrides).
+    #[serde(default)]
+    pub trusted_stdio: bool,
+
+    /// Target Unix UID for foreground `ssh-mesh <cmd>` wrapper mode (`EXEC_USER` overrides; default 1000).
+    #[serde(default)]
+    pub exec_user: Option<u32>,
+
+    /// Generic process logging and tracing settings (`[logging]`).
+    #[serde(default)]
+    pub logging: mesh::logging::LogConfig,
 }
 
 pub trait MeshListener: Send + Sync {
@@ -453,8 +481,6 @@ pub struct ConnectedClientInfo {
 #[derive(Clone)]
 pub struct AppState {
     pub ssh_server: Arc<MeshNode>,
-    // Deprecated: replaced by router::Router / http_ingress; kept until the new path is validated.
-    pub target_http_address: Option<String>,
     pub ssh_client_manager: Arc<sshc::SshClientManager>,
     /// Optional development asset root, confined by the admin asset handler.
     /// Embedded assets remain the production fallback.
@@ -565,17 +591,15 @@ impl MeshNode {
             }
         };
 
-        // Read CA keys from env vars (SSH_AUTHORIZED_CAS, SSH_CA_KEYS)
-        for env_var in &["SSH_AUTHORIZED_CAS", "SSH_CA_KEYS"] {
-            if let Ok(content) = std::env::var(env_var) {
-                if !content.trim().is_empty() {
-                    match crate::auth::parse_authorized_cas_content(&content) {
-                        Ok(cas) => {
-                            info!("Loaded {} CA keys from {} env var", cas.len(), env_var);
-                            ca_keys_vec.extend(cas);
-                        }
-                        Err(e) => error!("Failed to parse {} env var: {}", env_var, e),
+        // Read CA keys from SSH_AUTHORIZED_CAS env var
+        if let Ok(content) = std::env::var("SSH_AUTHORIZED_CAS") {
+            if !content.trim().is_empty() {
+                match crate::auth::parse_authorized_cas_content(&content) {
+                    Ok(cas) => {
+                        info!("Loaded {} CA keys from SSH_AUTHORIZED_CAS env var", cas.len());
+                        ca_keys_vec.extend(cas);
                     }
+                    Err(e) => error!("Failed to parse SSH_AUTHORIZED_CAS env var: {}", e),
                 }
             }
         }
@@ -677,10 +701,11 @@ impl MeshNode {
             hooks: hooks.clone(),
         });
 
-        let config_dir = cfg
-            .config_dir
-            .clone()
-            .or_else(|| std::env::var("SSH_MESH_CONFIG").ok().map(PathBuf::from))
+        let config_dir = std::env::var("SSH_MESH_CONFIG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| cfg.config_dir.clone())
             .unwrap_or_else(|| mesh::paths::AppPaths::for_accessible_app("ssh-mesh").etc);
         let master_secret = match crate::auth::MasterSecret::load_or_generate(&base_dir) {
             Ok(secret) => secret,
@@ -695,11 +720,15 @@ impl MeshNode {
                 crate::auth::MasterSecret::from_bytes(bytes)
             }
         };
-        let quic_require_auth = cfg.quic_require_auth
-            || matches!(
-                std::env::var("SSH_MESH_QUIC_REQUIRE_AUTH").ok().as_deref(),
-                Some("1" | "true" | "yes")
-            );
+        let quic_require_auth = match std::env::var("SSH_MESH_QUIC_REQUIRE_AUTH") {
+            Ok(v) => {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("1")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+            }
+            Err(_) => cfg.quic_require_auth,
+        };
         let quic_identity = peers::NodeQuicIdentity::new(
             &keys,
             &master_secret,
@@ -799,12 +828,13 @@ impl MeshNode {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
 
-    /// Convenience accessor for ssh-mesh config directory.
+    /// Convenience accessor for ssh-mesh config directory (`SSH_MESH_CONFIG` overrides config).
     pub fn config_dir(&self) -> PathBuf {
-        self.cfg
-            .config_dir
-            .clone()
-            .or_else(|| std::env::var("SSH_MESH_CONFIG").ok().map(PathBuf::from))
+        std::env::var("SSH_MESH_CONFIG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.cfg.config_dir.clone())
             .unwrap_or_else(|| mesh::paths::AppPaths::for_accessible_app("ssh-mesh").etc)
     }
 
@@ -818,16 +848,13 @@ impl MeshNode {
         self.cfg.http_port
     }
 
-    /// Convenience accessor for sftp_server_path from config.
-    pub fn sftp_server_path(&self) -> Option<&str> {
-        self.cfg.sftp_server_path.as_deref()
-    }
-
-    /// Convenience accessor for sftp_root from config, defaulting to base_dir.
+    /// Convenience accessor for sftp_root (`SFTP_ROOT` overrides config, defaulting to `base_dir`).
     pub fn sftp_root(&self) -> PathBuf {
-        self.cfg
-            .sftp_root
-            .clone()
+        std::env::var("SFTP_ROOT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.cfg.sftp_root.clone())
             .unwrap_or_else(|| self.base_dir())
     }
 }
@@ -1017,7 +1044,6 @@ mod tests {
     #[test]
     fn test_mesh_node_config_default() {
         let cfg = MeshNodeConfig::default();
-        assert!(cfg.sftp_server_path.is_none());
         assert!(cfg.sftp_root.is_none());
         assert!(cfg.base_dir.is_none());
         assert!(cfg.ssh_port.is_none());
@@ -1026,6 +1052,13 @@ mod tests {
         assert!(cfg.ca_keys.is_none());
         assert!(cfg.auth.is_none());
         assert!(cfg.clients.is_empty());
+        assert!(cfg.https_ca.is_none());
+        assert!(cfg.ssh_config.is_none());
+        assert!(cfg.ssh_mux.is_none());
+        assert!(cfg.mesh_services.is_empty());
+        assert!(cfg.web_dir.is_none());
+        assert!(!cfg.trusted_stdio);
+        assert!(cfg.exec_user.is_none());
     }
 
     #[test]
@@ -1036,14 +1069,11 @@ mod tests {
             .expect("Failed to create temp dir");
         let base_dir = temp_dir.path().to_path_buf();
 
-        let json_content = r#"{"sftp_server_path": "/usr/lib/sftp-server"}"#;
+        let json_content = r#"{"sftp_root": "/srv/sftp"}"#;
         std::fs::write(base_dir.join("mesh.json"), json_content).unwrap();
 
         let cfg = MeshNode::load_config(&base_dir);
-        assert_eq!(
-            cfg.sftp_server_path,
-            Some("/usr/lib/sftp-server".to_string())
-        );
+        assert_eq!(cfg.sftp_root, Some(PathBuf::from("/srv/sftp")));
     }
 
     #[test]
@@ -1054,14 +1084,11 @@ mod tests {
             .expect("Failed to create temp dir");
         let base_dir = temp_dir.path().to_path_buf();
 
-        let yaml_content = "sftp_server_path: /usr/lib/sftp-server\n";
+        let yaml_content = "sftp_root: /srv/sftp\n";
         std::fs::write(base_dir.join("mesh.yaml"), yaml_content).unwrap();
 
         let cfg = MeshNode::load_config(&base_dir);
-        assert_eq!(
-            cfg.sftp_server_path,
-            Some("/usr/lib/sftp-server".to_string())
-        );
+        assert_eq!(cfg.sftp_root, Some(PathBuf::from("/srv/sftp")));
     }
 
     #[test]

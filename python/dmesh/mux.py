@@ -1,4 +1,4 @@
-"""OpenSSH ControlMaster mux client used by the mesh binary baseline."""
+"""OpenSSH ControlMaster v4 mux client."""
 
 import array
 import socket

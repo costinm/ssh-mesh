@@ -210,83 +210,71 @@ impl TaggedSchema {
         Ok(catalog)
     }
 
-    /// Read an `fval-schema/1` or legacy `mesh-api/1`/`mesh-api/2` catalog (`api.json` or decoded `api.cbor`).
+    /// Read an `fval-schema/1` JSON catalog (`api.json`).
     pub fn from_api_json(value: &Value) -> Result<Self> {
-        if let Ok(doc) = crate::catalog::parse_schema_doc_json(value) {
-            return Ok(Self::from_schema_doc(&doc));
+        if let Ok(schema) = crate::api_schema::schema_from_json(value) {
+            return Ok(Self::from_schema(&schema));
         }
         let tools = crate::catalog::tools_from_api_json(value)?;
         Self::from_tools_json(&Value::Array(tools))
     }
 
-    /// Read a binary `api.cbor` catalog (`fval-schema/1` or legacy `mesh-api/2`/`mesh-api/1`).
+    /// Read a binary `schema.fval` (FVal4/FVal2 `fval::schema::Schema`).
     pub fn from_api_cbor(bytes: &[u8]) -> Result<Self> {
-        if let Ok(doc) = crate::catalog::decode_schema_doc_binary(bytes) {
-            return Ok(Self::from_schema_doc(&doc));
+        if let Ok(schema) = crate::api_schema::decode_schema_bytes(bytes) {
+            return Ok(Self::from_schema(&schema));
         }
         let value = crate::cbor::decode_flat_value_bytes(bytes)?;
         Self::from_api_json(&value)
     }
 
-    /// Build the public translation schema from a canonical `fval-schema/1` [`SchemaDoc`].
+    /// Build the public translation schema from a canonical FVal 1.0 [`crate::api_schema::Schema`].
     ///
-    /// Non-public methods (`visibility != "public"`) are omitted to match
-    /// `SchemaDoc::to_tools_json`.
-    pub fn from_schema_doc(doc: &crate::api_schema::SchemaDoc) -> Self {
-        let components_by_name: BTreeMap<&str, u32> = doc
-            .components
-            .iter()
-            .filter_map(|component| component.index.map(|idx| (component.name.as_str(), idx)))
-            .collect();
-        let types_by_name: BTreeMap<&str, &crate::api_schema::TypeDef> = doc
-            .types
-            .iter()
-            .map(|ty| (ty.name.as_str(), ty))
-            .collect();
-
+    /// Non-public methods (`LOCAL`, `PRIVATE`, `INTERNAL`) are omitted.
+    pub fn from_schema(schema: &crate::api_schema::Schema) -> Self {
         let mut catalog = Self::default();
-        for method in &doc.methods {
-            if method.visibility != "public" {
-                continue;
+        for svc in &schema.services {
+            let svc_snake = crate::api_schema::to_snake_case(&svc.name);
+            let component = svc
+                .id
+                .map(NameOrTag::Tag)
+                .unwrap_or_else(|| NameOrTag::Name(svc_snake.clone()));
+            for method in &svc.methods {
+                if crate::api_schema::is_hidden_visibility(method) {
+                    continue;
+                }
+                let meth_snake = crate::api_schema::to_snake_case(&method.name);
+                let method_id = if method.id != 0 {
+                    NameOrTag::Tag(method.id)
+                } else {
+                    NameOrTag::Name(meth_snake.clone())
+                };
+                let fields = method
+                    .request_type
+                    .and_then(|idx| schema.types.get(idx as usize))
+                    .map(|td| fields_from_typedef(td, &schema.types))
+                    .unwrap_or_default();
+                let response_fields = method
+                    .response_type
+                    .and_then(|idx| schema.types.get(idx as usize))
+                    .map(|td| fields_from_typedef(td, &schema.types))
+                    .unwrap_or_default();
+                let key = if svc_snake.is_empty() {
+                    meth_snake
+                } else {
+                    format!("{svc_snake}.{meth_snake}")
+                };
+                catalog.methods.insert(
+                    key,
+                    MethodSchema {
+                        component: component.clone(),
+                        method: method_id,
+                        fields,
+                        response_fields,
+                        positional: Vec::new(),
+                    },
+                );
             }
-            let component_idx = method
-                .component_index
-                .or_else(|| components_by_name.get(method.component.as_str()).copied());
-            let component = component_idx
-                .map(NameOrTag::Tag)
-                .unwrap_or_else(|| NameOrTag::Name(method.component.clone()));
-            let method_id = method
-                .index
-                .map(NameOrTag::Tag)
-                .unwrap_or_else(|| NameOrTag::Name(method.method.clone()));
-
-            let fields = fields_from_shape(&method.request, &types_by_name);
-            let response_fields = fields_from_shape(&method.response, &types_by_name);
-            let key = if !method.name.is_empty() {
-                method.name.clone()
-            } else if !method.component.is_empty() {
-                format!("{}.{}", method.component, method.method)
-            } else {
-                method.method.clone()
-            };
-
-            let positional = extract_positional_names(
-                method
-                    .options
-                    .get("cli")
-                    .and_then(|cli| cli.get("positional"))
-                    .or_else(|| method.options.get("positional")),
-            );
-            catalog.methods.insert(
-                key,
-                MethodSchema {
-                    component,
-                    method: method_id,
-                    fields,
-                    response_fields,
-                    positional,
-                },
-            );
         }
         catalog
     }
@@ -725,91 +713,104 @@ fn normalize_field_kind(kind: &str) -> Option<String> {
     }
 }
 
-fn fields_from_shape(
-    shape: &crate::api_schema::ShapeDef,
-    types: &BTreeMap<&str, &crate::api_schema::TypeDef>,
+fn fields_from_typedef(
+    td: &crate::api_schema::TypeDef,
+    types: &[crate::api_schema::TypeDef],
 ) -> BTreeMap<String, FieldSchema> {
-    let mut defs: Vec<&crate::api_schema::FieldDef> = Vec::new();
-    if let Some(type_ref) = &shape.type_ref
-        && let Some(ty) = types.get(type_ref.as_str())
-        && matches!(
-            ty.kind,
-            crate::api_schema::TypeKind::Record | crate::api_schema::TypeKind::Row
-        )
-    {
-        defs.extend(ty.fields.iter());
+    if !matches!(
+        td.kind,
+        crate::api_schema::TypeKind::Tagged | crate::api_schema::TypeKind::Tuple
+    ) {
+        return BTreeMap::new();
     }
-    for field in &shape.fields {
-        if let Some(pos) = defs
-            .iter()
-            .position(|existing| existing.tag == field.tag || existing.name == field.name)
-        {
-            defs[pos] = field;
-        } else {
-            defs.push(field);
-        }
-    }
-    defs.into_iter()
-        .map(|field| (field.name.clone(), field_schema_from_def(field, types, 0)))
+    td.fields
+        .iter()
+        .map(|field| (field.name.clone(), field_schema_from_def(field, td, types, 0)))
         .collect()
 }
 
 fn field_schema_from_def(
     field: &crate::api_schema::FieldDef,
-    types: &BTreeMap<&str, &crate::api_schema::TypeDef>,
+    parent: &crate::api_schema::TypeDef,
+    types: &[crate::api_schema::TypeDef],
     depth: usize,
 ) -> FieldSchema {
+    use crate::api_schema::{ContainerKind, FieldType, MapKeyKind, TypeKind};
     let mut values = BTreeMap::new();
     let mut nested = None;
-    let type_name = field
-        .field_type
-        .strip_prefix("enum:")
-        .unwrap_or(field.field_type.as_str());
-    let kind = if let Some(ty) = types
-        .get(field.field_type.as_str())
-        .or_else(|| types.get(type_name))
-    {
-        match ty.kind {
-            crate::api_schema::TypeKind::Enum => {
+    let kind = match field.ftype {
+        FieldType::Enum => {
+            if let Some(target) = field.target
+                && let Some(ty) = types.get(target as usize)
+                && ty.kind == TypeKind::Enum
+            {
                 for ev in &ty.values {
-                    values.insert(ev.name.clone(), ev.value);
+                    values.insert(ev.name.clone(), i64::from(ev.id));
                 }
-                Some("enum".to_owned())
             }
-            crate::api_schema::TypeKind::Record | crate::api_schema::TypeKind::Row => {
-                if depth < MAX_NESTED_DEPTH {
-                    nested = Some(
-                        ty.fields
-                            .iter()
-                            .map(|child| {
-                                (
-                                    child.name.clone(),
-                                    field_schema_from_def(child, types, depth + 1),
-                                )
-                            })
-                            .collect(),
-                    );
-                }
-                Some("object".to_owned())
-            }
+            Some("enum".to_owned())
         }
-    } else {
-        field
-            .options
-            .get("cbor")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| normalize_field_kind(&field.field_type))
+        FieldType::Tagged => {
+            if depth < MAX_NESTED_DEPTH
+                && let Some(target) = field.target
+                && let Some(ty) = types.get(target as usize)
+                && matches!(ty.kind, TypeKind::Tagged | TypeKind::Tuple)
+            {
+                nested = Some(
+                    ty.fields
+                        .iter()
+                        .map(|child| {
+                            (
+                                child.name.clone(),
+                                field_schema_from_def(child, ty, types, depth + 1),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            Some("object".to_owned())
+        }
+        FieldType::Bytes => Some(
+            field
+                .ui
+                .as_ref()
+                .map(|u| u.format.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("hex")
+                .to_owned(),
+        ),
+        FieldType::String => Some("text".to_owned()),
+        FieldType::Bool => Some("bool".to_owned()),
+        FieldType::Int32 | FieldType::Sint32 | FieldType::Sfixed32 => Some("i32".to_owned()),
+        FieldType::Int64 | FieldType::Sint64 | FieldType::Sfixed64 => Some("i64".to_owned()),
+        FieldType::Uint32 | FieldType::Fixed32 => Some("u32".to_owned()),
+        FieldType::Uint64 | FieldType::Fixed64 => Some("u64".to_owned()),
+        FieldType::F32 | FieldType::F64 => Some("f64".to_owned()),
+        FieldType::Any => Some("any".to_owned()),
     };
+
+    let map_key = if field.container == ContainerKind::Map {
+        Some(match field.key_type {
+            FieldType::String => MapKeyKind::String,
+            _ => MapKeyKind::Int,
+        })
+    } else {
+        None
+    };
+
+    let oneof = field
+        .oneof_idx
+        .and_then(|idx| parent.oneofs.get(idx as usize))
+        .cloned();
 
     FieldSchema {
         tag: field.tag,
         kind,
         values,
-        repeated: field.repeated,
-        map_key: field.map_key,
+        repeated: field.container.is_repeated(),
+        map_key,
         nested,
-        oneof: field.oneof.clone(),
+        oneof,
     }
 }
 
@@ -2313,150 +2314,165 @@ mod tests {
     #[test]
     fn schema_doc_signed_enums_recursive_collections_and_flat_oneof_round_trip() {
         use crate::api_schema::{
-            ComponentDef, EnumValueDef, FieldDef, MapKeyKind, MethodDef, SCHEMA_FORMAT, SchemaDoc,
-            ShapeDef, TypeDef, TypeKind,
+            ContainerKind, EnumVal, FieldDef, FieldType, MethodDef, Schema, ServiceDef, TypeDef,
+            TypeKind, encode_schema_bytes,
         };
 
-        let doc = SchemaDoc {
-            format: SCHEMA_FORMAT.into(),
-            package: Some("mesh.test.v1".into()),
-            version: Some("1.0.0".into()),
-            components: vec![ComponentDef {
-                name: "demo".into(),
-                index: Some(12),
-                ..Default::default()
-            }],
+        let doc = Schema {
+            package: "mesh.test.v1".into(),
             types: vec![
+                // 0: StatusCode enum
                 TypeDef {
                     kind: TypeKind::Enum,
                     name: "StatusCode".into(),
                     values: vec![
-                        EnumValueDef {
-                            value: 0,
+                        EnumVal {
+                            id: 0,
                             name: "OK".into(),
                             ..Default::default()
                         },
-                        EnumValueDef {
-                            value: -1,
+                        EnumVal {
+                            id: -1,
                             name: "ERR_FAIL".into(),
                             ..Default::default()
                         },
-                        EnumValueDef {
-                            value: -20,
+                        EnumVal {
+                            id: -20,
                             name: "ERR_FATAL".into(),
                             ..Default::default()
                         },
                     ],
                     ..Default::default()
                 },
+                // 1: PeerInfo message
                 TypeDef {
-                    kind: TypeKind::Record,
+                    kind: TypeKind::Tagged,
                     name: "PeerInfo".into(),
                     fields: vec![
                         FieldDef {
                             tag: 1,
                             name: "label".into(),
-                            field_type: "text".into(),
+                            ftype: FieldType::String,
                             ..Default::default()
                         },
                         FieldDef {
                             tag: 2,
                             name: "key".into(),
-                            field_type: "bytes".into(),
+                            ftype: FieldType::Bytes,
                             ..Default::default()
                         },
                         FieldDef {
                             tag: 3,
                             name: "status".into(),
-                            field_type: "StatusCode".into(),
+                            ftype: FieldType::Enum,
+                            target: Some(0),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                // 2: SyncRequest
+                TypeDef {
+                    kind: TypeKind::Tagged,
+                    name: "SyncRequest".into(),
+                    oneofs: vec!["target".into()],
+                    fields: vec![
+                        FieldDef {
+                            tag: 1,
+                            name: "status".into(),
+                            ftype: FieldType::Enum,
+                            target: Some(0),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 2,
+                            name: "primary".into(),
+                            ftype: FieldType::Tagged,
+                            target: Some(1),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 3,
+                            name: "peers".into(),
+                            ftype: FieldType::Tagged,
+                            container: ContainerKind::List,
+                            target: Some(1),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 4,
+                            name: "by_name".into(),
+                            ftype: FieldType::Tagged,
+                            container: ContainerKind::Map,
+                            key_type: FieldType::String,
+                            target: Some(1),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 5,
+                            name: "ports".into(),
+                            ftype: FieldType::Uint32,
+                            container: ContainerKind::Map,
+                            key_type: FieldType::Int64,
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 6,
+                            name: "node_id".into(),
+                            ftype: FieldType::String,
+                            oneof_idx: Some(0),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 7,
+                            name: "mac".into(),
+                            ftype: FieldType::String,
+                            oneof_idx: Some(0),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                // 3: SyncResponse
+                TypeDef {
+                    kind: TypeKind::Tagged,
+                    name: "SyncResponse".into(),
+                    fields: vec![
+                        FieldDef {
+                            tag: 1,
+                            name: "status".into(),
+                            ftype: FieldType::Enum,
+                            target: Some(0),
+                            ..Default::default()
+                        },
+                        FieldDef {
+                            tag: 2,
+                            name: "peers".into(),
+                            ftype: FieldType::Tagged,
+                            container: ContainerKind::List,
+                            target: Some(1),
                             ..Default::default()
                         },
                     ],
                     ..Default::default()
                 },
             ],
-            methods: vec![MethodDef {
-                name: "demo.sync".into(),
-                component: "demo".into(),
-                method: "sync".into(),
-                index: Some(4),
-                component_index: Some(12),
-                request: ShapeDef {
-                    fields: vec![
-                        FieldDef {
-                            tag: 1,
-                            name: "status".into(),
-                            field_type: "StatusCode".into(),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 2,
-                            name: "primary".into(),
-                            field_type: "PeerInfo".into(),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 3,
-                            name: "peers".into(),
-                            field_type: "PeerInfo".into(),
-                            repeated: true,
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 4,
-                            name: "by_name".into(),
-                            field_type: "PeerInfo".into(),
-                            map_key: Some(MapKeyKind::String),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 5,
-                            name: "ports".into(),
-                            field_type: "u32".into(),
-                            map_key: Some(MapKeyKind::Int),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 6,
-                            name: "node_id".into(),
-                            field_type: "text".into(),
-                            oneof: Some("target".into()),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 7,
-                            name: "mac".into(),
-                            field_type: "text".into(),
-                            oneof: Some("target".into()),
-                            ..Default::default()
-                        },
-                    ],
+            services: vec![ServiceDef {
+                name: "Demo".into(),
+                id: Some(12),
+                version: 1,
+                methods: vec![MethodDef {
+                    name: "Sync".into(),
+                    id: 4,
+                    request_type: Some(2),
+                    response_type: Some(3),
                     ..Default::default()
-                },
-                response: ShapeDef {
-                    fields: vec![
-                        FieldDef {
-                            tag: 1,
-                            name: "status".into(),
-                            field_type: "StatusCode".into(),
-                            ..Default::default()
-                        },
-                        FieldDef {
-                            tag: 2,
-                            name: "peers".into(),
-                            field_type: "PeerInfo".into(),
-                            repeated: true,
-                            ..Default::default()
-                        },
-                    ],
-                    ..Default::default()
-                },
+                }],
                 ..Default::default()
             }],
-            ..Default::default()
         };
 
-        let cbor = doc.encode_cbor().unwrap();
+        let cbor = encode_schema_bytes(&doc).unwrap();
         let schema = TaggedSchema::from_api_cbor(&cbor).unwrap();
 
         let method_schema = schema.method("demo.sync").unwrap();
@@ -2530,40 +2546,38 @@ mod tests {
 
     #[test]
     fn private_methods_in_schema_doc_are_excluded_from_public_translation_catalog() {
-        use crate::api_schema::{ComponentDef, MethodDef, SCHEMA_FORMAT, SchemaDoc};
-
-        let doc = SchemaDoc {
-            format: SCHEMA_FORMAT.into(),
-            components: vec![ComponentDef {
-                name: "demo".into(),
-                index: Some(12),
-                ..Default::default()
-            }],
-            methods: vec![
-                MethodDef {
-                    name: "demo.public_ping".into(),
-                    component: "demo".into(),
-                    method: "public_ping".into(),
-                    index: Some(1),
-                    visibility: "public".into(),
-                    ..Default::default()
-                },
-                MethodDef {
-                    name: "demo.internal_reset".into(),
-                    component: "demo".into(),
-                    method: "internal_reset".into(),
-                    index: Some(2),
-                    visibility: "private".into(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+        use crate::api_schema::{
+            MethodDef, Schema, ServiceDef, encode_schema_bytes, schema_to_json,
         };
 
-        let json_val = doc.to_json_value();
-        let cbor_bytes = doc.encode_cbor().unwrap();
+        let doc = Schema {
+            package: "mesh.demo".into(),
+            types: Vec::new(),
+            services: vec![ServiceDef {
+                name: "Demo".into(),
+                id: Some(12),
+                version: 1,
+                methods: vec![
+                    MethodDef {
+                        name: "PublicPing".into(),
+                        id: 1,
+                        ..Default::default()
+                    },
+                    MethodDef {
+                        name: "InternalReset".into(),
+                        id: 2,
+                        visibility: vec!["PRIVATE".into()],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+
+        let json_val = schema_to_json(&doc);
+        let cbor_bytes = encode_schema_bytes(&doc).unwrap();
         for schema in [
-            TaggedSchema::from_schema_doc(&doc),
+            TaggedSchema::from_schema(&doc),
             TaggedSchema::from_api_json(&json_val).unwrap(),
             TaggedSchema::from_api_cbor(&cbor_bytes).unwrap(),
         ] {
@@ -2856,48 +2870,6 @@ mod tests {
         assert_eq!(ns.env.get(&NameOrTag::Tag(1)), Some(&json!("app1")));
         assert_eq!(ns.env.get(&NameOrTag::Tag(2)), Some(&json!("net")));
         assert_eq!(ns.env.get(&NameOrTag::Tag(3)), Some(&json!(4242)));
-
-        // SchemaDoc `options.cli.positional` also populates positional slots.
-        use crate::api_schema::{ComponentDef, FieldDef, MethodDef, SCHEMA_FORMAT, SchemaDoc, ShapeDef};
-        let doc = SchemaDoc {
-            format: SCHEMA_FORMAT.to_owned(),
-            components: vec![ComponentDef {
-                name: "demo".to_owned(),
-                index: Some(9),
-                ..Default::default()
-            }],
-            methods: vec![MethodDef {
-                name: "demo.ping".to_owned(),
-                component: "demo".to_owned(),
-                method: "ping".to_owned(),
-                index: Some(4),
-                visibility: "public".to_owned(),
-                request: ShapeDef {
-                    fields: vec![FieldDef {
-                        tag: 3,
-                        name: "peer".to_owned(),
-                        field_type: "string".to_owned(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                options: [(
-                    "cli".to_owned(),
-                    json!({"positional": ["peer"]}),
-                )]
-                .into_iter()
-                .collect(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let doc_catalog = TaggedCatalog::from_schema_doc(&doc);
-        let ping = doc_catalog
-            .parse_argv("demo.ping", &["host6".into()])
-            .unwrap();
-        assert_eq!(ping.component, NameOrTag::Tag(9));
-        assert_eq!(ping.method, NameOrTag::Tag(4));
-        assert_eq!(ping.env.get(&NameOrTag::Tag(3)), Some(&json!("host6")));
     }
 
     #[test]

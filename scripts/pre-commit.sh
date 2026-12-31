@@ -6,7 +6,7 @@ set -euo pipefail
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"
 
-UPSTREAM_CRATES='^(fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel|nix-composefs|cfs-9p|cfs-cas|cfs-oci|cfs-sig|composefs|composefs-sync|fs-verity|mnt-rt)$'
+UPSTREAM_CRATES='^(fval|frpc|fval-convert|fval-gen|micro-cel|nix-composefs|cfs-9p|cfs-cas|cfs-oci|cfs-sig|composefs|composefs-sync|fs-verity|mnt-rt)$'
 
 check_cargo_lock_stream() {
     local label="$1"

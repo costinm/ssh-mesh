@@ -33,11 +33,6 @@ async fn call_bridge(app: &str, method: &str, params: Value) -> Option<Result<Va
 
 fn resolve_app_endpoint(app: &str) -> Result<mesh::rpc::RpcEndpoint, anyhow::Error> {
     mesh::catalog::validate_component(app)?;
-    let env_name = format!("{}_UDS", app.to_uppercase().replace('-', "_"));
-    if let Ok(socket) = std::env::var(env_name) {
-        return Ok(mesh::rpc::RpcEndpoint::detect_unix(&socket));
-    }
-
     Ok(mesh::rpc::RpcEndpoint::detect_service(app))
 }
 

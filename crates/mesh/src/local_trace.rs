@@ -849,38 +849,10 @@ pub fn create_log_buffer_with_size(size: usize) -> LogBuffer {
     LogBuffer::new(size)
 }
 
-/// Resolve the shared directory where trace sockets live.
-///
-/// Returns `Some(dir)` only when `TRACE_SOCKET_DIR` is set and non-empty.
-pub fn default_trace_socket_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("TRACE_SOCKET_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-}
-
-fn resolve_trace_socket_path(
-    app_name: &str,
-    trace_dir: Option<&std::ffi::OsStr>,
-    ipc_dir: &Path,
-) -> std::path::PathBuf {
-    if let Some(dir) = trace_dir.filter(|dir| !dir.is_empty()) {
-        std::path::PathBuf::from(dir).join(format!("{app_name}.sock"))
-    } else {
-        ipc_dir.join("trace.sock")
-    }
-}
-
-/// Resolve the default trace socket path for an app.
-///
-/// Uses `<TRACE_SOCKET_DIR>/<app>.sock` when `TRACE_SOCKET_DIR` is set and
-/// non-empty; otherwise defaults to `<MESH_RUN_BASE>/<app>/trace.sock`.
+/// Resolve the default trace socket path for an app (`<MESH_RUN_BASE>/<app>/trace.sock`).
 pub fn default_trace_socket_path(app_name: &str) -> Option<std::path::PathBuf> {
     let ipc_dir = crate::paths::AppPaths::for_app(app_name).mesh_ipc_dir;
-    Some(resolve_trace_socket_path(
-        app_name,
-        std::env::var_os("TRACE_SOCKET_DIR").as_deref(),
-        &ipc_dir,
-    ))
+    Some(ipc_dir.join("trace.sock"))
 }
 
 /// Initialize tracing with a reloadable `EnvFilter` and an in-memory
@@ -931,7 +903,28 @@ pub fn init_with_log_access(
     LogBuffer,
     Option<tracing_appender::non_blocking::WorkerGuard>,
 ) {
-    let filter_text = std::env::var("MESH_TRACE_LEVEL").unwrap_or_else(|_| default_trace_filter());
+    init_with_log_config(app, access, None)
+}
+
+/// Initialize tracing using optional [`crate::logging::LogConfig`] defaults (`env > config > default`).
+pub fn init_with_log_config(
+    app: &str,
+    access: crate::logging::LogFileAccess,
+    cfg: Option<&crate::logging::LogConfig>,
+) -> (
+    LogBuffer,
+    Option<tracing_appender::non_blocking::WorkerGuard>,
+) {
+    let filter_text = std::env::var("MESH_TRACE_LEVEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            cfg.and_then(|c| c.trace_level.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(default_trace_filter);
     let filter = filter_text
         .parse::<EnvFilter>()
         .unwrap_or_else(|_| EnvFilter::new(default_trace_filter()));
@@ -944,7 +937,7 @@ pub fn init_with_log_access(
         .with_current_span(false)
         .with_span_list(false);
 
-    let guard = match build_file_writer_with_access(app, access) {
+    let guard = match build_file_writer_with_config(app, access, cfg) {
         Some((non_blocking, guard)) => {
             // Radio packet events are intentionally retained in the bounded
             // in-memory/socket trace stream, but must not be copied into the
@@ -997,15 +990,16 @@ pub fn init_with_log_access(
 /// Build the optional non-blocking JSON file writer.
 ///
 /// Returns `Some((writer, guard))` when the log path can be created.
-fn build_file_writer_with_access(
+fn build_file_writer_with_config(
     app: &str,
     access: crate::logging::LogFileAccess,
+    cfg: Option<&crate::logging::LogConfig>,
 ) -> Option<(
     tracing_appender::non_blocking::NonBlocking,
     tracing_appender::non_blocking::WorkerGuard,
 )> {
-    let log_path = crate::logging::log_path(app);
-    let writer = match crate::logging::open_log_writer(log_path.clone(), access) {
+    let log_path = crate::logging::log_path_with_config(app, cfg);
+    let writer = match crate::logging::open_log_writer_with_config(log_path.clone(), access, cfg) {
         Ok(writer) => writer,
         Err(error) => {
             // No subscriber exists yet, so report setup failures directly.
@@ -1021,10 +1015,8 @@ fn build_file_writer_with_access(
 
 /// Bind the app's UDS trace socket and serve it in a background task.
 ///
-/// The socket path comes from `default_trace_socket_path`, which defaults to
-/// `<MESH_RUN_BASE>/<app>/trace.sock` and is overridden to
-/// `<TRACE_SOCKET_DIR>/<app>.sock` when `TRACE_SOCKET_DIR` is set and
-/// non-empty.
+/// The socket path comes from `default_trace_socket_path`
+/// (`<MESH_RUN_BASE>/<app>/trace.sock`).
 ///
 /// Apps typically invoke this with:
 ///
@@ -1369,23 +1361,8 @@ mod tests {
     }
 
     #[test]
-    fn trace_socket_path_uses_app_ipc_dir_by_default_and_honors_override() {
-        let ipc_dir = Path::new("/run/mesh/ssh-mesh");
-        assert_eq!(
-            resolve_trace_socket_path("ssh-mesh", None, ipc_dir),
-            Path::new("/run/mesh/ssh-mesh/trace.sock")
-        );
-        assert_eq!(
-            resolve_trace_socket_path("ssh-mesh", Some(std::ffi::OsStr::new("")), ipc_dir),
-            Path::new("/run/mesh/ssh-mesh/trace.sock")
-        );
-        assert_eq!(
-            resolve_trace_socket_path(
-                "ssh-mesh",
-                Some(std::ffi::OsStr::new("/tmp/traces")),
-                ipc_dir,
-            ),
-            Path::new("/tmp/traces/ssh-mesh.sock")
-        );
+    fn trace_socket_path_uses_app_ipc_dir() {
+        let path = default_trace_socket_path("ssh-mesh").unwrap();
+        assert!(path.ends_with("ssh-mesh/trace.sock"), "path={path:?}");
     }
 }

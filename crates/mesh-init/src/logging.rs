@@ -32,7 +32,7 @@ impl ProcessLogging {
 /// Resolve the supervisor's log location and access policy before starting threads.
 /// Root uses the admin application's logs directory; non-root uses `$HOME/logs`.
 /// `MESH_LOG_DIR` overrides the location. No structured file is pre-created:
-/// common tracing resolves MESH_LOG_FILE/MESH_SERVICE_NAME and owns that file.
+/// common tracing resolves `MESH_LOG_NAME`/`MESH_SERVICE_NAME` and owns that file.
 pub fn prepare_process_logging(capture_output: bool) -> io::Result<ProcessLogging> {
     let root = unsafe { libc::geteuid() } == 0;
     let directory = std::env::var_os("MESH_LOG_DIR")
@@ -78,7 +78,7 @@ mod tests {
             .args(["--exact", "logging::tests::logging_child", "--nocapture"])
             .env("MESH_INIT_LOGGING_PROBE", "capture")
             .env("MESH_LOG_DIR", directory.path())
-            .env_remove("MESH_LOG_FILE")
+            .env_remove("MESH_LOG_NAME")
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -97,7 +97,7 @@ mod tests {
             .args(["--exact", "logging::tests::logging_child", "--nocapture"])
             .env("MESH_INIT_LOGGING_PROBE", "foreground")
             .env("MESH_LOG_DIR", directory.path())
-            .env_remove("MESH_LOG_FILE")
+            .env_remove("MESH_LOG_NAME")
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -145,7 +145,7 @@ mod tests {
             .env("MESH_SERVICE_NAME", "supervisor-alias")
             .env("MESH_LOG_FILE_MAX_BYTES", "512")
             .env("MESH_LOG_MAX_TOTAL_BYTES", "4096")
-            .env_remove("MESH_LOG_FILE")
+            .env_remove("MESH_LOG_NAME")
             .output()
             .unwrap();
         assert!(!output.status.success());

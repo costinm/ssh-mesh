@@ -17,7 +17,6 @@ nix-composefs = { git = "https://github.com/costinm/nix-composefs" }
 fval = { git = "https://github.com/costinm/fval", default-features = false }
 frpc = { git = "https://github.com/costinm/fval", default-features = false }
 fval-gen = { git = "https://github.com/costinm/fval" }
-fval-schema = { git = "https://github.com/costinm/fval" }
 fval-convert = { git = "https://github.com/costinm/fval" }
 micro-cel = { git = "https://github.com/costinm/fval", default-features = false }
 

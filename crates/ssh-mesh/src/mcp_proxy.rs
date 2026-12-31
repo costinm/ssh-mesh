@@ -198,14 +198,13 @@ mod tests {
             .unwrap();
         let state = AppState {
             ssh_server: setup.mesh_node.clone(),
-            target_http_address: None,
             ssh_client_manager: setup.mesh_node.route_client_manager.clone(),
             web_root: None,
         };
 
         let dir = tempfile::tempdir().unwrap();
         let _guard = McpDirGuard::set(dir.path());
-        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+        let doc = mesh::api_schema::schema_from_tools_json(
             "ssh-mesh",
             &[
                 json!({
@@ -234,7 +233,11 @@ mod tests {
                 }),
             ],
         );
-        std::fs::write(dir.path().join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
 
         let listed = post_mcp(&state, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
         let names: Vec<String> = listed["result"]["tools"]
@@ -333,7 +336,6 @@ mod tests {
         );
         let state = AppState {
             ssh_server: setup.mesh_node.clone(),
-            target_http_address: None,
             ssh_client_manager: setup.mesh_node.route_client_manager.clone(),
             web_root: None,
         };

@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use fval::wire::{Decoder, Encoder};
-use frpc::envelope::{Name, encode_error_header};
-use frpc::spec::{ComponentSpec, MethodExecution, MethodSpec};
+use fval::wire::Decoder;
+use frpc::envelope::encode_error_header;
+use crate::spec::{ComponentSpec, MethodExecution, MethodSpec};
 use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -47,7 +47,7 @@ impl<'a> MethodCall<'a> {
     pub const fn from_spec(spec: &'a MethodSpec) -> Self {
         Self {
             name: spec.name,
-            id: spec.id,
+            id: Some(spec.id),
             execution: spec.execution,
             timeout_ms: None,
         }
@@ -78,13 +78,10 @@ pub struct DynamicMethodSpec {
 
 impl DynamicMethodSpec {
     /// Return whether `method` matches either [`Self::name`] or [`Self::id`].
-    pub fn matches(&self, method: Name<'_>) -> bool {
+    pub fn matches(&self, method: &NameOrTag) -> bool {
         match method {
-            Name::Text(bytes) => self.name.as_bytes() == bytes,
-            Name::Tag(tag) => u32::try_from(tag)
-                .ok()
-                .is_some_and(|id| self.id == Some(id)),
-            Name::Bytes(_) => false,
+            NameOrTag::Name(name) => self.name == *name,
+            NameOrTag::Tag(id) => self.id == Some(*id),
         }
     }
 }
@@ -251,17 +248,13 @@ impl DynamicComponentSpec {
     }
 
     /// Return whether `component` matches this spec's name, primary ID, or hosted wire IDs.
-    pub fn matches(&self, component: Name<'_>) -> bool {
+    pub fn matches(&self, component: &NameOrTag) -> bool {
         match component {
-            Name::Text(bytes) => self.name.as_bytes() == bytes,
-            Name::Tag(tag) => {
-                let Ok(cid) = u32::try_from(tag) else {
-                    return false;
-                };
-                self.id == Some(cid)
-                    || self.extra_wire_ids.iter().any(|(wire_id, _)| *wire_id == cid)
+            NameOrTag::Name(name) => self.name == *name,
+            NameOrTag::Tag(cid) => {
+                self.id == Some(*cid)
+                    || self.extra_wire_ids.iter().any(|(wire_id, _)| *wire_id == *cid)
             }
-            Name::Bytes(_) => false,
         }
     }
 }
@@ -344,23 +337,23 @@ impl SpecKind {
         }
     }
 
-    fn id(&self) -> Option<u32> {
+    fn matches(&self, component: &NameOrTag) -> bool {
         match self {
-            Self::Static(spec) => spec.id,
-            Self::Dynamic(spec) => spec.id,
-        }
-    }
-
-    fn matches(&self, component: Name<'_>) -> bool {
-        match self {
-            Self::Static(spec) => spec.matches(component),
+            Self::Static(spec) => match component {
+                NameOrTag::Name(name) => spec.matches_str(name),
+                NameOrTag::Tag(cid) => spec.matches_id(*cid),
+            },
             Self::Dynamic(spec) => spec.matches(component),
         }
     }
 
-    fn resolve_method<'a>(&'a self, method: Name<'a>) -> Option<MethodCall<'a>> {
+    fn resolve_method<'a>(&'a self, method: &'a NameOrTag) -> Option<MethodCall<'a>> {
         match self {
-            Self::Static(spec) => spec.find_method(method).map(MethodCall::from_spec),
+            Self::Static(spec) => match method {
+                NameOrTag::Name(name) => spec.find_method_by_name(name),
+                NameOrTag::Tag(id) => spec.find_method_by_id(*id),
+            }
+            .map(MethodCall::from_spec),
             Self::Dynamic(spec) => {
                 if let Some(found) = spec.methods.iter().find(|m| m.matches(method)) {
                     return Some(MethodCall {
@@ -374,30 +367,25 @@ impl SpecKind {
                 // per-method catalog and dispatch inside the module's own xip_handle match.
                 if spec.methods.is_empty() {
                     return match method {
-                        Name::Tag(tag) => {
-                            let mid = u32::try_from(tag).ok()?;
-                            let execution = if spec.stream_method_id == Some(mid) {
+                        NameOrTag::Tag(mid) => {
+                            let execution = if spec.stream_method_id == Some(*mid) {
                                 MethodExecution::Stream
                             } else {
                                 MethodExecution::Unary
                             };
                             Some(MethodCall {
                                 name: "",
-                                id: Some(mid),
+                                id: Some(*mid),
                                 execution,
                                 timeout_ms: None,
                             })
                         }
-                        Name::Text(bytes) => {
-                            let name = std::str::from_utf8(bytes).ok()?;
-                            Some(MethodCall {
-                                name,
-                                id: None,
-                                execution: MethodExecution::Unary,
-                                timeout_ms: None,
-                            })
-                        }
-                        Name::Bytes(_) => None,
+                        NameOrTag::Name(name) => Some(MethodCall {
+                            name: name.as_str(),
+                            id: None,
+                            execution: MethodExecution::Unary,
+                            timeout_ms: None,
+                        }),
                     };
                 }
                 None
@@ -683,13 +671,11 @@ impl ComponentDirectory {
                 SpecKind::Static(spec) => {
                     if let Some(cid) = spec.id {
                         for m in spec.methods {
-                            if let Some(mid) = m.id {
-                                rows.push((
-                                    u64::from(cid),
-                                    u64::from(mid),
-                                    format!("{}.{}", spec.name, m.name),
-                                ));
-                            }
+                            rows.push((
+                                u64::from(cid),
+                                u64::from(m.id),
+                                format!("{}.{}", spec.name, m.name),
+                            ));
                         }
                     }
                 }
@@ -715,19 +701,19 @@ impl ComponentDirectory {
 
     /// Return whether any passively registered component matches `component`
     /// (by string name or numeric ID), without instantiating it.
-    pub fn has_component(&self, component: Name<'_>) -> bool {
+    pub fn has_component(&self, component: &NameOrTag) -> bool {
         self.find_slot(component).is_some()
     }
 
     /// Return whether the named component currently has an instantiated handler in memory.
     pub fn is_active(&self, component: &str) -> bool {
-        self.find_slot(Name::Text(component.as_bytes()))
+        self.find_slot(&NameOrTag::Name(component.to_owned()))
             .is_some_and(|slot| slot.is_active())
     }
 
     /// Return the number of currently executing calls/streams on `component`.
     pub fn active_calls(&self, component: &str) -> usize {
-        self.find_slot(Name::Text(component.as_bytes()))
+        self.find_slot(&NameOrTag::Name(component.to_owned()))
             .map_or(0, |slot| slot.active_calls.load(Ordering::Acquire))
     }
 
@@ -745,7 +731,7 @@ impl ComponentDirectory {
             .count()
     }
 
-    fn find_slot(&self, component: Name<'_>) -> Option<Arc<ComponentSlot>> {
+    fn find_slot(&self, component: &NameOrTag) -> Option<Arc<ComponentSlot>> {
         self.slots
             .read()
             .iter()
@@ -755,12 +741,14 @@ impl ComponentDirectory {
 
     /// Invoke a unary method using string `component` and `method` names and JSON parameters.
     pub async fn call_json(&self, component: &str, method: &str, params: Value) -> Result<Value> {
+        let comp_key = NameOrTag::Name(component.to_owned());
+        let meth_key = NameOrTag::Name(method.to_owned());
         let slot = self
-            .find_slot(Name::Text(component.as_bytes()))
+            .find_slot(&comp_key)
             .ok_or_else(|| anyhow!("unknown component `{component}`"))?;
         let method_call = slot
             .spec
-            .resolve_method(Name::Text(method.as_bytes()))
+            .resolve_method(&meth_key)
             .ok_or_else(|| anyhow!("unknown method `{component}.{method}`"))?;
         if method_call.is_stream() {
             bail!("method `{component}.{method}` requires a stream");
@@ -769,12 +757,12 @@ impl ComponentDirectory {
         guard.handler.call_json(method_call, params).await
     }
 
-    /// Invoke a unary method using borrowed envelope identifiers (string or numeric) and a
+    /// Invoke a unary method using envelope identifiers (string or numeric) and a
     /// CBOR-encoded fields map (`&[u8]`, defaulting to `{}` if empty).
     pub async fn call_cbor(
         &self,
-        component: Name<'_>,
-        method: Name<'_>,
+        component: &NameOrTag,
+        method: &NameOrTag,
         fields_cbor: &[u8],
     ) -> Result<Vec<u8>> {
         self.call_cbor_with_timeout(component, method, fields_cbor, None)
@@ -784,8 +772,8 @@ impl ComponentDirectory {
     /// Like [`Self::call_cbor`], propagating an optional caller `timeout_ms` from envelope key `8`.
     pub async fn call_cbor_with_timeout(
         &self,
-        component: Name<'_>,
-        method: Name<'_>,
+        component: &NameOrTag,
+        method: &NameOrTag,
         fields_cbor: &[u8],
         timeout_ms: Option<u64>,
     ) -> Result<Vec<u8>> {
@@ -862,14 +850,14 @@ impl ComponentDirectory {
                 let _ = framed.shutdown().await;
                 bail!("invalid decoded envelope");
             };
-            let Some(comp) = record.component else {
+            let Some(comp) = envelope.component() else {
                 let _ = framed
                     .write_all(&encode_error_header(record.id, b"missing component"))
                     .await;
                 let _ = framed.shutdown().await;
                 bail!("stream envelope missing component");
             };
-            let Some(meth) = record.method else {
+            let Some(meth) = envelope.method() else {
                 let _ = framed
                     .write_all(&encode_error_header(record.id, b"missing method"))
                     .await;
@@ -877,55 +865,33 @@ impl ComponentDirectory {
                 bail!("stream envelope missing method");
             };
             (
-                owned_name(comp),
-                owned_name(meth),
+                comp,
+                meth,
                 record.id,
                 record.fields.map(|f| f.to_vec()),
             )
         };
 
-        let Some(slot) = self.find_slot(comp_name.as_name()) else {
-            let msg = format!("unknown component {:?}", comp_name.as_name());
-            write_stream_error(
-                &mut framed,
-                comp_name.as_name(),
-                meth_name.as_name(),
-                req_id,
-                msg.as_bytes(),
-            )
-            .await?;
+        let Some(slot) = self.find_slot(&comp_name) else {
+            let msg = format!("unknown component {:?}", comp_name);
+            write_stream_error(&mut framed, req_id, msg.as_bytes()).await?;
             return Ok(());
         };
 
-        let meth_borrowed = meth_name.as_name();
         let Some((is_stream, method_name_owned, method_id, execution)) = slot
             .spec
-            .resolve_method(meth_borrowed)
+            .resolve_method(&meth_name)
             .map(|mc| (mc.is_stream(), mc.name.to_owned(), mc.id, mc.execution))
         else {
-            let msg = format!("unknown method {:?}", meth_borrowed);
-            write_stream_error(
-                &mut framed,
-                comp_name.as_name(),
-                meth_borrowed,
-                req_id,
-                msg.as_bytes(),
-            )
-            .await?;
+            let msg = format!("unknown method {:?}", meth_name);
+            write_stream_error(&mut framed, req_id, msg.as_bytes()).await?;
             return Ok(());
         };
 
         let guard = match slot.acquire().await {
             Ok(g) => g,
             Err(error) => {
-                write_stream_error(
-                    &mut framed,
-                    comp_name.as_name(),
-                    meth_borrowed,
-                    req_id,
-                    error.to_string().as_bytes(),
-                )
-                .await?;
+                write_stream_error(&mut framed, req_id, error.to_string().as_bytes()).await?;
                 return Err(error);
             }
         };
@@ -951,28 +917,14 @@ impl ComponentDirectory {
         match guard.handler.call_cbor(method_call, payload).await {
             Ok(result_cbor) => {
                 if let Some(id) = req_id {
-                    let resp = encode_stream_response_envelope(
-                        slot.spec.id(),
-                        slot.spec.name(),
-                        method_id,
-                        &method_name_owned,
-                        id,
-                        &result_cbor,
-                    )?;
+                    let resp = encode_stream_response_envelope(id, &result_cbor)?;
                     framed.write_all(&resp).await?;
                 }
                 framed.shutdown().await?;
                 Ok(())
             }
             Err(error) => {
-                write_stream_error(
-                    &mut framed,
-                    comp_name.as_name(),
-                    meth_borrowed,
-                    req_id,
-                    error.to_string().as_bytes(),
-                )
-                .await?;
+                write_stream_error(&mut framed, req_id, error.to_string().as_bytes()).await?;
                 Ok(())
             }
         }
@@ -993,12 +945,10 @@ impl TaggedRecordHandler for ComponentDirectory {
             bail!("component directory received non-request record");
         }
 
-        let comp_name = name_or_tag_to_name(&record.component);
-        let meth_name = name_or_tag_to_name(&record.method);
         let fields_cbor = crate::cbor::encode_record_fields(&record)?;
 
         match self
-            .call_cbor_with_timeout(comp_name, meth_name, &fields_cbor, record.timeout)
+            .call_cbor_with_timeout(&record.component, &record.method, &fields_cbor, record.timeout)
             .await
         {
             Ok(result_cbor) => match record.id {
@@ -1035,87 +985,22 @@ impl TaggedRecordHandler for ComponentDirectory {
     }
 }
 
-enum OwnedName {
-    Tag(u64),
-    Text(Vec<u8>),
-    Bytes(Vec<u8>),
-}
-
-impl OwnedName {
-    fn as_name(&self) -> Name<'_> {
-        match self {
-            Self::Tag(tag) => Name::Tag(*tag),
-            Self::Text(bytes) => Name::Text(bytes),
-            Self::Bytes(bytes) => Name::Bytes(bytes),
-        }
-    }
-}
-
-fn owned_name(name: Name<'_>) -> OwnedName {
-    match name {
-        Name::Tag(tag) => OwnedName::Tag(tag),
-        Name::Text(bytes) => OwnedName::Text(bytes.to_vec()),
-        Name::Bytes(bytes) => OwnedName::Bytes(bytes.to_vec()),
-    }
-}
-
-fn name_or_tag_to_name(value: &NameOrTag) -> Name<'_> {
-    match value {
-        NameOrTag::Name(text) => Name::Text(text.as_bytes()),
-        NameOrTag::Tag(tag) => Name::Tag(u64::from(*tag)),
-    }
-}
-
-fn encode_stream_response_envelope(
-    comp_id: Option<u32>,
-    comp_name: &str,
-    method_id: Option<u32>,
-    method_name: &str,
-    id: u64,
-    result_cbor: &[u8],
-) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; result_cbor.len() + comp_name.len() + method_name.len() + 48];
-    let used = {
-        let mut enc = Encoder::from_slice(&mut out);
-        enc.begin_tagged()
-            .map_err(|_| anyhow!("response envelope buffer overflow"))?;
-        enc.u64(1).map_err(|_| anyhow!("encode key 1"))?;
-        match comp_id {
-            Some(cid) => enc.u64(u64::from(cid)),
-            None => enc.bytes(comp_name.as_bytes()),
-        }
-        .map_err(|_| anyhow!("encode component"))?;
-        enc.u64(2).map_err(|_| anyhow!("encode key 2"))?;
-        match method_id {
-            Some(mid) => enc.u64(u64::from(mid)),
-            None => enc.bytes(method_name.as_bytes()),
-        }
-        .map_err(|_| anyhow!("encode method"))?;
-        enc.u64(3)
-            .and_then(|()| enc.u64(id))
-            .map_err(|_| anyhow!("encode request id"))?;
-        enc.u64(6)
-            .and_then(|()| enc.encoded_value(result_cbor))
-            .map_err(|_| anyhow!("encode response result"))?;
-        enc.end()
-            .map_err(|_| anyhow!("encode response break"))?;
-        enc.len()
-    };
+fn encode_stream_response_envelope(id: u64, result_cbor: &[u8]) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; result_cbor.len() + 32];
+    let used = frpc::envelope::encode_numeric_response(id, result_cbor, &mut out)
+        .ok_or_else(|| anyhow!("response envelope buffer overflow"))?;
     out.truncate(used);
     Ok(out)
 }
 
 async fn write_stream_error<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
-    comp: Name<'_>,
-    meth: Name<'_>,
     id: Option<u64>,
     message: &[u8],
 ) -> Result<()> {
-    let mut out = vec![0u8; message.len() + 96];
-    let bytes = if let (Name::Tag(c), Name::Tag(m), Some(req_id)) = (comp, meth, id)
-        && let Some(used) =
-            frpc::envelope::encode_numeric_error(c, m, req_id, message, &mut out)
+    let mut out = vec![0u8; message.len() + 64];
+    let bytes = if let Some(req_id) = id
+        && let Some(used) = frpc::envelope::encode_numeric_error(req_id, message, &mut out)
     {
         out.truncate(used);
         out
@@ -1131,6 +1016,7 @@ async fn write_stream_error<S: tokio::io::AsyncWrite + Unpin>(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use fval::wire::Encoder;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1139,12 +1025,12 @@ mod tests {
     const ECHO_METHODS: &[MethodSpec] = &[
         MethodSpec {
             name: "ping",
-            id: Some(1),
+            id: 1,
             execution: MethodExecution::Unary,
         },
         MethodSpec {
             name: "pipe",
-            id: Some(2),
+            id: 2,
             execution: MethodExecution::Stream,
         },
     ];
@@ -1179,10 +1065,6 @@ mod tests {
             stream.read_to_end(&mut body).await?;
             body.reverse();
             let resp = encode_stream_response_envelope(
-                Some(42),
-                "echo",
-                Some(2),
-                "pipe",
                 9,
                 &[fval::wire::op::TAGGED, fval::wire::op::BREAK],
             )?;
@@ -1357,8 +1239,8 @@ mod tests {
         // Calling by numeric ID (77, 1) triggers on-demand loading and resolves method name "read"!
         let cbor_out = dir
             .call_cbor(
-                Name::Tag(77),
-                Name::Tag(1),
+                &NameOrTag::Tag(77),
+                &NameOrTag::Tag(1),
                 &[fval::wire::op::TAGGED, fval::wire::op::BREAK],
             )
             .await

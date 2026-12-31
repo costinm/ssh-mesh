@@ -11,17 +11,10 @@ extern crate alloc;
 #[cfg(any(test, feature = "std", feature = "tokio"))]
 extern crate std;
 
-/// Passive generated [`frpc::ComponentSpec`] and [`frpc::MethodSpec`] constants for `probe`.
-pub mod generated_specs;
 pub mod probe;
 pub mod service;
 #[cfg(feature = "tokio")]
 pub mod stream_client;
-
-pub use generated_specs::{
-    COMPONENT_PROBE, COMPONENTS as PROBE_COMPONENTS, METHOD_PROBE_HANDLER, METHOD_PROBE_START,
-    PROBE_METHODS,
-};
 
 pub use probe::{
     MAX_BYTES, MAX_NORMAL_STREAMS, ProbeChunk, ProbeError, ProbePayload, ProbePlan, ProbeReceiver,

@@ -11,8 +11,7 @@ use std::time::Instant;
 use std::{format, vec};
 
 use micro_cel::host::translate::{Schema, translate};
-use micro_cel::{Limits, check_policy, eval_policy, eval_policy_indexed_wire};
-use fval::wire_index::{IndexedWire, WireIndexOptions, build_index};
+use micro_cel::{Limits, check_policy, eval_policy};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mesh::hooks::{
@@ -123,7 +122,6 @@ impl CompiledPolicyHook {
             max_depth: self.limits.max_depth,
             max_nodes: self.limits.max_nodes,
         };
-        let indexed_ctx = build_index(&context_bytes, WireIndexOptions::default()).ok();
 
         let mut nodes_remaining = self.limits.max_nodes;
         let mut mutations = BTreeMap::new();
@@ -133,13 +131,7 @@ impl CompiledPolicyHook {
 
         for rule in &self.rules {
             let matched = if let Some(ast) = &rule.ast {
-                let eval_res = match indexed_ctx.as_deref().and_then(|idx| {
-                    IndexedWire::from_bytes(&context_bytes, idx).ok()
-                }) {
-                    Some(iw) => eval_policy_indexed_wire(ast, &iw, &mut scratch, ast_limits),
-                    None => eval_policy(ast, &context_bytes, &mut scratch, ast_limits),
-                };
-                match eval_res {
+                match eval_policy(ast, &context_bytes, &mut scratch, ast_limits) {
                     Ok(b) => {
                         nodes_remaining = nodes_remaining.saturating_sub(rule.nodes);
                         b

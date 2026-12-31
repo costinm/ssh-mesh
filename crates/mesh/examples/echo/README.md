@@ -7,7 +7,7 @@ mesh features. Its application request and response encode directly with
 - socket activation through `MeshListener`;
 - framing and request correlation through `serve_cbor_session`;
 - named component/method dispatch with the request field tag declared by the
-  handler and documented in [`echo.proto`](echo.proto);
+  handler and documented in [`proto/echo.proto`](../../../../proto/echo.proto);
 - `mesh.initialize`, lifecycle, and trace methods installed by
   `ServiceRegistry`;
 - the standard reloadable trace subscriber through `local_trace::init`.
@@ -43,7 +43,7 @@ resource directory as a fallback or override:
 
 ```sh
 source env.sh
-fval-gen --proto crates/mesh/examples/echo/echo.proto \
+fval-gen --proto proto/echo.proto \
   --out-schema-dir crates/mesh/examples/echo \
   --out-schema-stem echo
 ```

@@ -36,6 +36,41 @@ message TraceGetLevelResponse {
   string message = 2;
 }
 
+// Generic process logging and tracing configuration shared across daemons.
+// All regular log files are written inside `log_dir` with bounded size rotation.
+// Precedence: env var > config file > built-in default.
+message LogConfig {
+  // Directory where rotated per-service log files are stored.
+  // Default: `<app_home>/logs` (for example `/home/<app>/logs` or `$HOME/logs`).
+  // Example: "/var/log/mesh".
+  // Env: MESH_LOG_DIR.
+  string log_dir = 1;
+
+  // Base filename (no path separators) inside `log_dir` for this process's rotated log.
+  // Default: `<service>.log` (from `MESH_SERVICE_NAME` or the binary/app name).
+  // Example: "ssh-mesh.log".
+  // Env: MESH_LOG_NAME.
+  string log_name = 2;
+
+  // Maximum size in bytes of a single active log file before rotation.
+  // Default: 8388608 (8 MiB). Must be > 0; 0 selects the default.
+  // Example: 16777216.
+  // Env: MESH_LOG_FILE_MAX_BYTES (accepts k/m/g or kib/mib/gib suffixes).
+  uint64 log_file_max_bytes = 3 [(mesh.api.unit) = "B"];
+
+  // Maximum cumulative size in bytes across the active log file and all rotated generations.
+  // Default: 67108864 (64 MiB). Must be >= log_file_max_bytes; 0 selects the default.
+  // Example: 134217728.
+  // Env: MESH_LOG_MAX_TOTAL_BYTES (accepts k/m/g or kib/mib/gib suffixes).
+  uint64 log_max_total_bytes = 4 [(mesh.api.unit) = "B"];
+
+  // Initial tracing EnvFilter directive controlling structured log and trace verbosity.
+  // Default: "info".
+  // Example: "ssh_mesh=debug,mesh=info,warn".
+  // Env: MESH_TRACE_LEVEL.
+  string trace_level = 5;
+}
+
 // Empty payload for RPCs that take no request parameters.
 message Empty {}
 

@@ -38,12 +38,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    api_schema::{SCHEMA_FORMAT, SchemaDoc},
+    api_schema::{
+        SCHEMA_FORMAT, Schema, decode_schema_bytes, encode_schema_bytes, is_schema_json,
+        schema_from_json, schema_from_tools_json, schema_to_json, schema_to_mcp_tools_json,
+        schema_to_tools_json,
+    },
     tagged::{NameOrTag, TaggedRecord, TaggedSchema},
 };
 
 /// Maximum accepted size (4 MiB) for an imported or cached schema artifact.
-pub use fval_schema::MAX_SCHEMA_FILE_BYTES;
+pub use crate::api_schema::MAX_SCHEMA_FILE_BYTES;
 
 const COMPANION_ARTIFACTS: &[&str] = &["tools.json", "api.json", "schema.json", "API.md"];
 
@@ -69,21 +73,21 @@ impl FileStamp {
 }
 
 /// One parsed catalog together with its source provenance and optional
-/// full-fidelity `mesh-api/2` schema document.
+/// canonical FVal 1.0 [`Schema`].
 #[derive(Debug)]
 pub struct ResolvedCatalog {
     pub component: String,
     pub version: Option<String>,
     pub dir: PathBuf,
     pub path: PathBuf,
-    pub schema: Option<Arc<SchemaDoc>>,
+    pub schema: Option<Arc<Schema>>,
     pub api: Option<Arc<Value>>,
     pub tools: Arc<Value>,
     pub catalog: Arc<TaggedSchema>,
 }
 
 impl ResolvedCatalog {
-    /// Locate a companion artifact (for example `"API.md"` or `"tools.json"`)
+    /// Locate a companion artifact (for example `"tools.json"` or `"schema.json"`)
     /// inside this resolved schema directory.
     pub fn artifact(&self, name: &str) -> Option<PathBuf> {
         if !is_safe_segment(name) {
@@ -93,13 +97,13 @@ impl ResolvedCatalog {
         path.is_file().then_some(path)
     }
 
-    /// Encode this catalog as canonical integer-tagged `fval-schema/1` FVal4 (`api.cbor`).
+    /// Encode this catalog as canonical FVal4 (`schema.fval`).
     pub fn api_cbor_bytes(&self) -> Result<Vec<u8>> {
         if let Some(schema) = &self.schema {
-            return schema.encode_cbor();
+            return encode_schema_bytes(schema);
         }
         if let Some(api) = &self.api {
-            return parse_schema_doc_json(api)?.encode_cbor();
+            return encode_schema_bytes(&schema_from_json(api)?);
         }
         let tools = self
             .tools
@@ -108,7 +112,7 @@ impl ResolvedCatalog {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let normalized = normalize_legacy_tools(tools);
-        SchemaDoc::from_tools_json(&self.component, &normalized).encode_cbor()
+        encode_schema_bytes(&schema_from_tools_json(&self.component, &normalized))
     }
 }
 
@@ -495,25 +499,17 @@ impl CatalogResolver {
 
 fn catalog_has_component_id(resolved: &ResolvedCatalog, component_id: u32) -> bool {
     if let Some(schema) = &resolved.schema
-        && (schema
-            .components
-            .iter()
-            .any(|c| c.index == Some(component_id))
-            || schema
-                .methods
-                .iter()
-                .any(|m| m.component_index == Some(component_id)))
+        && schema.services.iter().any(|s| s.id == Some(component_id))
     {
         return true;
     }
     if let Some(api) = &resolved.api
         && api
-            .get("components")
+            .get("services")
             .and_then(Value::as_array)
-            .is_some_and(|comps| {
-                comps
-                    .iter()
-                    .any(|c| c.get("index").and_then(Value::as_u64) == Some(u64::from(component_id)))
+            .is_some_and(|svcs| {
+                svcs.iter()
+                    .any(|s| s.get("id").and_then(Value::as_u64) == Some(u64::from(component_id)))
             })
     {
         return true;
@@ -535,7 +531,7 @@ fn parse_catalog_files(
     let mut merged_tools: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut merged_schema = TaggedSchema::default();
-    let mut primary_schema: Option<Arc<SchemaDoc>> = None;
+    let mut primary_schema: Option<Arc<Schema>> = None;
     let mut primary_api: Option<Arc<Value>> = None;
     let mut primary_path: Option<PathBuf> = None;
 
@@ -546,14 +542,14 @@ fn parse_catalog_files(
         });
 
         let (file_tools, file_schema) = if is_binary {
-            if let Ok(doc) = decode_schema_doc_binary(&bytes) {
+            if let Ok(doc) = decode_schema_bytes(&bytes) {
                 if primary_path.is_none() {
                     primary_path = Some(path.clone());
                 }
-                let tools = doc.to_tools_json();
-                let schema = TaggedSchema::from_schema_doc(&doc);
+                let tools = schema_to_tools_json(&doc);
+                let schema = TaggedSchema::from_schema(&doc);
                 if primary_schema.is_none() {
-                    primary_api = Some(Arc::new(doc.to_json_value()));
+                    primary_api = Some(Arc::new(schema_to_json(&doc)));
                     primary_schema = Some(Arc::new(doc));
                 }
                 (tools, schema)
@@ -566,29 +562,39 @@ fn parse_catalog_files(
                 if primary_path.is_none() {
                     primary_path = Some(path.clone());
                 }
-                let tools = extract_tools_array(&value, path)?;
-                let schema = TaggedSchema::from_tools_json(&Value::Array(tools.clone()))
-                    .with_context(|| format!("parse {} tools catalog", path.display()))?;
-                (tools, schema)
+                if is_schema_json(&value) {
+                    let doc = schema_from_json(&value)
+                        .with_context(|| format!("parse {} schema catalog", path.display()))?;
+                    let tools = schema_to_tools_json(&doc);
+                    let schema = TaggedSchema::from_schema(&doc);
+                    if primary_schema.is_none() {
+                        primary_api = Some(Arc::new(schema_to_json(&doc)));
+                        primary_schema = Some(Arc::new(doc));
+                    }
+                    (tools, schema)
+                } else {
+                    let tools = extract_tools_array(&value, path)?;
+                    let schema = TaggedSchema::from_tools_json(&Value::Array(tools.clone()))
+                        .with_context(|| format!("parse {} tools catalog", path.display()))?;
+                    (tools, schema)
+                }
             }
         } else {
             let value: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse schema catalog {}", path.display()))?;
-            // JSON Schema files (the full-fidelity `schema.json` artifacts)
-            // are not tool catalogs; they are inspection artifacts, skipped.
             if value.get("$schema").is_some() {
                 continue;
             }
             if primary_path.is_none() {
                 primary_path = Some(path.clone());
             }
-            if is_schema_doc_format(&value) {
-                let doc = parse_schema_doc_json(&value)
+            if is_schema_json(&value) {
+                let doc = schema_from_json(&value)
                     .with_context(|| format!("parse {} schema catalog", path.display()))?;
-                let tools = doc.to_tools_json();
-                let schema = TaggedSchema::from_schema_doc(&doc);
+                let tools = schema_to_tools_json(&doc);
+                let schema = TaggedSchema::from_schema(&doc);
                 if primary_schema.is_none() {
-                    primary_api = Some(Arc::new(doc.to_json_value()));
+                    primary_api = Some(Arc::new(schema_to_json(&doc)));
                     primary_schema = Some(Arc::new(doc));
                 }
                 (tools, schema)
@@ -697,28 +703,6 @@ fn normalize_legacy_schema_node(node: &mut Value) {
     }
 }
 
-pub(crate) fn is_schema_doc_format(val: &Value) -> bool {
-    matches!(
-        val.get("format").and_then(Value::as_str),
-        Some(f) if f == SCHEMA_FORMAT || f == "mesh-api/2" || f == "mesh-api/1"
-    )
-}
-
-pub(crate) fn parse_schema_doc_json(val: &Value) -> Result<SchemaDoc> {
-    if matches!(
-        val.get("format").and_then(Value::as_str),
-        Some("mesh-api/2" | "mesh-api/1")
-    ) {
-        let mut owned = val.clone();
-        if let Some(obj) = owned.as_object_mut() {
-            obj.insert("format".to_owned(), Value::String(SCHEMA_FORMAT.to_owned()));
-        }
-        SchemaDoc::from_json_value(&owned)
-    } else {
-        SchemaDoc::from_json_value(val)
-    }
-}
-
 pub(crate) fn normalize_legacy_tools(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
@@ -737,60 +721,16 @@ pub(crate) fn normalize_legacy_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn decode_schema_doc_binary(bytes: &[u8]) -> Result<SchemaDoc> {
-    if let Ok(doc) = SchemaDoc::decode_fval(bytes) {
-        return Ok(doc);
-    }
-    let legacy_flat = match fval::flat::Flat::from_bytes(bytes) {
-        Ok(_) => Some(std::borrow::Cow::Borrowed(bytes)),
-        Err(_) => fval::flat::from_wire_value(bytes)
-            .ok()
-            .map(std::borrow::Cow::Owned),
-    };
-    if let Some(flat_bytes) = legacy_flat {
-        let flat = fval::flat::Flat::from_bytes(&flat_bytes).map_err(|e| anyhow!("{e:?}"))?;
-        flat.validate_all().map_err(|e| anyhow!("{e:?}"))?;
-        let root = flat.root();
-        if root.kind() == Ok(fval::flat::Kind::Tagged)
-            && let Ok(Some(fmt_val)) = root.tag(1)
-            && fmt_val.as_bytes() == Ok(b"mesh-api/2")
-        {
-            let mut enc = fval::wire::Encoder::to_vec();
-            enc.begin_tagged().map_err(|e| anyhow!("{e:?}"))?;
-            let len = root.len().map_err(|e| anyhow!("{e:?}"))?;
-            for idx in 0..len {
-                let (k, v) = root.pair_at(idx).map_err(|e| anyhow!("{e:?}"))?;
-                let tag = k.as_u64().map_err(|e| anyhow!("{e:?}"))?;
-                enc.uint(tag).map_err(|e| anyhow!("{e:?}"))?;
-                if tag == 1 {
-                    enc.bytes(SCHEMA_FORMAT.as_bytes())
-                        .map_err(|e| anyhow!("{e:?}"))?;
-                } else {
-                    v.to_wire(&mut enc).map_err(|e| anyhow!("{e:?}"))?;
-                }
-            }
-            enc.end().map_err(|e| anyhow!("{e:?}"))?;
-            let wire = enc.finish_vec();
-            return SchemaDoc::decode_fval(&wire);
-        }
-    }
-    let value = crate::cbor::decode_flat_value_bytes(bytes)?;
-    if is_schema_doc_format(&value) {
-        return parse_schema_doc_json(&value);
-    }
-    bail!("binary payload is not a schema document")
-}
-
-/// Project `fval-schema/1` (or legacy `mesh-api/1` / `mesh-api/2`) into the tool
-/// descriptor array served by HTTP `/tools` and CLI `help` surfaces.
+/// Project a JSON `fval-schema/1` document into the tool descriptor array served by
+/// HTTP `/tools` and CLI `help` surfaces.
 pub fn tools_from_api_json(api: &Value) -> Result<Vec<Value>> {
-    Ok(parse_schema_doc_json(api)?.to_tools_json())
+    Ok(schema_to_tools_json(&schema_from_json(api)?))
 }
 
-/// Convert a legacy `tools.json` tool array into a canonical `fval-schema/1` document.
+/// Convert a legacy `tools.json` tool array into a canonical `fval-schema/1` JSON document.
 pub fn tools_to_api_json(component: &str, tools: &[Value]) -> Value {
     let normalized = normalize_legacy_tools(tools);
-    SchemaDoc::from_tools_json(component, &normalized).to_json_value()
+    schema_to_json(&schema_from_tools_json(component, &normalized))
 }
 
 /// Decode a bounded binary schema payload (`schema.fval` / `api.cbor`) into a
@@ -804,15 +744,35 @@ pub fn tools_from_binary_schema(bytes: &[u8], path: &Path) -> Result<Vec<Value>>
             bytes.len()
         );
     }
-    if let Ok(doc) = decode_schema_doc_binary(bytes) {
-        return Ok(doc.to_tools_json());
+    if let Ok(schema) = decode_schema_bytes(bytes) {
+        return Ok(schema_to_tools_json(&schema));
     }
     let value = crate::cbor::decode_flat_value_bytes(bytes)
         .with_context(|| format!("decode binary schema catalog {}", path.display()))?;
     if value.get("$schema").is_some() {
         return Ok(Vec::new());
     }
+    if is_schema_json(&value) {
+        return Ok(schema_to_tools_json(&schema_from_json(&value)?));
+    }
     extract_tools_array(&value, path)
+}
+
+/// Decode a bounded binary schema payload (`schema.fval`) into MCP-projected tool descriptors
+/// (exporting only `@mcp:` methods and fields when `@mcp:` annotations are present).
+pub fn mcp_tools_from_binary_schema(bytes: &[u8], path: &Path) -> Result<Vec<Value>> {
+    if bytes.len() > MAX_SCHEMA_FILE_BYTES {
+        bail!(
+            "schema file {} exceeds {} byte limit ({} bytes)",
+            path.display(),
+            MAX_SCHEMA_FILE_BYTES,
+            bytes.len()
+        );
+    }
+    if let Ok(schema) = decode_schema_bytes(bytes) {
+        return Ok(schema_to_mcp_tools_json(&schema));
+    }
+    tools_from_binary_schema(bytes, path)
 }
 
 /// Process-wide resolver used by compatibility helpers and gateway registries.
@@ -1038,7 +998,14 @@ pub struct SchemaCacheConfig {
 }
 
 /// One on-demand schema source entry in `<schema-root>/config.toml`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Canonical TOML uses flat `uri` + optional `match`:
+/// - `file:///abs/path` (or bare `/abs/path`) → local directory
+/// - `http://...` or `https://...` → discovery/gateway HTTP schema endpoint
+/// - `github://<owner>/<repo>/<path>[?ref=<ref>]` → raw GitHub content (default ref `main`)
+///
+/// Legacy `{ type = "dir"|"discovery"|"github", ... }` entries remain accepted on read.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SchemaSource {
     /// Passive local directory (for example `/opt/*/share/mesh/schemas`).
@@ -1062,6 +1029,133 @@ pub enum SchemaSource {
         #[serde(default, rename = "match")]
         pattern: Option<String>,
     },
+}
+
+impl SchemaSource {
+    /// Parse a canonical flat URI (`file://`, `/...`, `http://`, `https://`, or
+    /// `github://owner/repo/path[?ref=...]`) into a [`SchemaSource`].
+    pub fn from_uri(uri: &str, pattern: Option<String>) -> Result<Self> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            bail!("schema source uri must not be empty");
+        }
+        if let Some(rest) = trimmed.strip_prefix("file://") {
+            if rest.is_empty() {
+                bail!("file:// schema source uri must include a path");
+            }
+            return Ok(Self::Dir {
+                path: rest.to_owned(),
+                pattern,
+            });
+        }
+        if trimmed.starts_with('/') {
+            return Ok(Self::Dir {
+                path: trimmed.to_owned(),
+                pattern,
+            });
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Ok(Self::Discovery {
+                url: trimmed.to_owned(),
+                pattern,
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("github://") {
+            let (base, query) = match rest.split_once('?') {
+                Some((b, q)) => (b, Some(q)),
+                None => (rest, None),
+            };
+            let mut parts = base.splitn(3, '/');
+            let owner = parts.next().unwrap_or("").trim();
+            let repo_name = parts.next().unwrap_or("").trim();
+            let path = parts.next().unwrap_or("").trim();
+            if owner.is_empty() || repo_name.is_empty() || path.is_empty() {
+                bail!("github:// schema source uri must have form github://<owner>/<repo>/<path>[?ref=<ref>]");
+            }
+            let mut git_ref = default_git_ref();
+            if let Some(q) = query {
+                for pair in q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=')
+                        && k == "ref"
+                        && !v.trim().is_empty()
+                    {
+                        git_ref = v.trim().to_owned();
+                    }
+                }
+            }
+            return Ok(Self::Github {
+                repo: format!("{owner}/{repo_name}"),
+                git_ref,
+                path: path.to_owned(),
+                pattern,
+            });
+        }
+        bail!("unsupported schema source uri scheme in {trimmed:?} (expected file://, http(s)://, or github://)")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SchemaSourceWire {
+    Uri {
+        uri: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+    Legacy(LegacySchemaSource),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum LegacySchemaSource {
+    Dir {
+        path: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+    Discovery {
+        url: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+    Github {
+        repo: String,
+        #[serde(default = "default_git_ref", rename = "ref")]
+        git_ref: String,
+        path: String,
+        #[serde(default, rename = "match")]
+        pattern: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for SchemaSource {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match SchemaSourceWire::deserialize(deserializer)? {
+            SchemaSourceWire::Uri { uri, pattern } => {
+                Self::from_uri(&uri, pattern).map_err(serde::de::Error::custom)
+            }
+            SchemaSourceWire::Legacy(LegacySchemaSource::Dir { path, pattern }) => {
+                Ok(Self::Dir { path, pattern })
+            }
+            SchemaSourceWire::Legacy(LegacySchemaSource::Discovery { url, pattern }) => {
+                Ok(Self::Discovery { url, pattern })
+            }
+            SchemaSourceWire::Legacy(LegacySchemaSource::Github {
+                repo,
+                git_ref,
+                path,
+                pattern,
+            }) => Ok(Self::Github {
+                repo,
+                git_ref,
+                path,
+                pattern,
+            }),
+        }
+    }
 }
 
 fn default_git_ref() -> String {
@@ -1203,26 +1297,31 @@ fn normalize_schema_payload(
         || lower_hint.ends_with(".fval")
         || lower_hint.ends_with(".cbor");
     if is_fval_or_cbor {
-        if let Ok(doc) = decode_schema_doc_binary(bytes) {
-            let _ = TaggedSchema::from_schema_doc(&doc);
-            return Ok((doc.encode_cbor()?, None));
+        if let Ok(schema) = decode_schema_bytes(bytes) {
+            let _ = TaggedSchema::from_schema(&schema);
+            return Ok((encode_schema_bytes(&schema)?, None));
         }
         let value = crate::cbor::decode_flat_value_bytes(bytes)
             .with_context(|| format!("decode FVal4 schema for {component}"))?;
         if value.get("$schema").is_some() {
             bail!("JSON Schema inspection document cannot be imported as a catalog");
         }
+        if is_schema_json(&value) {
+            let schema = schema_from_json(&value)?;
+            let _ = TaggedSchema::from_schema(&schema);
+            return Ok((encode_schema_bytes(&schema)?, None));
+        }
         let tools = value
             .as_array()
             .cloned()
             .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
             .with_context(|| {
-                format!("{component}: expected {SCHEMA_FORMAT}, mesh-api/2, mesh-api/1, tools array, or {{\"tools\": [...]}}")
+                format!("{component}: expected {SCHEMA_FORMAT}, tools array, or {{\"tools\": [...]}}")
             })?;
         TaggedSchema::from_tools_json(&Value::Array(tools.clone()))?;
         let normalized = normalize_legacy_tools(&tools);
-        let doc = SchemaDoc::from_tools_json(component, &normalized);
-        return Ok((doc.encode_cbor()?, Some(serde_json::to_vec_pretty(&tools)?)));
+        let schema = schema_from_tools_json(component, &normalized);
+        return Ok((encode_schema_bytes(&schema)?, Some(serde_json::to_vec_pretty(&tools)?)));
     }
 
     let value: Value = serde_json::from_slice(bytes)
@@ -1230,10 +1329,10 @@ fn normalize_schema_payload(
     if value.get("$schema").is_some() {
         bail!("JSON Schema inspection document cannot be imported as a catalog");
     }
-    if is_schema_doc_format(&value) {
-        let doc = parse_schema_doc_json(&value)?;
-        let _ = TaggedSchema::from_schema_doc(&doc);
-        return Ok((doc.encode_cbor()?, None));
+    if is_schema_json(&value) {
+        let schema = schema_from_json(&value)?;
+        let _ = TaggedSchema::from_schema(&schema);
+        return Ok((encode_schema_bytes(&schema)?, None));
     }
 
     let tools = value
@@ -1241,13 +1340,13 @@ fn normalize_schema_payload(
         .cloned()
         .or_else(|| value.get("tools").and_then(Value::as_array).cloned())
         .with_context(|| {
-            format!("{component}: expected {SCHEMA_FORMAT}, mesh-api/2, mesh-api/1, tools array, or {{\"tools\": [...]}}")
+            format!("{component}: expected {SCHEMA_FORMAT}, tools array, or {{\"tools\": [...]}}")
         })?;
     TaggedSchema::from_tools_json(&Value::Array(tools.clone()))?;
     let normalized = normalize_legacy_tools(&tools);
-    let doc = SchemaDoc::from_tools_json(component, &normalized);
-    let cbor = doc.encode_cbor()?;
-    Ok((cbor, Some(bytes.to_vec())))
+    let schema = schema_from_tools_json(component, &normalized);
+    let fval_bytes = encode_schema_bytes(&schema)?;
+    Ok((fval_bytes, Some(bytes.to_vec())))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1638,24 +1737,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let ver_dir = temp.path().join("demo").join("2");
         fs::create_dir_all(&ver_dir).unwrap();
-        let api = json!({
-            "format": "mesh-api/1",
-            "components": [{"name": "demo", "index": 42}],
-            "types": [],
-            "methods": [{
-                "name": "demo.from_cbor",
-                "component": "demo",
-                "method": "from_cbor",
-                "index": 7,
-                "summary": "From CBOR",
-                "visibility": "public",
-                "request": {"fields": []},
-                "response": {"fields": []}
-            }]
-        });
+        let schema = Schema {
+            package: "mesh.demo".into(),
+            types: Vec::new(),
+            services: vec![crate::api_schema::ServiceDef {
+                name: "Demo".into(),
+                id: Some(42),
+                version: 1,
+                methods: vec![crate::api_schema::MethodDef {
+                    name: "FromCbor".into(),
+                    id: 7,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
         fs::write(
             ver_dir.join("api.cbor"),
-            crate::cbor::encode_flat_plain_value_bytes(&api).unwrap(),
+            encode_schema_bytes(&schema).unwrap(),
         )
         .unwrap();
         fs::write(
@@ -1933,30 +2032,59 @@ mod tests {
     }
 
     #[test]
-    fn cache_config_parses_dir_discovery_and_github_sources() {
+    fn cache_config_parses_flat_uri_and_legacy_sources() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
             temp.path().join("config.toml"),
             r#"
 [[source]]
-type = "dir"
-path = "/opt/*/share/mesh/schemas"
+uri = "file:///opt/*/share/mesh/schemas"
 
 [[source]]
-type = "discovery"
-url = "http://127.0.0.1:8080/_m/mesh/schemas"
+uri = "http://127.0.0.1:8080/_m/mesh/schemas"
 
 [[source]]
-type = "github"
-repo = "costinm/esp-xip-modules"
-ref = "main"
-path = "api/{name}.API.md"
+uri = "github://costinm/esp-xip-modules/api/{name}.API.md?ref=v2"
 match = "xip-*"
+
+[[source]]
+type = "dir"
+path = "/var/schemas"
 "#,
         )
         .unwrap();
         let cfg = load_cache_config(temp.path()).unwrap().unwrap();
-        assert_eq!(cfg.sources.len(), 3);
+        assert_eq!(cfg.sources.len(), 4);
+        assert_eq!(
+            cfg.sources[0],
+            SchemaSource::Dir {
+                path: "/opt/*/share/mesh/schemas".into(),
+                pattern: None,
+            }
+        );
+        assert_eq!(
+            cfg.sources[1],
+            SchemaSource::Discovery {
+                url: "http://127.0.0.1:8080/_m/mesh/schemas".into(),
+                pattern: None,
+            }
+        );
+        assert_eq!(
+            cfg.sources[2],
+            SchemaSource::Github {
+                repo: "costinm/esp-xip-modules".into(),
+                git_ref: "v2".into(),
+                path: "api/{name}.API.md".into(),
+                pattern: Some("xip-*".into()),
+            }
+        );
+        assert_eq!(
+            cfg.sources[3],
+            SchemaSource::Dir {
+                path: "/var/schemas".into(),
+                pattern: None,
+            }
+        );
         assert!(pattern_matches(Some("xip-*"), "xip-flash"));
         assert!(!pattern_matches(Some("xip-*"), "lmesh"));
     }
@@ -2028,52 +2156,49 @@ match = "xip-*"
     }
 
     #[test]
-    fn importing_legacy_tools_and_api_v1_writes_integer_tagged_cbor_v2() {
+    fn importing_legacy_tools_and_schema_json_writes_fval4_schema() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
         let tools_bytes = br#"[{"name":"demo.ping","x-component-index":12,"x-method-index":1}]"#;
         let imp1 =
             import_bytes_to_cache("demo", "1", "json", tools_bytes, &[], &cache, false).unwrap();
-        let cbor1 = fs::read(&imp1.api_cbor).unwrap();
-        // Verify FVal4 TAGGED root has tag 1 == SCHEMA_FORMAT, not text("format").
-        let flat1 = fval::flat::Flat::from_bytes(&cbor1).unwrap();
-        flat1.validate_all().unwrap();
-        assert_eq!(flat1.root().kind().unwrap(), fval::flat::Kind::Tagged);
-        assert_eq!(
-            flat1.root().tag(1).unwrap().unwrap().as_bytes().unwrap(),
-            SCHEMA_FORMAT.as_bytes()
-        );
+        let fval1 = fs::read(&imp1.api_cbor).unwrap();
+        let decoded1 = decode_schema_bytes(&fval1).unwrap();
+        assert_eq!(decoded1.services.len(), 1);
+        assert_eq!(decoded1.services[0].id, Some(12));
 
-        let v1_json = serde_json::to_vec(&json!({
-            "format": "mesh-api/1",
-            "components": [{"name": "demo", "index": 12}],
-            "types": [{
-                "kind": "enum",
-                "name": "ErrCode",
-                "values": [{"value": -2, "name": "ERR_IO"}]
-            }],
-            "methods": [{
-                "name": "demo.check",
-                "component": "demo",
-                "method": "check",
-                "index": 2,
-                "summary": "Check",
-                "visibility": "public",
-                "request": {"fields": [{"tag": 1, "name": "code", "type": "ErrCode"}]},
-                "response": {"fields": []}
+        let schema_json = serde_json::to_vec(&json!({
+            "format": SCHEMA_FORMAT,
+            "package": "mesh.demo",
+            "types": [
+                {
+                    "kind": "enum",
+                    "name": "ErrCode",
+                    "values": [{"id": -2, "name": "ERR_IO"}]
+                },
+                {
+                    "kind": "tagged",
+                    "name": "CheckRequest",
+                    "fields": [{"tag": 1, "name": "code", "ftype": "enum", "target": 0}]
+                }
+            ],
+            "services": [{
+                "name": "Demo",
+                "id": 12,
+                "version": 1,
+                "methods": [{
+                    "name": "Check",
+                    "id": 2,
+                    "request_type": 1
+                }]
             }]
         }))
         .unwrap();
         let imp2 =
-            import_bytes_to_cache("demo", "2", "json", &v1_json, &[], &cache, false).unwrap();
-        let cbor2 = fs::read(&imp2.api_cbor).unwrap();
-        let flat2 = fval::flat::Flat::from_bytes(&cbor2).unwrap();
-        flat2.validate_all().unwrap();
-        assert_eq!(flat2.root().kind().unwrap(), fval::flat::Kind::Tagged);
-        assert_eq!(
-            flat2.root().tag(1).unwrap().unwrap().as_bytes().unwrap(),
-            SCHEMA_FORMAT.as_bytes()
-        );
+            import_bytes_to_cache("demo", "2", "json", &schema_json, &[], &cache, false).unwrap();
+        let fval2 = fs::read(&imp2.api_cbor).unwrap();
+        let decoded2 = decode_schema_bytes(&fval2).unwrap();
+        assert_eq!(decoded2.package, "mesh.demo");
 
         let resolver = CatalogResolver::default();
         let resolved = resolver

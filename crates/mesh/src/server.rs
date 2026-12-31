@@ -136,12 +136,15 @@ impl MeshListener {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let auth = AuthConfig::load_for_app(app_name);
         let current_uid = unsafe { libc::getuid() };
-        let enforce_delegation = std::env::var("MESH_ENFORCE_DELEGATION")
-            .map(|v| {
+        let enforce_delegation = match std::env::var("MESH_ENFORCE_DELEGATION") {
+            Ok(v) => {
                 let v = v.trim();
-                v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v == "yes"
-            })
-            .unwrap_or(false);
+                v.eq_ignore_ascii_case("1")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+            }
+            Err(_) => auth.as_ref().is_some_and(|cfg| cfg.enforce_delegation),
+        };
 
         let mode = if let Some(listener) = take_activated_unix_listener()? {
             ListenerMode::Uds(listener)

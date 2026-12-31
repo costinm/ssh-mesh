@@ -74,6 +74,112 @@ message MeshAcceptedFdRequest {
   ActivationContext context = 4;
 }
 
+// One on-demand schema source entry (`[[source]]` in `<schema-root>/config.toml`).
+// Used by `mesh-schema` when fetching missing component schemas into the local cache.
+// Example: `{ uri = "file:///opt/ssh-mesh/share/mesh/schemas", match = "mesh*" }`.
+// Example: `{ uri = "https://gw.example.com/schemas" }`.
+// Example: `{ uri = "github://costinm/ssh-mesh/schemas/{name}/{version}?ref=main" }`.
+message SchemaSource {
+  // Source URI identifying where to fetch schemas:
+  // - `file:///abs/path` (or bare `/abs/path`) for a local directory,
+  // - `http://...` or `https://...` for a mesh discovery/gateway schema endpoint,
+  // - `github://<owner>/<repo>/<path>[?ref=<ref>]` (default ref `main`; supports `{name}` and `{version}`).
+  // Default: "" (invalid; must be non-empty).
+  string uri = 1;
+
+  // Glob pattern (`*` wildcards) restricting which component names this source serves.
+  // Default: "" (matches all components).
+  // Example: "xip-*".
+  // TOML: "match".
+  string match = 2;
+}
+
+// Local schema cache configuration loaded from `<schema-root>/config.toml`.
+message SchemaCacheConfig {
+  // Ordered list of on-demand schema sources consulted on cache miss.
+  // Default: empty list.
+  // TOML: `[[source]]`.
+  repeated SchemaSource source = 1;
+}
+
+// Process directory layout and client helper settings for applications using `crates/mesh`,
+// `mesh-cli`, and `mesh-mcp`. Precedence: env var > config > built-in default.
+message MeshRuntimeConfig {
+  // Root filesystem prefix replacing `/home`, `/opt`, and `/run/mesh` for isolated deployments.
+  // Default: "" (uses `/home`, `/opt`, `/run/mesh` as root; `./mesh` and `$HOME/.local/run` non-root).
+  // Example: "/srv/mesh-sandbox".
+  // Env: MESH_HOME.
+  // Stability: internal.
+  string mesh_home = 1;
+
+  // Direct mutable state home directory for the current app (holds `etc/`, `files/`, `cache/`, `run/`, `logs/`).
+  // Default: `/home/<app>` (or `$HOME` when shared app home is unreadable).
+  // Example: "/home/ssh-mesh".
+  // Env: MESH_APP_HOME.
+  // Stability: internal.
+  string app_home = 2;
+
+  // Direct read-only package installation root for the current app (holds `bin/`, `etc/`, `resources/`, `share/`).
+  // Default: `/opt/<app>`.
+  // Example: "/opt/ssh-mesh".
+  // Env: MESH_APP_OPT.
+  // Stability: internal.
+  string app_opt = 3;
+
+  // Base directory for public mesh Unix IPC sockets (`<run_base>/<app>/mesh.sock`).
+  // Default: `/run/mesh` (root) or `$HOME/.local/run` (non-root).
+  // Env: MESH_RUN_BASE.
+  // Stability: internal.
+  string run_base = 4;
+
+  // Explicit resource directory replacing the default `<app_home>/etc/resources` and `<app_opt>/resources` lookup.
+  // Default: "" (uses standard mutable-then-packaged lookup).
+  // Env: MESH_RES_DIR.
+  // Stability: internal.
+  string resource_dir = 5;
+
+  // Ordered schema catalog search root directories.
+  // Default: `$HOME/opt/*/share/mesh/schemas`, `/opt/*/share/mesh/schemas`, `$HOME/var/schemas`, `/var/schemas`.
+  // Example: ["/opt/ssh-mesh/share/mesh/schemas"].
+  // Env: MESH_SCHEMA_DIR (colon-separated).
+  repeated string schema_dirs = 6;
+
+  // Service-definition directory scanned by CLI clients to resolve logical service `[Mesh]` endpoints.
+  // Default: standard mesh-init config directories.
+  // Env: MESH_SERVICE_DIR.
+  string service_dir = 7;
+
+  // Local `ssh-mesh` gateway Unix socket used by unprivileged clients for egress forwarding.
+  // Default: resolved `ssh-mesh` service socket (for example `/run/mesh/ssh-mesh/mesh.sock.fval`).
+  // Env: MESH_GATEWAY_SOCKET.
+  string gateway_socket = 8;
+
+  // Default outbound RPC wire format for CLI invocations: "auto", "cbor", "json", "text", or "mux".
+  // Default: "auto".
+  // Env: MESH_DEST_FORMAT.
+  string dest_format = 9;
+
+  // External OpenSSH client binary executed when `mesh` falls back to SSH CLI pass-through.
+  // Default: "/usr/bin/ssh".
+  // Env: MESH_SSH_COMMAND.
+  string ssh_command = 10;
+
+  // Directories searched by `mesh-mcp` for component schemas and optional `tools.json` overlays.
+  // Default: standard schema roots and `<app_home>/etc/mcp`.
+  // Env: MESH_MCP_DIR (colon-separated).
+  repeated string mcp_dirs = 11;
+
+  // Grace period in seconds after a service's last activity finishes before reporting `IDLE=1` to its supervisor.
+  // Default: 5.
+  // Env: MESH_IDLE_GRACE.
+  uint64 idle_grace_secs = 12 [(mesh.api.unit) = "s"];
+
+  // Client HTTP or tunnel authentication credential (`ID:SECRET` API key or bearer token).
+  // Default: "" (unauthenticated).
+  // Env: MESH_API_KEY.
+  string api_key = 13 [(mesh.api.format) = "secret"];
+}
+
 // Empty payload for RPCs taking no request parameters or returning an empty acknowledgement.
 message Empty {}
 

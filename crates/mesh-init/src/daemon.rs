@@ -4644,7 +4644,7 @@ impl Daemon {
     /// re-evaluating, so an action's effect is observable.
     fn spawn_pressure_policy_task(daemon: Arc<Daemon>) {
         tokio::spawn(async move {
-            let policy = crate::pressure::PressurePolicy::default().from_env();
+            let policy = crate::supervisor_config::effective_pressure_policy();
             let mut history = crate::pressure::PressureHistory::default();
             info!("pressure_policy_started");
             loop {

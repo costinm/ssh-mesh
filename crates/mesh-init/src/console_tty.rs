@@ -82,10 +82,8 @@ mod imp {
         if !config.activation.is_empty()
             || config.activation_mode != ServiceActivationMode::Stdio
             || config.activation_socket.is_some()
-            || config.is_job()
-            || config.save_result
         {
-            return Err(invalid("cannot be combined with socket activation or jobs"));
+            return Err(invalid("cannot be combined with socket activation"));
         }
         Ok(())
     }

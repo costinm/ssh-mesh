@@ -4,7 +4,6 @@ use hyper::body::{Bytes, Frame};
 use hyper::{Method, Request, Uri};
 use hyper_util::rt::TokioExecutor;
 use std::env;
-use std::fs::OpenOptions;
 use std::process;
 use std::str::FromStr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -450,22 +449,12 @@ fn detect_transport(arg: &str) -> Transport {
 
 fn init_telemetry() {
     let filter = tracing_subscriber::EnvFilter::from_default_env();
-    let log_path = env::var("MESH_LOG_FILE").unwrap_or_else(|_| {
-        mesh::paths::AppPaths::for_app("h2t")
-            .run_dir("h2t")
-            .join("h2t.log")
-            .to_string_lossy()
-            .into_owned()
-    });
-
-    if let Some(parent) = std::path::Path::new(&log_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+    let log_path = mesh::logging::log_path("h2t");
+    if let Ok(writer) = mesh::logging::open_log_writer(log_path, mesh::logging::LogFileAccess::default()) {
+        let writer = std::sync::Mutex::new(writer);
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(move || file.try_clone().expect("clone h2t log file"))
+            .with_writer(writer)
             .with_ansi(false)
             .init();
     } else {
@@ -495,7 +484,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let target = &args[1];
-    let token = env::var("TUN_TOKEN").ok();
+    let token = env::var("MESH_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("TUN_TOKEN").ok().filter(|v| !v.trim().is_empty()));
 
     match detect_transport(target) {
         Transport::Uds => handle_uds(target).await?,

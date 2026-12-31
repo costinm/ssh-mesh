@@ -119,16 +119,11 @@ pub struct MeshServiceRegistry {
 
 impl Default for MeshServiceRegistry {
     fn default() -> Self {
-        let registry = Self {
+        Self {
             services: Arc::new(RwLock::new(HashMap::new())),
             api_key: Arc::new(RwLock::new(None)),
             next_request_id: Arc::new(AtomicU64::new(1)),
-        };
-        // This is an ssh-mesh HTTP setting, not a property of an individual
-        // service such as lmesh.  Empty values deliberately disable the
-        // bootstrap key for localhost development.
-        registry.set_api_key(std::env::var("SSH_MESH_HTTP_API_KEY").ok());
-        registry
+        }
     }
 }
 
@@ -207,27 +202,42 @@ impl MeshServiceRegistry {
         self.register_catalog(catalog, backend, encoding)
     }
 
-    /// Register the services named by `SSH_MESH_MESH_SERVICES`: comma-separated
-    /// `catalog=target` entries (such as `/path/to/mesh.sock.fval`,
-    /// `/path/to/mesh.sock`, `unix://...`, `seqpacket://...`, `quic://host:port`,
-    /// or `udp://host:port`). An entry that cannot be loaded is reported and
-    /// skipped, so one absent service does not stop the others.
-    pub fn register_from_env(&self) -> Vec<(String, Result<Vec<String>>)> {
-        let Some(value) = std::env::var("SSH_MESH_MESH_SERVICES")
+    /// Register services from `mesh.toml` `[mesh_services]` layered with
+    /// `SSH_MESH_MESH_SERVICES` env overrides (`env > config`).
+    pub fn register_from_config_and_env(
+        &self,
+        configured: &HashMap<String, String>,
+    ) -> Vec<(String, Result<Vec<String>>)> {
+        let mut merged: std::collections::BTreeMap<String, String> = configured
+            .iter()
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .collect();
+        if let Some(value) = std::env::var("SSH_MESH_MESH_SERVICES")
             .ok()
             .filter(|value| !value.trim().is_empty())
-        else {
-            return Vec::new();
-        };
-        value
-            .split(',')
-            .filter_map(|entry| entry.trim().split_once('='))
-            .map(|(catalog, target)| {
+        {
+            for (catalog, target) in value.split(',').filter_map(|entry| entry.trim().split_once('=')) {
                 let catalog = catalog.trim();
-                let result = self.register_catalog_target(catalog, target.trim());
-                (catalog.to_owned(), result)
+                let target = target.trim();
+                if !catalog.is_empty() && !target.is_empty() {
+                    merged.insert(catalog.to_owned(), target.to_owned());
+                }
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(catalog, target)| {
+                let result = self.register_catalog_target(&catalog, &target);
+                (catalog, result)
             })
             .collect()
+    }
+
+    /// Register the services named by `SSH_MESH_MESH_SERVICES`: comma-separated
+    /// `catalog=target` entries.
+    pub fn register_from_env(&self) -> Vec<(String, Result<Vec<String>>)> {
+        self.register_from_config_and_env(&HashMap::new())
     }
 
     /// Resolve a numeric component tag to a registered service name by checking
@@ -1724,7 +1734,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
         let _router: axum::Router<()> = routes().with_state(state.clone());
@@ -1817,23 +1826,23 @@ mod tests {
         let comp_dir = schema_dir.join("demo/2");
         std::fs::create_dir_all(&comp_dir).unwrap();
         let api = json!({
-            "format": "mesh-api/1",
-            "components": [{"name": "demo", "index": 12}],
+            "format": mesh::api_schema::SCHEMA_FORMAT,
+            "package": "demo",
             "types": [],
-            "methods": [{
-                "name": "demo.ping",
-                "component": "demo",
-                "method": "ping",
-                "index": 1,
-                "summary": "Ping demo",
-                "visibility": "public",
-                "request": {"fields": []},
-                "response": {"fields": []}
+            "services": [{
+                "name": "demo",
+                "id": 12,
+                "methods": [{
+                    "name": "ping",
+                    "id": 1,
+                    "doc": {"": "Ping demo"}
+                }]
             }]
         });
+        let schema = mesh::api_schema::schema_from_json(&api).unwrap();
         std::fs::write(
-            comp_dir.join("api.cbor"),
-            mesh::cbor::encode_flat_plain_value_bytes(&api).unwrap(),
+            comp_dir.join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&schema).unwrap(),
         )
         .unwrap();
 
@@ -1843,7 +1852,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
 
@@ -1876,9 +1884,9 @@ mod tests {
         let cbor_bytes = axum::body::to_bytes(cbor_resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor_bytes).unwrap();
-        assert_eq!(doc.format, mesh::api_schema::SCHEMA_FORMAT);
-        assert_eq!(doc.methods[0].name, "demo.ping");
+        let doc = mesh::api_schema::decode_schema_bytes(&cbor_bytes).unwrap();
+        assert_eq!(doc.services[0].name, "demo");
+        assert_eq!(doc.services[0].methods[0].name, "ping");
 
         let json_resp = get_schema_version(
             State(state.clone()),
@@ -1896,7 +1904,7 @@ mod tests {
             .unwrap();
         let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
         assert_eq!(json_val["format"], mesh::api_schema::SCHEMA_FORMAT);
-        assert_eq!(json_val["methods"][0]["name"], "demo.ping");
+        assert_eq!(json_val["services"][0]["methods"][0]["name"], "ping");
 
         let tools_resp = get_schema(
             State(state),
@@ -1936,47 +1944,45 @@ mod tests {
         let schema_dir = dir.path().join("schemas");
         let comp_dir = schema_dir.join("postcall_demo/1");
         std::fs::create_dir_all(&comp_dir).unwrap();
-        let doc = mesh::api_schema::SchemaDoc {
-            components: vec![mesh::api_schema::ComponentDef {
-                name: "postcall_demo".to_owned(),
-                index: Some(12),
+        let doc = mesh::api_schema::Schema {
+            package: "mesh.postcall_demo".to_owned(),
+            types: vec![mesh::api_schema::TypeDef {
+                name: "InfoResponse".to_owned(),
+                kind: mesh::api_schema::TypeKind::Tagged,
+                fields: vec![
+                    mesh::api_schema::FieldDef {
+                        tag: 1,
+                        name: "status".to_owned(),
+                        ftype: mesh::api_schema::FieldType::String,
+                        ..Default::default()
+                    },
+                    mesh::api_schema::FieldDef {
+                        tag: 2,
+                        name: "uptime_ms".to_owned(),
+                        ftype: mesh::api_schema::FieldType::Uint64,
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }],
-            methods: vec![mesh::api_schema::MethodDef {
-                name: "postcall_demo.info".to_owned(),
-                component: "postcall_demo".to_owned(),
-                method: "info".to_owned(),
-                index: Some(1),
-                component_index: Some(12),
-                summary: "Read info".to_owned(),
-                doc: None,
-                visibility: "public".to_owned(),
-                request: mesh::api_schema::ShapeDef::default(),
-                response: mesh::api_schema::ShapeDef {
-                    type_ref: None,
-                    fields: vec![
-                        mesh::api_schema::FieldDef {
-                            tag: 1,
-                            name: "status".to_owned(),
-                            field_type: "string".to_owned(),
-                            ..Default::default()
-                        },
-                        mesh::api_schema::FieldDef {
-                            tag: 2,
-                            name: "uptime_ms".to_owned(),
-                            field_type: "u64".to_owned(),
-                            ..Default::default()
-                        },
-                    ],
-                    max_encoded_size: None,
-                },
-                errors: Vec::new(),
-                deprecated: false,
-                options: std::collections::BTreeMap::new(),
+            services: vec![mesh::api_schema::ServiceDef {
+                name: "postcall_demo".to_owned(),
+                id: Some(12),
+                version: 1,
+                methods: vec![mesh::api_schema::MethodDef {
+                    name: "info".to_owned(),
+                    id: 1,
+                    response_type: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
             }],
-            ..Default::default()
         };
-        std::fs::write(comp_dir.join("api.cbor"), doc.encode_cbor().unwrap()).unwrap();
+        std::fs::write(
+            comp_dir.join("api.cbor"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
         let _schema_guard = SchemaDirGuard::set(&schema_dir);
 
         let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
@@ -1991,7 +1997,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
 
@@ -2045,47 +2050,34 @@ mod tests {
         let schema_dir = dir.path().join("schemas");
         let comp_dir = schema_dir.join("visibility_demo/1");
         std::fs::create_dir_all(&comp_dir).unwrap();
-        let doc = mesh::api_schema::SchemaDoc {
-            components: vec![mesh::api_schema::ComponentDef {
+        let doc = mesh::api_schema::Schema {
+            package: "mesh.visibility_demo".to_owned(),
+            types: Vec::new(),
+            services: vec![mesh::api_schema::ServiceDef {
                 name: "visibility_demo".to_owned(),
-                index: Some(13),
+                id: Some(13),
+                version: 1,
+                methods: vec![
+                    mesh::api_schema::MethodDef {
+                        name: "ping".to_owned(),
+                        id: 1,
+                        ..Default::default()
+                    },
+                    mesh::api_schema::MethodDef {
+                        name: "internal".to_owned(),
+                        id: 2,
+                        visibility: vec!["PRIVATE".to_owned()],
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }],
-            methods: vec![
-                mesh::api_schema::MethodDef {
-                    name: "visibility_demo.ping".to_owned(),
-                    component: "visibility_demo".to_owned(),
-                    method: "ping".to_owned(),
-                    index: Some(1),
-                    component_index: Some(13),
-                    summary: "Public ping".to_owned(),
-                    doc: None,
-                    visibility: "public".to_owned(),
-                    request: mesh::api_schema::ShapeDef::default(),
-                    response: mesh::api_schema::ShapeDef::default(),
-                    errors: Vec::new(),
-                    deprecated: false,
-                    options: std::collections::BTreeMap::new(),
-                },
-                mesh::api_schema::MethodDef {
-                    name: "visibility_demo.internal".to_owned(),
-                    component: "visibility_demo".to_owned(),
-                    method: "internal".to_owned(),
-                    index: Some(2),
-                    component_index: Some(13),
-                    summary: "Private internal method".to_owned(),
-                    doc: None,
-                    visibility: "private".to_owned(),
-                    request: mesh::api_schema::ShapeDef::default(),
-                    response: mesh::api_schema::ShapeDef::default(),
-                    errors: Vec::new(),
-                    deprecated: false,
-                    options: std::collections::BTreeMap::new(),
-                },
-            ],
-            ..Default::default()
         };
-        std::fs::write(comp_dir.join("api.cbor"), doc.encode_cbor().unwrap()).unwrap();
+        std::fs::write(
+            comp_dir.join("api.cbor"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
         let _schema_guard = SchemaDirGuard::set(&schema_dir);
 
         let node = Arc::new(crate::MeshNode::new(Some(dir.path().to_path_buf()), None));
@@ -2100,7 +2092,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
 
@@ -2161,7 +2152,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node.clone(),
-            target_http_address: None,
             web_root: None,
         };
 
@@ -2246,7 +2236,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
         let to = format!("uds://{}", sock_path.display());
@@ -2314,7 +2303,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
 
@@ -2398,7 +2386,6 @@ mod tests {
         let state = AppState {
             ssh_client_manager: node.route_client_manager.clone(),
             ssh_server: node,
-            target_http_address: None,
             web_root: None,
         };
 

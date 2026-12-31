@@ -713,9 +713,9 @@ mod tests {
         let resolved = resolve_spec(Some(cache.clone()), "demo@3").unwrap();
         let cbor = export_bytes(&resolved, ExportFormat::Cbor).unwrap();
         assert!(!cbor.is_empty());
-        let doc = mesh::api_schema::SchemaDoc::decode_cbor(&cbor).unwrap();
-        assert_eq!(doc.format, mesh::api_schema::SCHEMA_FORMAT);
-        assert_eq!(doc.methods[0].name, "demo.status");
+        let doc = mesh::api_schema::decode_schema_bytes(&cbor).unwrap();
+        assert_eq!(doc.services[0].name, "demo");
+        assert_eq!(doc.services[0].methods[0].name, "status");
         let json_bytes = export_bytes(&resolved, ExportFormat::Json).unwrap();
         let api: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
         assert_eq!(api["format"], mesh::api_schema::SCHEMA_FORMAT);

@@ -3,9 +3,13 @@ syntax = "proto3";
 
 package mesh.mesh_init;
 
+import "auth.proto";
+import "c.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/struct.proto";
 import "mesh/api/annotations.proto";
+import "trace.proto";
+import "triggers.proto";
 
 // Query status for a single service or all loaded services.
 message MeshInitStatusRequest {
@@ -439,6 +443,948 @@ message MeshInitJobFinishedRequest {
 message MeshInitJobFinishedResponse {
   // True when the completion report was recorded.
   bool reported = 1;
+}
+
+// ============================================================================
+// Service Unit, Supervisor, and Persisted Job Data Contracts
+// ============================================================================
+
+// Configuration directory entry with optional workload identity and sandbox overrides.
+// Shared between `MeshInitConfig.runtime.config_dirs` and the `config_dir` RPC.
+message ConfigDirSpec {
+  // Absolute path to a directory containing `<service>.toml` unit files.
+  // Default: "" (required).
+  // Example: "/home/admin/etc/mesh-init".
+  string dir = 1;
+
+  // Enforced Unix UID applied to every unit loaded from `dir` (non-root strips privileged overrides).
+  // Default: unset (units use their own configured `User`).
+  optional uint32 uid = 2;
+
+  // Enforced Unix GID applied to every unit loaded from `dir`.
+  // Default: unset (uses primary GID of `uid` when `uid` is set, else unit's `Group`).
+  optional uint32 gid = 3;
+
+  // Enforced chroot `RootDirectory` applied to units loaded from `dir`.
+  // Default: "" (no directory-level root override).
+  string root_dir = 4;
+
+  // Enforced `WorkingDirectory` applied to units loaded from `dir`.
+  // Default: "" (no directory-level working directory override).
+  string workdir = 5;
+}
+
+// Service restart policy applied after a managed process exits.
+enum RestartPolicy {
+  // Never restart automatically.
+  // TOML: "no".
+  RESTART_POLICY_NO = 0;
+
+  // Always restart regardless of exit status.
+  // TOML: "always".
+  RESTART_POLICY_ALWAYS = 1;
+
+  // Restart only when the process exits cleanly with status 0.
+  // TOML: "on-success".
+  RESTART_POLICY_ON_SUCCESS = 2;
+
+  // Restart on non-zero exit status, uncaught signal, or watchdog timeout.
+  // TOML: "on-failure".
+  RESTART_POLICY_ON_FAILURE = 3;
+
+  // Restart on uncaught signal or watchdog timeout (not clean non-zero exit).
+  // TOML: "on-abnormal".
+  RESTART_POLICY_ON_ABNORMAL = 4;
+
+  // Restart only on uncaught signal.
+  // TOML: "on-abort".
+  RESTART_POLICY_ON_ABORT = 5;
+}
+
+// Process signalling scope used when stopping a service.
+enum KillMode {
+  // Signal all processes in the service's cgroup.
+  // TOML: "control-group".
+  KILL_MODE_CONTROL_GROUP = 0;
+
+  // Send initial signal to the main process and follow-up SIGKILL to the whole cgroup.
+  // TOML: "mixed".
+  KILL_MODE_MIXED = 1;
+
+  // Signal only the main service process.
+  // TOML: "process".
+  KILL_MODE_PROCESS = 2;
+
+  // Skip signalling when stopping; service must be stopped manually before reload replacement.
+  // TOML: "none".
+  KILL_MODE_NONE = 3;
+}
+
+// Supervisor action taken after a service remains self-reported idle for `idle_freeze_sec`.
+enum IdleAction {
+  // Take no action on idle; track idle state only.
+  // TOML: "none".
+  IDLE_ACTION_NONE = 0;
+
+  // Freeze the service cgroup until incoming activity wakes it.
+  // TOML: "freeze".
+  IDLE_ACTION_FREEZE = 1;
+
+  // Terminate the service after the idle window elapses.
+  // TOML: "stop".
+  IDLE_ACTION_STOP = 2;
+}
+
+// Service-level socket activation dispatch mode for `Accept=true` listeners or managed templates.
+enum ServiceActivationMode {
+  // Classic inetd mode: accepted connection becomes child stdin, stdout, and stderr.
+  // TOML: "stdio".
+  SERVICE_ACTIVATION_MODE_STDIO = 0;
+
+  // Hybrid mode: deliver accepted client FDs over the service's FVal4 `SOCK_SEQPACKET` socket via `mesh.accepted_fd`.
+  // TOML: "hybrid".
+  SERVICE_ACTIVATION_MODE_HYBRID = 1;
+
+  // Managed template mode: instantiated on demand via `start_terminal` with a caller-supplied Unix stream.
+  // TOML: "managed".
+  SERVICE_ACTIVATION_MODE_MANAGED = 2;
+}
+
+// Socket listener type declared under `[[Socket.Listen]]`.
+enum SocketListenType {
+  // Connection-oriented stream listener (`SOCK_STREAM`: TCP, Unix stream, or vsock).
+  // TOML: "stream".
+  SOCKET_LISTEN_TYPE_STREAM = 0;
+
+  // Connectionless datagram listener (`SOCK_DGRAM`: UDP or Unix datagram).
+  // TOML: "datagram".
+  SOCKET_LISTEN_TYPE_DATAGRAM = 1;
+
+  // Sequenced-packet listener (`SOCK_SEQPACKET`: filesystem Unix domain socket).
+  // TOML: "seqpacket".
+  SOCKET_LISTEN_TYPE_SEQPACKET = 2;
+}
+
+// Network namespace backend attached to a service with `PrivateNetwork = true`.
+enum NetworkBackend {
+  // No external network backend attached.
+  // TOML: "none".
+  NETWORK_BACKEND_NONE = 0;
+
+  // Attach a `pasta` user-mode networking sidecar.
+  // TOML: "pasta".
+  NETWORK_BACKEND_PASTA = 1;
+
+  // Attach a shared `mesh-tun` TAP interface via its control socket.
+  // TOML: "mesh-tun".
+  NETWORK_BACKEND_MESH_TUN = 2;
+}
+
+// Ordered socket activation listener entry (`[[Socket.Listen]]`).
+message SocketListenEntry {
+  // Socket type: stream, datagram, or seqpacket.
+  // Default: SOCKET_LISTEN_TYPE_STREAM.
+  // TOML: "Type".
+  SocketListenType listen_type = 1;
+
+  // Bind specification: TCP/UDP port or host:port, Unix socket path, or `vsock:CID:PORT`.
+  // Default: "" (required).
+  // Example: "/run/mesh/demo/mesh.sock" or "127.0.0.1:8080".
+  // TOML: "Address".
+  string address = 2;
+
+  // Optional file descriptor label passed through `LISTEN_FDNAMES`.
+  // Default: "" (falls back to the unit's `FileDescriptorName` or service name).
+  // TOML: "Name".
+  string name = 3;
+}
+
+// Optional socket activation section (`[Socket]` in `<service>.toml`).
+// An empty `[Socket]` section declares one `Accept=false` stream listener at `/run/mesh/<service>/mesh.sock`.
+message SocketSection {
+  // Ordered mixed listener declarations preserving `LISTEN_FDS` descriptor order.
+  // Default: empty list.
+  // TOML: `[[Socket.Listen]]`.
+  repeated SocketListenEntry listen = 1;
+
+  // Shorthand stream listener addresses (string or string list in TOML).
+  // Default: empty list.
+  // TOML: "ListenStream".
+  repeated string listen_streams = 2;
+
+  // Shorthand datagram listener addresses (string or string list in TOML; requires `Accept=false`).
+  // Default: empty list.
+  // TOML: "ListenDatagram".
+  repeated string listen_datagrams = 3;
+
+  // Shorthand seqpacket Unix socket listener paths (string or string list in TOML; requires `Accept=false`).
+  // Default: empty list.
+  // TOML: "ListenSequentialPacket".
+  repeated string listen_sequential_packets = 4;
+
+  // True to accept connections in `mesh-init` and spawn/dispatch per connection; false to pass listening FDs via `LISTEN_FDS`.
+  // Default: false.
+  // TOML: "Accept".
+  bool accept = 5;
+
+  // Unix permission mode for created UDS listener files (for example octal `0o660` = 432).
+  // Default: unset (process umask).
+  // TOML: "SocketMode".
+  optional uint32 socket_mode = 6;
+
+  // Unix owner name or numeric UID applied to created UDS listener files.
+  // Default: "" (service user or daemon owner).
+  // TOML: "SocketUser".
+  string socket_user = 7;
+
+  // Unix group name or numeric GID applied to created UDS listener files.
+  // Default: "" (service group or daemon group).
+  // TOML: "SocketGroup".
+  string socket_group = 8;
+
+  // File descriptor labels passed in `LISTEN_FDNAMES` for `Accept=false` activation (string or string list in TOML).
+  // Default: empty list (defaults to service name).
+  // TOML: "FileDescriptorName".
+  repeated string file_descriptor_names = 9;
+}
+
+// Client-visible mesh endpoint metadata (`[Mesh]` in `<service>.toml`).
+message MeshSection {
+  // Explicit endpoint URI or socket path for connecting to this logical service.
+  // Default: "" (uses the service's standard `/run/mesh/<service>/mesh.sock`).
+  // Example: "unix:///run/mesh/lmesh/mesh.sock.fval".
+  // TOML: "Address".
+  string address = 1;
+
+  // Transport hint when `address` alone is ambiguous.
+  // Default: "".
+  // TOML: "Transport".
+  string transport = 2;
+
+  // Optional OpenSSH-compatible ControlMaster socket path.
+  // Default: "".
+  // TOML: "ControlPath".
+  string control_path = 3;
+
+  // Default outbound RPC encoding for clients targeting this service: "auto", "cbor", "json", "text", or "mux".
+  // Default: "" (inherits `MESH_DEST_FORMAT` or "auto").
+  // TOML: "DestinationFormat".
+  string destination_format = 4;
+
+  // Stable advertised discovery name when different from the unit filename stem.
+  // Default: "" (uses service name).
+  // TOML: "DiscoveryName".
+  string discovery_name = 5;
+}
+
+// Cgroup v2 resource limits (`[Resources]` in `<service>.toml`).
+// Memory values accept raw bytes or `K`, `M`, `G`, `T` suffixes.
+message ResourceLimits {
+  // Soft memory protection threshold written to `memory.low`.
+  // Default: "" (no protection).
+  // Example: "64M".
+  // TOML: "MemoryMin" (aliases: "memory_min", "memory.low").
+  string memory_min = 1;
+
+  // Throttling memory threshold written to `memory.high`.
+  // Default: "" (max).
+  // Example: "256M".
+  // TOML: "MemoryHigh" (aliases: "memory_high", "memory.high").
+  string memory_high = 2;
+
+  // Hard memory ceiling written to `memory.max`.
+  // Default: "" (max).
+  // Example: "512M".
+  // TOML: "MemoryMax" (aliases: "memory_max", "memory.max").
+  string memory_max = 3;
+
+  // Relative CPU scheduling weight (1..10000) written to `cpu.weight`.
+  // Default: unset (kernel default 100).
+  // TOML: "CPUWeight" (aliases: "cpu_weight", "cpu.weight").
+  optional uint32 cpu_weight = 4;
+}
+
+// Per-service isolated network namespace configuration (`[Network]` in `<service>.toml`).
+message NetworkConfig {
+  // Network backend attached when the service uses a private network namespace.
+  // Default: NETWORK_BACKEND_NONE.
+  NetworkBackend backend = 1;
+
+  // Sidecar executable command for backends such as `pasta`.
+  // Default: "" (backend default binary).
+  string command = 2;
+
+  // Extra command-line arguments passed to the network sidecar.
+  // Default: empty list.
+  repeated string args = 3;
+
+  // Extra environment variables passed to the network sidecar.
+  // Default: empty map.
+  map<string, string> env = 4;
+
+  // Control socket path for a shared `mesh-tun` daemon.
+  // Default: "" (falls back to `MeshInitConfig.runtime.tun_control_socket` / `MESH_TUN_CONTROL_SOCKET`).
+  string control_socket = 5;
+
+  // TAP interface name created inside the service network namespace.
+  // Default: "" (backend default).
+  string if_name = 6;
+
+  // IP address with prefix length assigned inside the service namespace.
+  // Default: "".
+  // Example: "10.5.0.2/24".
+  string address = 7;
+
+  // Gateway IP address used for the service default route.
+  // Default: "".
+  // Example: "10.5.0.1".
+  string gateway = 8;
+
+  // Interface MTU for the service-side TAP device.
+  // Default: 65520 (0 uses default).
+  uint32 mtu = 9;
+
+  // Install a default route via `gateway` inside the service namespace.
+  // Default: false.
+  bool default_route = 10;
+
+  // In-namespace TCP listener port receiving nftables-redirected egress connections.
+  // Default: 0 (disabled).
+  uint32 egress_redirect_port = 11 [(c.type) = "u16"];
+
+  // Optional Unix UID excluded from nftables TCP egress redirect rules.
+  // Default: unset.
+  optional uint32 egress_redirect_uid = 12;
+}
+
+// Declarative event handler attached to kernel or supervisor events (`[[EventHandler]]` in `<service>.toml`).
+message EventHandlerSpec {
+  // Unique handler label within the unit (synthesized automatically when empty).
+  // Default: "".
+  // Example: "wifi-link-up".
+  string name = 1;
+
+  // Event stream or custom event name to match ("net.event", "device.event", "service.exit", or custom).
+  // Default: "" (required).
+  // TOML alias: "on".
+  string event = 2;
+
+  // Exact or `*`-glob filters matched against normalized event fields.
+  // Default: empty map (matches all events of `event`).
+  // Example: { ifname = "wlan*", action = "new_link" }.
+  // TOML: "match".
+  map<string, string> filter = 3;
+
+  // Reaction executed when matched: "call", "start", "restart", "stop", or "unfreeze".
+  // Default: "call" if `method` is set, else "start".
+  // TOML alias: "do".
+  string action = 4;
+
+  // Target managed service name for lifecycle actions or local RPC dispatch.
+  // Default: "" (defaults to the enclosing unit's service name).
+  string service = 5;
+
+  // Target `<component>.<method>` RPC name when `action` is "call".
+  // Default: "".
+  string method = 6;
+
+  // Optional structured parameter map passed to the target RPC when `action` is "call".
+  // Default: empty map.
+  map<string, google.protobuf.Value> params = 7;
+
+  // Forward normalized event fields (`MESH_EVENT_*` env vars on start, or `event` param on call).
+  // Default: false.
+  bool pass_event = 8;
+
+  // Minimum interval in milliseconds between consecutive firings of this handler.
+  // Default: 1000.
+  optional uint64 cooldown_ms = 9 [(mesh.api.unit) = "ms"];
+
+  // Fire once and then disarm until the next config reload.
+  // Default: false.
+  bool once = 10;
+}
+
+// Core service execution, lifecycle, health, and sandboxing settings (`[Service]` in `<service>.toml`).
+message ServiceSection {
+  // Command line to execute (first word resolved via PATH if relative; supports shell-style quoting).
+  // Default: "" (required).
+  // Example: "/opt/ssh-mesh/bin/ssh-mesh".
+  // TOML: "ExecStart".
+  string exec_start = 1;
+
+  // Pre-start hook commands executed sequentially through `/bin/sh -c` before `exec_start`.
+  // Default: empty list.
+  // TOML: "ExecStartPre".
+  repeated string exec_start_pre = 2;
+
+  // Post-start hook commands executed sequentially through `/bin/sh -c` after spawning `exec_start`.
+  // Default: empty list.
+  // TOML: "ExecStartPost".
+  repeated string exec_start_post = 3;
+
+  // Stop hook commands executed through `/bin/sh -c` before signalling the process on stop.
+  // Default: empty list.
+  // TOML: "ExecStop".
+  repeated string exec_stop = 4;
+
+  // Reload hook commands executed through `/bin/sh -c` when `reload` sees an unchanged running unit.
+  // Default: empty list.
+  // TOML: "ExecReload".
+  repeated string exec_reload = 5;
+
+  // Dispatch mode for `Accept=true` socket units or managed templates.
+  // Default: SERVICE_ACTIVATION_MODE_STDIO.
+  // TOML: "MeshActivationMode".
+  ServiceActivationMode activation_mode = 6;
+
+  // FVal4 `SOCK_SEQPACKET` socket path used in hybrid activation mode (`.fval` appended if omitted).
+  // Default: "" (service's default control socket `.fval` under its run directory).
+  // TOML: "MeshActivationSocket".
+  string activation_socket = 7;
+
+  // Action taken after the service reports itself idle for `idle_freeze_sec`.
+  // Default: IDLE_ACTION_FREEZE if `idle_freeze_sec` is set, else IDLE_ACTION_NONE.
+  // TOML: "IdleAction".
+  IdleAction idle_action = 8;
+
+  // Self-reported idle duration before running `prepare_freeze` and applying `idle_action` (seconds or duration string).
+  // Default: "" (disabled).
+  // Example: "30s".
+  // TOML: "IdleFreezeSec".
+  string idle_freeze_sec = 9;
+
+  // Idle detection mode for services without self-reports ("socket").
+  // Default: "" (disabled).
+  // Stability: experimental (reserved).
+  // TOML: "IdleDetect".
+  string idle_detect = 10;
+
+  // Unix user name or numeric UID string under which the service runs.
+  // Default: "" (inherits daemon UID).
+  // TOML: "User".
+  string user = 11;
+
+  // Unix group name or numeric GID string under which the service runs.
+  // Default: "" (user's primary passwd GID, or daemon GID).
+  // TOML: "Group".
+  string group = 12;
+
+  // Child process working directory (resolved inside `root_directory` when set).
+  // Default: "" (service home directory).
+  // TOML: "WorkingDirectory".
+  string working_directory = 13;
+
+  // Absolute operator-prepared application chroot directory (must be root/admin-owned and non-group/world-writable).
+  // Default: "" (runs in host filesystem).
+  // Example: "/mnt/app-root".
+  // TOML: "RootDirectory".
+  string root_directory = 14;
+
+  // Overlay `root_directory` with a per-app writable upper layer at `$APP_HOME/rootfs/rw`.
+  // Default: false.
+  // TOML: "RootOverlay".
+  bool root_overlay = 15;
+
+  // Restart policy after process exit.
+  // Default: RESTART_POLICY_NO.
+  // TOML: "Restart".
+  RestartPolicy restart = 16;
+
+  // Delay before restarting an exited service (seconds or duration string with ms/s/min/h suffix).
+  // Default: "1s".
+  // Example: "5s".
+  // TOML: "RestartSec".
+  string restart_sec = 17;
+
+  // Substring matched in stderr lines to mark the service ready.
+  // Default: "" (no stderr readiness match).
+  // TOML: "ReadyMatch".
+  string ready_match = 18;
+
+  // Substring matched in stderr lines to reset the watchdog timer.
+  // Default: "active" when `watchdog_sec` is set, else "".
+  // TOML: "WatchdogMatch".
+  string watchdog_match = 19;
+
+  // Watchdog timeout duration; if exceeded without a ping or `watchdog_match`, the service is killed (seconds or duration string).
+  // Default: "" (watchdog disabled).
+  // Example: "30s".
+  // TOML: "WatchdogSec".
+  string watchdog_sec = 20;
+
+  // Duration of zero activity and stderr silence after which the service is stopped (seconds or duration string).
+  // Default: "" (disabled).
+  // Example: "300s".
+  // TOML: "IdleTerminationSec".
+  string idle_termination_sec = 21;
+
+  // Maximum time allowed for start hooks and readiness before startup fails (seconds or duration string).
+  // Default: "" (no explicit timeout).
+  // Example: "30s".
+  // TOML: "TimeoutStartSec".
+  string timeout_start_sec = 22;
+
+  // Maximum graceful stop window before optional SIGKILL (seconds or duration string).
+  // Default: "10s".
+  // TOML: "TimeoutStopSec".
+  string timeout_stop_sec = 23;
+
+  // Signal name or number sent for graceful stop.
+  // Default: "SIGTERM".
+  // TOML: "KillSignal".
+  string kill_signal = 24;
+
+  // Process signalling scope when stopping the service.
+  // Default: KILL_MODE_CONTROL_GROUP.
+  // TOML: "KillMode".
+  KillMode kill_mode = 25;
+
+  // Send SIGKILL after `timeout_stop_sec` if processes remain alive.
+  // Default: true.
+  // TOML: "SendSIGKILL".
+  optional bool send_sigkill = 26;
+
+  // Octal file creation mask string applied before exec.
+  // Default: "" (inherits supervisor umask; compartments enforce "0077").
+  // Example: "0022".
+  // TOML: "UMask".
+  string umask = 27;
+
+  // Standard output destination for daemon-started services ("inherit", "null", "journal", "console", "file:/path", "append:/path", "truncate:/path").
+  // Default: "inherit".
+  // TOML: "StandardOutput".
+  string standard_output = 28;
+
+  // Standard error destination (same values as `standard_output`, plus "stdout" to share stdout).
+  // Default: "inherit".
+  // TOML: "StandardError".
+  string standard_error = 29;
+
+  // Absolute path of a dedicated Linux VT or serial terminal claimed as controlling TTY.
+  // Default: "" (no dedicated TTY).
+  // Example: "/dev/tty8" or "/dev/ttyUSB0".
+  // TOML: "TTYPath".
+  string tty_path = 30;
+
+  // Wait for a wake byte on `tty_path` before launching `exec_start` (requires `Restart = "no"`).
+  // Default: false.
+  // TOML: "TTYActivateOnInput".
+  bool tty_activate_on_input = 31;
+
+  // Additional Unix group names or numeric GID strings granted to the child process.
+  // Default: empty list.
+  // TOML: "SupplementaryGroups".
+  repeated string supplementary_groups = 32;
+
+  // Caller-supplied dangerous environment variable names or trailing-`*` prefixes explicitly allowed for this unit.
+  // Default: empty list (all global `dangerous_env` entries are scrubbed from RPC/caller env).
+  // Example: ["PATH"].
+  // TOML: "AllowDangerousEnv".
+  repeated string allow_dangerous_env = 33;
+
+  // Lifecycle startup type: "exec" (autostart daemon), "oneshot" (run once, no restart), "notify" (`READY=1` on `NOTIFY_SOCKET`), or "" (on-demand only).
+  // Default: "" (on-demand only; does not autostart at boot).
+  // TOML: "Type".
+  string service_type = 34;
+
+  // Linux OOM score adjustment (-1000..1000); internal mesh priority is `oom_score_adjust + 1000` (lower is more protected).
+  // Default: unset (0, internal priority 1000).
+  // TOML: "OOMScoreAdjust".
+  optional int32 oom_score_adjust = 35;
+
+  // Whether the pressure policy may trim, freeze, or evict this service under memory pressure (set false to shield).
+  // Default: true (evictable).
+  // TOML: "Evictable".
+  optional bool evictable = 36;
+
+  // Write `memory.reclaim` to the service cgroup after an idle or pressure freeze.
+  // Default: false.
+  // TOML: "MemoryReclaimOnFreeze".
+  optional bool memory_reclaim_on_freeze = 37;
+
+  // Enforce `PR_SET_NO_NEW_PRIVS` before exec.
+  // Default: false.
+  // TOML: "NoNewPrivileges".
+  bool no_new_privileges = 38;
+
+  // Mount private tmpfs instances over `/tmp` and `/var/tmp`.
+  // Default: false.
+  // TOML: "PrivateTmp".
+  bool private_tmp = 39;
+
+  // Replace `/dev` with a minimal private device tree (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `pts`, `shm`).
+  // Default: false.
+  // TOML: "PrivateDevices".
+  bool private_devices = 40;
+
+  // Isolate the service in a new network namespace (`CLONE_NEWNET`).
+  // Default: false.
+  // TOML: "PrivateNetwork".
+  bool private_network = 41;
+
+  // Mount namespace read-only system protection: "off", "true", "full", or "strict".
+  // Default: "off".
+  // TOML: "ProtectSystem".
+  string protect_system = 42;
+
+  // Mount namespace home protection for `/home`, `/root`, `/run/user`: "off", "true"/"yes", "read-only", or "tmpfs".
+  // Default: "off".
+  // TOML: "ProtectHome".
+  string protect_home = 43;
+
+  // Absolute paths re-opened read-write after broader filesystem protections.
+  // Default: empty list.
+  // TOML: "ReadWritePaths".
+  repeated string read_write_paths = 44;
+
+  // Absolute paths bind-remounted read-only inside the mount namespace.
+  // Default: empty list.
+  // TOML: "ReadOnlyPaths".
+  repeated string read_only_paths = 45;
+
+  // Read-write bind mounts (`[-]/abs/src[:/abs/dst]`, leading `-` ignores missing source).
+  // Default: empty list.
+  // TOML: "BindPaths".
+  repeated string bind_paths = 46;
+
+  // Read-only bind mounts (`[-]/abs/src[:/abs/dst]`, leading `-` ignores missing source).
+  // Default: empty list.
+  // TOML: "BindReadOnlyPaths".
+  repeated string bind_read_only_paths = 47;
+
+  // Absolute paths masked as inaccessible inside the mount namespace.
+  // Default: empty list.
+  // TOML: "InaccessiblePaths".
+  repeated string inaccessible_paths = 48;
+
+  // Explicit Linux capability bounding set (`[]` drops all supported capabilities; omitted leaves bounding set unchanged).
+  // Default: unset.
+  // TOML: "CapabilityBoundingSet".
+  repeated string capability_bounding_set = 49;
+
+  // Linux ambient capabilities raised for the child process.
+  // Default: empty list.
+  // TOML: "AmbientCapabilities".
+  repeated string ambient_capabilities = 50;
+}
+
+// Top-level `mesh-init` service unit file (`<service>.toml` or `default.toml`).
+// Service name is derived from the `.toml` filename stem.
+message ServiceUnitConfig {
+  // Required service execution, lifecycle, health, and sandboxing section (`[Service]`).
+  // Default: required.
+  // TOML: `[Service]`.
+  ServiceSection service = 1 [(google.api.field_behavior) = REQUIRED];
+
+  // Optional client-visible mesh endpoint metadata (`[Mesh]`).
+  // Default: unset.
+  // TOML: `[Mesh]`.
+  MeshSection mesh = 2;
+
+  // Optional socket activation section (`[Socket]`).
+  // Default: unset.
+  // TOML: `[Socket]`.
+  SocketSection socket = 3;
+
+  // Optional cgroup v2 resource limits (`[Resources]`).
+  // Default: default ResourceLimits (unbounded).
+  // TOML: `[Resources]`.
+  ResourceLimits resources = 4;
+
+  // Static environment variables passed to the service process (`[Environment]`).
+  // Default: empty map.
+  // TOML: `[Environment]`.
+  map<string, string> environment = 5;
+
+  // Optional private network namespace backend settings (`[Network]`).
+  // Default: default NetworkConfig (backend=none).
+  // TOML: `[Network]`.
+  NetworkConfig network = 6;
+
+  // Service-scoped authorization peers (`[[Peer]]`).
+  // Default: empty list.
+  // TOML: `[[Peer]]`.
+  repeated mesh.auth.AuthPeer peers = 7;
+
+  // Service-scoped identity impersonation rules (`[[MeshImpersonation]]`).
+  // Default: empty list.
+  // TOML: `[[MeshImpersonation]]`.
+  repeated mesh.auth.ImpersonationRule impersonation = 8;
+
+  // CEL admission and lifecycle trigger chains (`[[Trigger]]`).
+  // Default: empty list.
+  // TOML: `[[Trigger]]`.
+  repeated mesh.triggers.TriggerConfig triggers = 9;
+
+  // Declarative kernel/service event handlers (`[[EventHandler]]`).
+  // Default: empty list.
+  // TOML: `[[EventHandler]]`.
+  repeated EventHandlerSpec event_handlers = 10;
+
+  // Service restart backoff policy (`[Backoff]`).
+  // Default: default BackoffConfig (initial_secs=1, exponential, max_secs=86400).
+  // TOML: `[Backoff]`.
+  BackoffConfig backoff = 11;
+}
+
+// Memory and CPU PSI pressure policy thresholds and pacing (`[pressure]` in `mesh-init.toml`).
+// Precedence: env var > `mesh-init.toml` > built-in default.
+message PressurePolicyConfig {
+  // Memory PSI `some avg10` threshold entering Low pressure (trim caches).
+  // Default: 5.0.
+  // Env: MESH_INIT_PSI_LOW.
+  optional double entry_low = 1;
+
+  // Memory PSI `some avg10` threshold entering Medium pressure (reclaim and freeze idle services).
+  // Default: 20.0.
+  // Env: MESH_INIT_PSI_MEDIUM.
+  optional double entry_medium = 2;
+
+  // Memory PSI `some avg10` threshold entering High pressure (evict idle services).
+  // Default: 40.0.
+  // Env: MESH_INIT_PSI_HIGH.
+  optional double entry_high = 3;
+
+  // Memory PSI `some avg10` threshold entering Critical pressure (stop/kill low-priority services).
+  // Default: 60.0.
+  // Env: MESH_INIT_PSI_CRITICAL.
+  optional double entry_critical = 4;
+
+  // Memory PSI `some avg60` threshold below which pressure may step down after `hold_secs`.
+  // Default: 2.0.
+  optional double exit_avg60 = 5;
+
+  // Hold duration in seconds below `exit_avg60` before stepping pressure down.
+  // Default: 60.
+  optional uint64 hold_secs = 6 [(mesh.api.unit) = "s"];
+
+  // Minimum cooldown spacing in seconds between executed pressure actions.
+  // Default: 10.
+  optional uint64 cooldown_secs = 7 [(mesh.api.unit) = "s"];
+
+  // Admission cap ratio: `sum(memory.low) <= MemTotal * reserve_ratio`.
+  // Default: 0.85.
+  optional double reserve_ratio = 8;
+
+  // Minimum internal priority score (`OOMScoreAdjust + 1000`) at which busy services become stoppable under critical pressure.
+  // Default: 500.
+  optional uint32 busy_stop_priority = 9;
+
+  // CPU PSI `some avg10` threshold above which busy background services are frozen.
+  // Default: 50.0.
+  optional double cpu_freeze_avg10 = 10;
+}
+
+// Supervisor concurrency bounds (`[limits]` in `mesh-init.toml`).
+message SupervisorLimits {
+  // Maximum concurrent children per `Accept=true` socket unit or managed template.
+  // Default: 64.
+  // Env: MESH_INIT_MAX_ACTIVATION_CHILDREN.
+  optional uint32 max_activation_children = 1;
+
+  // Maximum concurrent client connections on the supervisor control socket.
+  // Default: 64.
+  // Env: MESH_INIT_MAX_CONTROL_CONNECTIONS.
+  optional uint32 max_control_connections = 2;
+}
+
+// Supervisor privilege and dynamic UID allocation settings (`[identities]` in `mesh-init.toml`).
+message SupervisorIdentities {
+  // Well-known host role UIDs (`system`, `ssh-mesh`, `shell`).
+  // Default: default PrivilegedUids (1000, 150, 2000).
+  mesh.auth.PrivilegedUids roles = 1;
+
+  // Explicit list of UIDs permitted to impersonate or control services owned by other UIDs.
+  // Default: `[0, 2900, roles.ssh_mesh_uid]`.
+  // Env: MESH_INIT_PRIVILEGED_UIDS (comma-separated).
+  repeated uint32 privileged_uids = 2;
+
+  // Optional desktop UI account UID authorized to launch application compartments.
+  // Default: unset (disabled).
+  // Env: MESH_INIT_UI_UID.
+  optional uint32 ui_uid = 3;
+
+  // File storing persistent on-demand service UID/GID allocations.
+  // Default: `/home/admin/etc/uidmap`.
+  // Env: MESH_INIT_UIDMAP.
+  string uidmap_path = 4;
+
+  // Inclusive lower bound for dynamic on-demand service UID allocation.
+  // Default: 2001.
+  // Env: MESH_INIT_UID_MIN.
+  optional uint32 uid_min = 5;
+
+  // Inclusive upper bound for dynamic on-demand service UID allocation.
+  // Default: 59999.
+  // Env: MESH_INIT_UID_MAX.
+  optional uint32 uid_max = 6;
+}
+
+// Supervisor runtime directories, kernel event listeners, and daemon behavior (`[runtime]` in `mesh-init.toml`).
+message SupervisorRuntime {
+  // Primary operator service unit directory.
+  // Default: `/home/admin/etc/mesh-init` (root) or `$HOME/etc/mesh-init` (non-root).
+  // Env: MESH_INIT_DIR.
+  // Stability: internal.
+  string config_dir = 1;
+
+  // Read-only packaged fallback unit directory (operator units shadow by filename; empty disables fallback).
+  // Default: `<exe>/../share/mesh-init/fallback` if present.
+  // Env: MESH_INIT_FALLBACK_DIR.
+  // Stability: internal.
+  string fallback_dir = 2;
+
+  // Supervisor-private directory for auto-persisted runtime jobs (mode `0700`).
+  // Default: `/var/lib/mesh-init/jobs` (root) or `$XDG_STATE_HOME/mesh-init/jobs` (non-root).
+  // Env: MESH_INIT_JOBS_DIR.
+  string jobs_dir = 3;
+
+  // Primary supervisor control socket path.
+  // Default: `/run/mesh/mesh-init/mesh.sock` (root) or `$HOME/.local/run/mesh-init/mesh.sock` (non-root).
+  // Env: MESH_INIT_SOCK.
+  // Stability: internal.
+  string control_socket = 4;
+
+  // Explicit `SOCK_SEQPACKET` FVal4 control socket path.
+  // Default: `<control_socket>.fval`.
+  // Env: MESH_INIT_SEQPACKET_SOCK.
+  // Stability: internal.
+  string seqpacket_socket = 5;
+
+  // Base directory storing persistent application compartment homes (`<uid>-<profile>/home`).
+  // Default: `/var/lib/mesh-compartments`.
+  // Env: MESH_INIT_COMPARTMENT_DIR.
+  string compartment_dir = 6;
+
+  // Base directory where per-UID runtime directories (`<run_user_base>/<uid>`, mode `0700`) are created.
+  // Default: `/run/user`.
+  // Env: MESH_RUN_USER_BASE.
+  string run_user_base = 7;
+
+  // Default shared `mesh-tun` control socket used by units with `[Network] backend = "mesh-tun"`.
+  // Default: `/run/mesh/mesh-tun/control.sock`.
+  // Env: MESH_TUN_CONTROL_SOCKET.
+  string tun_control_socket = 8;
+
+  // Enable subreaper mode (`PR_SET_CHILD_SUBREAPER`) to reap orphan descendants when not running as PID 1.
+  // Default: false (always enabled when PID 1).
+  // Env: MESH_INIT_REAP_ALL.
+  bool reap_all = 9;
+
+  // Enable the built-in Linux `NETLINK_ROUTE` listener emitting `net.event` notifications.
+  // Default: true.
+  // Env: MESH_INIT_RTNETLINK.
+  optional bool rtnetlink = 10;
+
+  // Linux `NETLINK_KOBJECT_UEVENT` multicast group bitmask for `device.event` and TTY hotplug (0 disables).
+  // Default: 1 (`UDEV` / kernel uevent group).
+  // Env: MESH_INIT_UEVENT_GROUP.
+  optional uint32 uevent_group = 11;
+
+  // Packaged default unit directory copied on first root startup when live fallback is not active.
+  // Default: `<exe>/../share/mesh-init/defaults`.
+  // Env: MESH_INIT_DEFAULTS_DIR.
+  // Stability: internal.
+  string defaults_dir = 12;
+
+  // Copy packaged defaults into `config_dir` on first root startup when live fallback is disabled.
+  // Default: true.
+  // Env: MESH_INIT_SEED.
+  // Stability: internal.
+  optional bool seed = 13;
+
+  // Additional static configuration directories with optional UID/GID/root policy enforcement.
+  // Default: empty list.
+  repeated ConfigDirSpec config_dirs = 14;
+}
+
+// PID 1 lightweight VM boot settings (`[vm_boot]` in `mesh-init.toml`).
+// Stability: internal.
+message VmBootConfig {
+  // Enable minimal PID 1 VM boot initialization (mount pseudo-fs, configure loopback/eth0, poweroff on exit).
+  // Default: false.
+  // Env: MESH_INIT_VM.
+  bool enabled = 1;
+
+  // Static IPv4 address/prefix configured on the VM primary interface.
+  // Default: "" (no static IPv4 configuration).
+  // Example: "10.0.2.15/24".
+  // Env: initos_ip.
+  string ip = 2;
+
+  // Static IPv4 default gateway configured for VM boot.
+  // Default: "".
+  // Example: "10.0.2.2".
+  // Env: initos_gw.
+  string gateway = 3;
+}
+
+// Top-level `mesh-init` supervisor configuration (optional `/home/admin/etc/mesh-init.toml`
+// or `$HOME/etc/mesh-init.toml`). Precedence: env var > `mesh-init.toml` > built-in default.
+message MeshInitConfig {
+  // Memory and CPU PSI pressure policy thresholds and pacing (`[pressure]`).
+  // Default: default PressurePolicyConfig.
+  PressurePolicyConfig pressure = 1;
+
+  // Supervisor concurrency limits (`[limits]`).
+  // Default: default SupervisorLimits.
+  SupervisorLimits limits = 2;
+
+  // Privileged role UIDs and dynamic UID allocation range (`[identities]`).
+  // Default: default SupervisorIdentities.
+  SupervisorIdentities identities = 3;
+
+  // Caller-supplied environment variable names or trailing-`*` prefixes scrubbed unless allowed by a unit.
+  // Default: built-in loader/interpreter deny list (`LD_*`, `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `PATH`, etc.).
+  // Env: MESH_DANGEROUS_ENV (comma-separated, replaces default list).
+  repeated string dangerous_env = 4;
+
+  // Supervisor runtime paths, kernel event listeners, and seeding behavior (`[runtime]`).
+  // Default: default SupervisorRuntime.
+  SupervisorRuntime runtime = 5;
+
+  // PID 1 VM boot initialization settings (`[vm_boot]`).
+  // Default: default VmBootConfig (disabled).
+  // Stability: internal.
+  VmBootConfig vm_boot = 6;
+
+  // Generic process logging and tracing settings (`[logging]`).
+  // Default: default LogConfig.
+  mesh.trace.LogConfig logging = 7;
+}
+
+// Supervisor-recorded caller credentials persisted alongside an admitted runtime job.
+// Never accepted from scheduling clients; strictly populated from kernel peer credentials.
+// Stability: internal.
+message JobOwner {
+  // Submitting peer Unix UID.
+  // Default: 0 (required).
+  uint32 uid = 1;
+
+  // Submitting peer Unix GID.
+  // Default: 0 (required).
+  uint32 gid = 2;
+
+  // Target service Unix UID when the job targets a configured service.
+  // Default: unset.
+  optional uint32 service_uid = 3;
+
+  // Compartment profile name when submitted from or scoped to an application compartment.
+  // Default: "".
+  string compartment = 4;
+}
+
+// Auto-persisted runtime job record written under `<jobs_dir>/<uid>-<name>.toml` (mode `0600` in `0700` dir).
+// Stability: internal.
+message PersistedJob {
+  // Supervisor-recorded submitting caller identity.
+  // Default: required.
+  JobOwner owner = 1 [(google.api.field_behavior) = REQUIRED];
+
+  // Admitted job specification.
+  // Default: required.
+  JobSpec spec = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Empty payload for parameterless requests, or placeholder response type for RPCs returning untagged structured payloads documented on each RPC.

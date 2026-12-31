@@ -1,0 +1,174 @@
+// Canonical contract for declarative CEL policy trigger chains and resource limits.
+syntax = "proto3";
+
+package mesh.triggers;
+
+import "google/protobuf/struct.proto";
+import "mesh/api/annotations.proto";
+
+// Default chain disposition when rules evaluate to boolean or neutral results.
+enum HookPolicy {
+  // Apply side-output mutations and continue to subsequent chains.
+  // TOML: "continue".
+  HOOK_POLICY_CONTINUE = 0;
+
+  // Permit by default (denylist style): a rule evaluating to false denies the operation.
+  // TOML: "accept" (alias "allow").
+  HOOK_POLICY_ACCEPT = 1;
+
+  // Deny by default (allowlist style): requires an explicit true or accept verdict.
+  // TOML: "deny".
+  HOOK_POLICY_DENY = 2;
+}
+
+// Disposition returned by one matched rule inside a trigger chain.
+enum RuleVerdict {
+  // Continue evaluating remaining rules and chains.
+  // TOML: "continue".
+  RULE_VERDICT_CONTINUE = 0;
+
+  // Accept immediately and short-circuit remaining sequential rules and chains.
+  // TOML: "accept" (alias "allow").
+  RULE_VERDICT_ACCEPT = 1;
+
+  // Reject immediately with `code` and `reason`.
+  // TOML: "deny".
+  RULE_VERDICT_DENY = 2;
+
+  // Stop evaluating the current chain and proceed to the next chain.
+  // TOML: "return".
+  RULE_VERDICT_RETURN = 3;
+}
+
+// Resource and complexity bounds for compiling and evaluating a trigger chain.
+// Any field set to 0 (or omitted) uses the host ceiling; values above the host ceiling are clamped.
+message HookLimits {
+  // Maximum encoded rule/program input size in bytes.
+  // Default: 16384 (host), 4096 (embedded).
+  uint32 max_input_bytes = 1 [(mesh.api.unit) = "B"];
+
+  // Maximum expression nesting and continuation frame depth.
+  // Default: 16 (host), 8 (embedded).
+  uint32 max_depth = 2;
+
+  // Maximum AST/expression node visits per evaluation.
+  // Default: 512 (host), 256 (embedded).
+  uint32 max_nodes = 3;
+
+  // Maximum simultaneously pending external async host calls.
+  // Default: 4 (host), 2 (embedded).
+  uint32 max_pending = 4;
+
+  // Maximum wall-clock timeout in milliseconds for one external host call.
+  // Default: 250 (host), 50 (embedded).
+  uint64 call_timeout_ms = 5 [(mesh.api.unit) = "ms"];
+
+  // Maximum encoded hook context size in bytes.
+  // Default: 4096 (host), 1536 (embedded).
+  uint32 max_context_bytes = 6 [(mesh.api.unit) = "B"];
+
+  // Maximum encoded size of any single intermediate or output value in bytes.
+  // Default: 4096 (host), 256 (embedded).
+  uint32 max_value_bytes = 7 [(mesh.api.unit) = "B"];
+
+  // Maximum handler lists permitted in one program.
+  // Default: 16 (host), 4 (embedded).
+  uint32 max_lists = 8;
+
+  // Maximum total rules permitted in one trigger chain.
+  // Default: 64 (host), 32 (embedded).
+  uint32 max_rules = 9;
+}
+
+// One rule inside a trigger policy chain.
+// In TOML, a rule entry may also be written as a bare CEL expression string, equivalent to `{ when = "<expr>" }`.
+message TriggerRuleSpec {
+  // Optional human-readable rule label for audit reports and traces.
+  // Default: "" (unnamed).
+  // Example: "allow-admin-uid".
+  string name = 1;
+
+  // CEL condition expression evaluated against the hook context.
+  // Default: "" (matches unconditionally when omitted).
+  // Example: "caller.uid == 2900".
+  // TOML aliases: "expr", "if".
+  string when = 2;
+
+  // Local variable name populated with the result of `when` for later rules in the same chain.
+  // Default: "" (no variable binding).
+  // Example: "is_admin".
+  // TOML aliases: "var", "into".
+  // Stability: experimental (requires `advanced-hooks`).
+  string assign = 3;
+
+  // Explicit verdict applied when `when` matches.
+  // Default: unset (governed by the enclosing TriggerConfig.policy).
+  // TOML alias: "action".
+  optional RuleVerdict verdict = 4;
+
+  // Numeric error/status code returned when `verdict` is RULE_VERDICT_DENY.
+  // Default: 403.
+  optional int32 code = 5;
+
+  // Human-readable denial explanation returned when `verdict` is RULE_VERDICT_DENY.
+  // Default: "" (generic denial message).
+  // Example: "service start denied by policy".
+  string reason = 6;
+
+  // Structured key-value side mutations emitted when this rule matches (for example child env overrides).
+  // Default: empty map.
+  // TOML alias: "set".
+  map<string, google.protobuf.Value> mutations = 7;
+
+  // Cooperative delay in milliseconds before evaluating this rule.
+  // Default: unset (evaluate immediately).
+  // Stability: experimental (requires `advanced-hooks`).
+  optional uint64 after_ms = 8 [(mesh.api.unit) = "ms"];
+}
+
+// Declarative CEL policy chain attached to a host lifecycle or routing hook point.
+// TOML: `[[triggers]]` in `triggers.toml` or `mesh.toml`, `[[Trigger]]` in a service unit file.
+message TriggerConfig {
+  // Unique chain identifier used in diagnostics, metrics, and error messages.
+  // Default: "" (invalid; must be non-empty).
+  // Example: "ssh-auth-policy".
+  string name = 1;
+
+  // Target host hook point name.
+  // Default: "" (invalid; must match a registered host trigger point).
+  // Example: "service.pre_start", "control.request", "ssh.auth", "http.request".
+  // TOML aliases: "on", "hook".
+  string trigger = 2;
+
+  // Whether this trigger chain is active.
+  // Default: true.
+  optional bool enabled = 3;
+
+  // Execution priority order (ascending; lower values execute first).
+  // Default: 0.
+  int32 priority = 4;
+
+  // Default disposition for boolean rule outcomes in this chain.
+  // Default: HOOK_POLICY_CONTINUE.
+  // TOML alias: "default".
+  HookPolicy policy = 5;
+
+  // Override whether evaluation or resource errors deny (true) or allow (false) the guarded operation.
+  // Default: unset (uses the hook point's built-in fail_closed policy).
+  optional bool fail_closed = 6;
+
+  // Ordered list of rules evaluated within this chain.
+  // Default: empty list.
+  repeated TriggerRuleSpec rules = 7;
+
+  // Optional resource and complexity ceilings for this chain.
+  // Default: host HookLimits defaults.
+  HookLimits limits = 8;
+}
+
+// Standalone `triggers.toml` document containing one or more trigger chains.
+message TriggerListConfig {
+  // Configured trigger chains.
+  // Default: empty list.
+  repeated TriggerConfig triggers = 1;
+}

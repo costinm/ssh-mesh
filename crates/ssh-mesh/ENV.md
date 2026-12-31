@@ -1,12 +1,12 @@
 # ssh-mesh environment variables
 
-Runtime variables read by `ssh-mesh` and its companion binaries in this crate.
+Canonical contract: [`../../proto/ssh-mesh.proto`](../../proto/ssh-mesh.proto) (`MeshNodeConfig`), [`../../proto/peers.proto`](../../proto/peers.proto) (`PeerConfig`), and [`../../proto/trace.proto`](../../proto/trace.proto) (`LogConfig`). Precedence: **activated FD > env var > `mesh.toml` > built-in default**.
 
 Common variables inherited from the `mesh` crate are documented in
 [`../mesh/ENV.md`](../mesh/ENV.md). That includes `MESH_HOME`,
-`MESH_HOME_BASE`, `MESH_OPT_BASE`, `MESH_APP_HOME`, `MESH_APP_OPT`,
-`MESH_RES_DIR`, `RUST_LOG`, `MESH_LOG_FILE`, `MESH_LOG_DIR`,
-`TRACE_SOCKET_DIR`, `LISTEN_FD`, `LISTEN_FDS`, and `LISTEN_FDNAMES`.
+`MESH_APP_HOME`, `MESH_APP_OPT`, `MESH_RES_DIR`, `MESH_TRACE_LEVEL`,
+`MESH_LOG_DIR`, `MESH_LOG_NAME`, `MESH_LOG_FILE_MAX_BYTES`,
+`MESH_LOG_MAX_TOTAL_BYTES`, `LISTEN_FDS`, and `LISTEN_FDNAMES`.
 
 `ssh-mesh` starts daemon listeners only from systemd-style activated listener
 FDs. It does not bind startup TCP/UDS ports from environment variables. The
@@ -149,42 +149,36 @@ key cannot be revoked on its own: replacing `mesh_secret` revokes all of them,
 and all session tokens. Back the file up; it is the only secret. The SSH host
 key is separate and unrelated to these credentials.
 
-## SSH Specific
+## Node & SSH Configuration (`proto/ssh-mesh.proto::MeshNodeConfig`)
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `SSH_BASEDIR` | `<ssh-mesh_home>/etc` | Directory for server keys, certificates, `authorized_keys`, `authorized_cas`, and default SSH config. |
-| `HOME` | process environment | Used as the default home in mesh-init exec requests. |
-| `USER` | `system` for HTTP exec; `root` for mux socket names | User name used when constructing mesh-init exec requests or mux socket names. |
-| `SFTP_ROOT` | unset; effective root falls back to `SSH_BASEDIR` | Optional SFTP root path. |
-| `SSH_MESH_CONFIG` | `<ssh-mesh_home>/etc` | Directory for `mesh.yaml`, `mesh.json`, or `mesh.toml`, plus per-user SSH authorization. |
-| `SSH_MESH_TRUSTED_STDIO` | `false` | When `1` or `true`, serve trusted SSH transport over stdin/stdout and skip normal listeners. |
-| `APP_HTTP_PORT` | unset | Optional reverse-proxy target used by the fallback HTTP proxy. |
-| `SSH_CONFIG` | `$SSH_BASEDIR/config` | SSH client config path. If the file does not exist, no config file is used. |
-| `SSH_MUX` | `<ssh-mesh_home>/run/ssh-mesh/mux` for local mux clients; unset for server client manager | Directory for OpenSSH-style mux control sockets. |
-| `SSH_MESH_HTTPS_CA` | `$SSH_BASEDIR/authorized_cas` | CA bundle used to require and validate HTTPS client certificates. If missing, HTTPS starts without client-cert auth. |
-| `EXEC_USER` | `1000` | UID used by the legacy foreground command path. |
-| `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` for root systems | mesh-init mesh endpoint used for HTTP exec, SSH terminal delegation, and route activation. |
-| `SSH_MESH_HOME_ROOT` | shared `mesh` home base | Root used to find certificate terminal homes by SSH username. |
+| `SSH_BASEDIR` | `<ssh-mesh_home>/etc` | Base directory for host keys (`id_ecdsa`, `mesh_secret`), `authorized_keys`, `authorized_cas`, and default state. |
+| `SSH_MESH_CONFIG` | `<ssh-mesh_home>/etc` | Directory for `mesh.toml` (or legacy `.yaml`/`.json`) and `users/<USER>/authorized_keys`. |
+| `SFTP_ROOT` | `SSH_BASEDIR` | Root directory for built-in SFTP (overrides `sftp_root`). |
+| `SSH_AUTHORIZED_KEYS` | unset | Additional newline-separated OpenSSH public keys (additive with `authorized_keys` and config). |
+| `SSH_AUTHORIZED_CAS` | unset | Additional newline-separated SSH CA public keys (additive with `authorized_cas` and config). |
+| `MESH_ACME_HOME` | `/home/acme` or `<app_home>/acme` | Read-only ACME home directory (overrides `acme_home`). |
+| `SSH_MESH_HTTPS_CA` | `$SSH_BASEDIR/authorized_cas` | PEM CA bundle for HTTPS mTLS client verification (overrides `https_ca`). |
+| `SSH_MESH_QUIC_PORT` | `0` (disabled) | Inbound QUIC/UDP port when not socket-activated (overrides `quic_port`). |
+| `SSH_MESH_QMUX_PORT` | `0` (disabled) | Inbound `qmux://` TCP port when not socket-activated (overrides `qmux_port`). |
+| `SSH_MESH_QMUX_SOCKET` | unset | Inbound `qmux://` UDS path when not socket-activated (overrides `qmux_socket`). |
+| `SSH_MESH_QUIC_REQUIRE_AUTH` | `false` | Reject unauthenticated plaintext `ShortHeader` QUIC packets (overrides `quic_require_auth`). |
+| `SSH_MESH_PEERS_DIR` | `<base_dir>/peers`, `<config_dir>/peers`, user dmesh dirs | Colon-separated peer search directories (overrides `peer_dirs`). |
+| `SSH_MESH_DISCOVERY_SERVERS` | local `lmesh` socket | Comma-separated discovery server endpoints (overrides `discovery.servers`). |
+| `SSH_MESH_DISCOVERY_DIR` | `<files.root_dir>/discovery` | Verified discovery observation directory (overrides `discovery.state_dir`; fallback: `DMESH_DISCOVERY_DIR`). |
+| `SSH_MESH_FILES_DIR` | `<base_dir>/files` | Namespace-0 file store directory (overrides `files.root_dir`). |
+| `SSH_CONFIG` | `$SSH_BASEDIR/config` | OpenSSH client config path for `sshc` (overrides `ssh_config`). |
+| `SSH_MUX` | unset | ControlMaster mux socket directory for `sshc` (overrides `ssh_mux`). |
+| `SSH_MESH_MESH_SERVICES` | unset | Comma-separated `catalog=target` external services served on HTTP (merges over `mesh_services`). |
+| `MESH_HTTP_WEB_DIR` | unset | Dev static asset override directory for web-admin (overrides `web_dir`). |
+| `SSH_MESH_TRUSTED_STDIO` | `false` | Serve trusted SSH over stdin/stdout (overrides `trusted_stdio`). |
+| `EXEC_USER` | `1000` | UID used by foreground `ssh-mesh <cmd>` wrapper mode (overrides `exec_user`). |
+| `MESH_INIT_SOCK` | `/run/mesh/mesh-init/mesh.sock` | `mesh-init` control socket used for terminal delegation and route activation. |
 
-## Companion Binaries
+## Companion Binaries (`h2t`)
 
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `MESH_LOG_FILE` | `<h2t_home>/run/h2t/h2t.log` | Log file path used by the `h2t` binary. This is not a common `mesh` setting. |
-
-## App Specific
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `TUN_TOKEN` | unset | Bearer token sent by `h2t` for WebSocket and HTTP/2 tunnel requests. |
-
-## Deprecated
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `SFTP_SERVER_PATH` | unset | Optional external SFTP server binary path. |
-| `<APP>_UDS` | app-specific | Optional app UDS override for `/_m/proxy/*/:app` generic proxy routes, for example `MESH_INIT_UDS`. |
+`h2t` uses bounded `mesh::logging` (`MESH_LOG_DIR`, `MESH_LOG_NAME`, `MESH_LOG_FILE_MAX_BYTES`, `MESH_LOG_MAX_TOTAL_BYTES`), `RUST_LOG` for filter verbosity, and `MESH_API_KEY` (legacy alias: `TUN_TOKEN`) for tunnel authentication.
 
 
 # Generated Variables
@@ -218,7 +212,7 @@ first-certificate installation even if no certificate was present at startup.
 Without overrides, ssh-mesh and meshkeys use `/home/ssh-mesh/etc` when it is
 readable by the caller (including supplementary-group access), otherwise
 `$HOME/etc`. Logs prefer writable `/home/ssh-mesh/logs`, otherwise `$HOME/logs`.
-`SSH_BASEDIR`, `SSH_MESH_CONFIG`, mesh app-home overrides, `MESH_LOG_FILE`,
+`SSH_BASEDIR`, `SSH_MESH_CONFIG`, mesh app-home overrides, `MESH_LOG_NAME`,
 and `MESH_LOG_DIR` still take precedence. `env.sh` preserves the real HOME and
 normal XDG directories; only build toolchains and caches remain under `target/`.
 

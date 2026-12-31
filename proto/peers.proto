@@ -1,0 +1,191 @@
+// Canonical contract for transport-neutral mesh peer definitions and resolution RPCs.
+syntax = "proto3";
+
+package mesh.peers;
+
+import "c.proto";
+import "google/api/field_behavior.proto";
+import "mesh/api/annotations.proto";
+
+// Transport-neutral peer identity and endpoint definition (`peers/*.toml`,
+// `devices/<id>/device.toml`, `discovery/<id>.json`, or `MeshNodeConfig.peers`).
+message PeerConfig {
+  // Short logical peer name.
+  // Default: "" (unnamed; resolved by device_id, vip6, or endpoint).
+  // Example: "lora1".
+  string name = 1;
+
+  // Optional domain suffix forming the peer's FQDN (`<name>.<domain>`).
+  // Default: "".
+  // Example: "mesh".
+  string domain = 2;
+
+  // 16-hex-character canonical device identifier (lower 64 bits of VIP6).
+  // Default: "" (derived from `public_key` or `vip6` when present).
+  // Example: "a1b2c3d4e5f60708".
+  string device_id = 3 [(mesh.api.format) = "hex"];
+
+  // 33-byte compressed SEC1 P-256 public key encoded as 66 hex characters.
+  // Default: "" (unauthenticated peer unless `secret` is provided).
+  string public_key = 4 [(mesh.api.format) = "hex"];
+
+  // Virtual IPv6 address (RFC 4193 ULA `fc00::/7`).
+  // Default: "" (derived from `public_key` when present).
+  // Example: "fd00::a1b2:c3d4:e5f6:0708".
+  string vip6 = 5;
+
+  // Reachable IPv4 address used to synthesize a direct QUIC/UDP endpoint when not listed in `endpoints`.
+  // Default: "".
+  // Example: "192.168.1.42".
+  string ipv4 = 6;
+
+  // Reachable link-local or home IPv6 address.
+  // Default: "".
+  // Example: "fe80::1%wlan0".
+  string home_address = 7;
+
+  // UDP port for direct QUIC/UDP transport.
+  // Default: 5228 (0 uses default).
+  uint32 udp_port = 8 [(c.type) = "u16"];
+
+  // Named transport endpoints keyed by scheme or medium ("quic", "via", "qmux", "udp", "udp6", "uart", "tcp", "http", "ssh", "uds").
+  // Default: empty map.
+  // Example: { quic = "quic://192.168.1.42:5228", ssh = "ssh://lora1.mesh:15022" }.
+  map<string, string> endpoints = 9;
+
+  // Preferred RPC wire encoding for this peer: "cbor", "json-rpc", or "text".
+  // Default: "" (auto-negotiated).
+  string encoding = 10;
+
+  // Explicit 32-byte hex node secret overriding control-root key derivation (write-only; never returned by RPCs).
+  // Default: "" (derived from node control root and `public_key`).
+  string secret = 11 [(mesh.api.format) = "secret", (google.api.field_behavior) = INPUT_ONLY];
+
+  // Whether to use RFC 9000 Initial handshake (true) or pre-keyed ShortHeader frames (false).
+  // Default: true.
+  optional bool handshake = 12;
+
+  // Optional hardware or device class label.
+  // Default: "".
+  // Example: "esp32c6".
+  string device_type = 13;
+}
+
+// Secret-free peer record returned by `peers.list` and `peers.resolve`.
+message ResolvedPeer {
+  // Short logical peer name.
+  // Default: "".
+  string name = 1;
+
+  // Fully qualified peer name (`<name>.<domain>`).
+  // Default: "".
+  string fqdn = 2;
+
+  // 16-hex canonical device identifier.
+  // Default: "".
+  string device_id = 3 [(mesh.api.format) = "hex"];
+
+  // Virtual IPv6 address.
+  // Default: "".
+  string vip6 = 4;
+
+  // 66-hex compressed SEC1 P-256 public key.
+  // Default: "".
+  string public_key = 5 [(mesh.api.format) = "hex"];
+
+  // Primary selected egress endpoint URI.
+  // Default: "".
+  string endpoint = 6;
+
+  // All known named transport endpoints for this peer.
+  // Default: empty map.
+  map<string, string> endpoints = 7;
+
+  // Preferred RPC wire encoding.
+  // Default: "".
+  string encoding = 8;
+
+  // True when cryptographic credentials are available for this peer.
+  // Default: false.
+  bool authenticated = 9;
+
+  // True when RFC 9000 Initial handshake is enabled.
+  // Default: true.
+  bool handshake = 10;
+
+  // Hardware or device class label.
+  // Default: "".
+  string device_type = 11;
+}
+
+// Public identity of the local node returned by `peers.identity`.
+message NodeIdentity {
+  // Local 16-hex canonical device identifier.
+  // Default: "".
+  string device_id = 1 [(mesh.api.format) = "hex"];
+
+  // Local virtual IPv6 address.
+  // Default: "".
+  string vip6 = 2;
+
+  // Local 66-hex compressed SEC1 P-256 public key.
+  // Default: "".
+  string public_key = 3 [(mesh.api.format) = "hex"];
+
+  // True when inbound QUIC/UDP rejects unauthenticated plaintext ShortHeader packets.
+  // Default: false.
+  bool require_auth = 4;
+}
+
+// Response containing all known peers.
+message PeersListResponse {
+  // Resolved peers merged from static config, peer directories, and verified discovery records.
+  // Default: empty list.
+  repeated ResolvedPeer peers = 1;
+}
+
+// Request to resolve one peer destination to its identity and transport endpoints.
+message PeersResolveRequest {
+  // Peer short name, FQDN, 16-hex device_id, VIP6 address, or endpoint URI.
+  // Default: "" (required).
+  // Example: "lora1.mesh".
+  // @mcp: Peer name, FQDN, 16-hex device ID, VIP6, or endpoint URI to resolve.
+  string dest = 1 [(google.api.field_behavior) = REQUIRED];
+
+  // Whether to run an on-demand discovery scan if `dest` is not found locally.
+  // Default: unset (uses `DiscoveryConfig.auto_discover_on_miss`).
+  // @mcp: Optional boolean forcing or disabling on-demand discovery on local miss.
+  optional bool discover = 2;
+
+  // On-demand discovery window in milliseconds when `discover` triggers a scan.
+  // Default: 1000 (0 uses default).
+  // @mcp: Discovery scan duration in milliseconds when on-demand discovery runs.
+  uint32 duration_ms = 3 [(mesh.api.unit) = "ms"];
+}
+
+// Empty payload for RPCs that take no parameters.
+message Empty {}
+
+// Peer identity and transport-neutral destination resolution service (name-dispatched "peers").
+service Peers {
+  // Return this node's public identity (device_id, vip6, public_key, require_auth).
+  // @mcp: Inspect this ssh-mesh node's public device ID, VIP6, and P-256 public key.
+  rpc Identity(Empty) returns (NodeIdentity) {
+    option (mesh.api.id) = 1;
+    option (mesh.api.access) = ACCESS_USER;
+  }
+
+  // List all configured and discovered peers without exposing secrets.
+  // @mcp: List known mesh peers and their resolved transport endpoints.
+  rpc List(Empty) returns (PeersListResponse) {
+    option (mesh.api.id) = 2;
+    option (mesh.api.access) = ACCESS_USER;
+  }
+
+  // Resolve a peer name, FQDN, device ID, VIP6, or endpoint URI.
+  // @mcp: Resolve a peer name, FQDN, or device ID to its transport endpoint.
+  rpc Resolve(PeersResolveRequest) returns (ResolvedPeer) {
+    option (mesh.api.id) = 3;
+    option (mesh.api.access) = ACCESS_USER;
+  }
+}

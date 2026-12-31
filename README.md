@@ -141,7 +141,7 @@ The project consists of several Rust crates:
 
 Outside the crates:
 
-- **[python](python)**: `dmesh`, a pure-Python client for local mesh services, used in tests.
+- **[python](python)**: `dmesh`, a zero-dependency pure-Python FVal4 (`SOCK_SEQPACKET`) and FVal2 client for local mesh services and tests.
 - **[nixos](nixos)**, **[flake.nix](flake.nix)**, **[manifests](manifests)**, **[Dockerfile](Dockerfile)**: Nix, NixOS, container and Cloud Run packaging.
 - **[bin](bin)**, **[scripts](scripts)**: bubblewrap and podman launchers and build helpers.
 - **[tests](tests)**: Python and NixOS integration tests.
@@ -149,6 +149,8 @@ Outside the crates:
 ---
 
 ## Documentation & Getting Started
+
+- [System FUSE as a mesh gateway](docs/system-fuse.md) — design for review.
 
 - **[Local Multi-Host Examples](docs/examples/README.md)**: Detailed multi-host mesh topology (Gateway, VMs, Bubblewrap) using checked-in certificates.
 - **[App VM Debugging Guide](docs/examples/app-vm-debugging.md)**: Detailed troubleshooting commands and logs for VM-based apps.

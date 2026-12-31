@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn keys_sec1_and_pkcs8() {
-        let kp = KeyPair::generate().unwrap();
+        let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pkcs8_pem = kp.serialize_pem();
         assert!(pkcs8_pem.contains("BEGIN PRIVATE KEY"));
         let sk = load_key(&pkcs8_pem).unwrap();

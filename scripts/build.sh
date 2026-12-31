@@ -62,16 +62,31 @@ dist() {
         install -Dm644 -t "$dest/share/mesh/schemas/$name/1" \
             "crates/$name/resources/schema.json"
         if [[ -n $fval_gen && -f "proto/$name.proto" ]]; then
-            tmp_schema="$(mktemp)"
+            tmp_dir="$(mktemp -d)"
             if [[ $name == mesh && -f "proto/trace.proto" ]]; then
                 "$fval_gen" --proto "proto/mesh.proto" --proto "proto/trace.proto" \
-                    --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+                    --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
+                    || { rm -rf "$tmp_dir"; return 1; }
+            elif [[ $name == mesh-init ]]; then
+                "$fval_gen" \
+                    --proto "proto/auth.proto" --proto "proto/trace.proto" --proto "proto/triggers.proto" \
+                    --proto "proto/mesh-init.proto" \
+                    --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
+                    || { rm -rf "$tmp_dir"; return 1; }
+            elif [[ $name == ssh-mesh ]]; then
+                "$fval_gen" \
+                    --proto "proto/auth.proto" --proto "proto/peers.proto" --proto "proto/trace.proto" --proto "proto/triggers.proto" \
+                    --proto "proto/ssh-mesh.proto" \
+                    --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
+                    || { rm -rf "$tmp_dir"; return 1; }
             else
                 "$fval_gen" --proto "proto/$name.proto" \
-                    --out-schema-fval "$tmp_schema" || { rm -f "$tmp_schema"; return 1; }
+                    --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
+                    || { rm -rf "$tmp_dir"; return 1; }
             fi
-            chmod 644 "$tmp_schema"
-            mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
+            install -Dm644 "$tmp_dir/$name.schema.fval" "$dest/share/mesh/schemas/$name/1/schema.fval"
+            install -Dm644 "$tmp_dir/$name.min.fval" "$dest/share/mesh/schemas/$name/1/schema.min.fval"
+            rm -rf "$tmp_dir"
         elif [[ -n $mesh_schema ]]; then
             tmp_schema="$(mktemp)"
             "$mesh_schema" export --dir "$dest/share/mesh/schemas" \
@@ -80,6 +95,19 @@ dist() {
             mv "$tmp_schema" "$dest/share/mesh/schemas/$name/1/schema.fval"
         fi
     done
+    if [[ -n $fval_gen ]]; then
+        for name in peers auth triggers mesh-acme; do
+            if [[ -f "proto/$name.proto" ]]; then
+                tmp_dir="$(mktemp -d)"
+                "$fval_gen" --proto "proto/$name.proto" \
+                    --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
+                    || { rm -rf "$tmp_dir"; return 1; }
+                install -Dm644 "$tmp_dir/$name.schema.fval" "$dest/share/mesh/schemas/$name/1/schema.fval"
+                install -Dm644 "$tmp_dir/$name.min.fval" "$dest/share/mesh/schemas/$name/1/schema.min.fval"
+                rm -rf "$tmp_dir"
+            fi
+        done
+    fi
 }
 
 cfs() {

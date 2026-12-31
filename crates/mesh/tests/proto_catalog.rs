@@ -1,4 +1,4 @@
-use fval_schema::api_schema::SchemaDoc;
+use mesh::api_schema::{encode_schema_bytes, schema_from_tools_json};
 use mesh::catalog::{CatalogResolver, import_bytes_to_cache};
 use mesh::tagged::{NameOrTag, TaggedSchema};
 use serde_json::json;
@@ -40,8 +40,8 @@ fn schema_fval_in_cache_dir_takes_precedence_and_round_trips_with_tagged_schema(
             }
         }
     ]);
-    let doc = SchemaDoc::from_tools_json("demo", tools.as_array().unwrap());
-    let fval_bytes = doc.encode_fval().unwrap();
+    let doc = schema_from_tools_json("demo", tools.as_array().unwrap());
+    let fval_bytes = encode_schema_bytes(&doc).unwrap();
 
     // Conflicting api.cbor in the same directory MUST lose to schema.fval.
     let stale_tools = json!([
@@ -53,9 +53,11 @@ fn schema_fval_in_cache_dir_takes_precedence_and_round_trips_with_tagged_schema(
             "outputSchema": {"type": "object", "properties": {}}
         }
     ]);
-    let stale_cbor = SchemaDoc::from_tools_json("demo", stale_tools.as_array().unwrap())
-        .encode_cbor()
-        .unwrap();
+    let stale_cbor = encode_schema_bytes(&schema_from_tools_json(
+        "demo",
+        stale_tools.as_array().unwrap(),
+    ))
+    .unwrap();
 
     let temp = tempfile::tempdir().unwrap();
     let ver_dir = temp.path().join("demo").join("1");
@@ -76,5 +78,5 @@ fn schema_fval_in_cache_dir_takes_precedence_and_round_trips_with_tagged_schema(
         .unwrap();
     assert_eq!(rec.env.get(&NameOrTag::Tag(1)), Some(&json!("hi")));
     assert_eq!(rec.env.get(&NameOrTag::Tag(2)), Some(&json!(42)));
-    let _ = TaggedSchema::from_schema_doc(&doc);
+    let _ = TaggedSchema::from_schema(&doc);
 }

@@ -90,7 +90,6 @@ async fn public_router_does_not_serve_admin_routes() -> Result<()> {
     let node = setup.mesh_node.clone();
     let state = || ssh_mesh::AppState {
         ssh_server: node.clone(),
-        target_http_address: None,
         ssh_client_manager: std::sync::Arc::new(ssh_mesh::sshc::SshClientManager::new(
             node.private_key().clone(),
             Vec::new(),

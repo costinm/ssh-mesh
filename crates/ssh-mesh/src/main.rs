@@ -61,21 +61,19 @@ async fn main() -> Result<(), anyhow::Error> {
     // Ensure base directory exists
     let _ = std::fs::create_dir_all(&base_dir);
 
-    // Create config from env vars, layering: defaults → config file → env vars
+    // Create config from defaults -> config file -> env overrides (`env > config > default`)
     let cfg: MeshNodeConfig = {
         let mut builder = config::Config::builder()
             .set_default("ssh_port", 15022)
             .unwrap()
             .set_default("http_port", 15080)
-            .unwrap()
-            .set_default("sftp_server_path", env::var("SFTP_SERVER_PATH").ok())
-            .unwrap()
-            .set_default("sftp_root", env::var("SFTP_ROOT").ok())
             .unwrap();
 
         let config_dir = env::var("SSH_MESH_CONFIG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| app_paths.etc.clone());
+            .unwrap_or_else(|| app_paths.etc.clone());
 
         // Layer config file from config_dir (mesh.yaml, mesh.json, mesh.toml)
         for ext in &["yaml", "json", "toml"] {
@@ -86,35 +84,37 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         }
 
-        match builder.build().and_then(|c| c.try_deserialize()) {
-            Ok(mut c) => {
-                let c: &mut MeshNodeConfig = &mut c;
-                c.base_dir = Some(base_dir.clone());
-                c.config_dir = Some(config_dir.clone());
-                c.clone()
-            }
+        let mut cfg = match builder.build().and_then(|c| c.try_deserialize::<MeshNodeConfig>()) {
+            Ok(c) => c,
             Err(e) => {
                 log::warn!("Failed to load config via config-rs, using defaults: {}", e);
                 MeshNodeConfig {
-                    base_dir: Some(base_dir.clone()),
-                    config_dir: Some(config_dir.clone()),
                     ssh_port: Some(15022),
                     http_port: Some(15080),
-                    sftp_server_path: env::var("SFTP_SERVER_PATH").ok(),
-                    sftp_root: env::var("SFTP_ROOT").ok().map(PathBuf::from),
                     ..Default::default()
                 }
             }
+        };
+        cfg.base_dir = Some(base_dir.clone());
+        cfg.config_dir = Some(config_dir.clone());
+        if let Some(root) = env::var("SFTP_ROOT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+        {
+            cfg.sftp_root = Some(root);
         }
+        cfg
     };
 
     // Create MeshNode instance
     let mut ssh_server = MeshNode::try_new(Some(base_dir.clone()), Some(cfg))?;
 
-    if env::var("SSH_MESH_TRUSTED_STDIO")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    let trusted_stdio = match env::var("SSH_MESH_TRUSTED_STDIO") {
+        Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        Err(_) => ssh_server.cfg.trusted_stdio,
+    };
+    if trusted_stdio {
         info!("Starting trusted SSH transport on stdin/stdout");
         ssh_mesh::trusted_transport::run_trusted_server_stdio(ssh_server.clone()).await?;
         return Ok(());
@@ -148,18 +148,24 @@ async fn main() -> Result<(), anyhow::Error> {
             ssh_server.private_key().clone(),
             (*ssh_server.ca_keys).clone(),
             {
-                // Default: base_dir/config (i.e. ~/.ssh/config).
-                // Override with SSH_CONFIG env var.
+                // Precedence: SSH_CONFIG env > mesh.toml ssh_config > <base_dir>/config.
                 let config_path = env::var("SSH_CONFIG")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
                     .map(PathBuf::from)
-                    .unwrap_or_else(|_| base_dir.join("config"));
+                    .or_else(|| ssh_server.cfg.ssh_config.clone())
+                    .unwrap_or_else(|| base_dir.join("config"));
                 if config_path.exists() {
                     Some(config_path)
                 } else {
                     None
                 }
             },
-            env::var("SSH_MUX").ok().map(PathBuf::from),
+            env::var("SSH_MUX")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| ssh_server.cfg.ssh_mux.clone()),
             user_certificate,
         )
         .with_discovery_dir(Some(base_dir.clone())),
@@ -169,15 +175,20 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let app_state = AppState {
         ssh_server: ssh_server.clone(),
-        target_http_address: std::env::var("APP_HTTP_PORT").ok(),
         ssh_client_manager,
-        web_root: std::env::var_os("MESH_HTTP_WEB_DIR").map(std::path::PathBuf::from),
+        web_root: std::env::var_os("MESH_HTTP_WEB_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| ssh_server.cfg.web_dir.clone()),
     };
 
     ssh_mesh::http_proxy::configure(&ssh_server.router, &ssh_server.cfg.http_proxies)?;
 
-    // External mesh services configured via SSH_MESH_MESH_SERVICES (catalog=target,...).
-    for (catalog, result) in app_state.mesh_services().register_from_env() {
+    // External mesh services configured via mesh.toml `[mesh_services]` + `SSH_MESH_MESH_SERVICES` (`env > config`).
+    for (catalog, result) in app_state
+        .mesh_services()
+        .register_from_config_and_env(&ssh_server.cfg.mesh_services)
+    {
         match result {
             Ok(components) => info!("HTTP serves {catalog} components {components:?}"),
             Err(error) => tracing::warn!("HTTP cannot serve {catalog}: {error:#}"),
@@ -198,10 +209,9 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     info!(
-        "Starting ssh-mesh with activation fds {:?} SSH_BASEDIR={:?} app_port={:?} ip={}",
+        "Starting ssh-mesh with activation fds {:?} SSH_BASEDIR={:?} ip={}",
         mesh::server::activated_listener_names(),
         base_dir,
-        &app_state.target_http_address,
         host_ip
     );
 
@@ -309,6 +319,7 @@ async fn main() -> Result<(), anyhow::Error> {
     start_http_listener_if_present(&["http80"], "HTTP :80", http80_app, None, false)?;
     start_tls_listener_if_present(
         &base_dir,
+        ssh_server.cfg.https_ca.as_deref(),
         &["h2", "mesh", "mesh-mtls", "mtls"],
         "mesh H2/mTLS",
         auth_mesh.apply(app.clone()),
@@ -322,7 +333,13 @@ async fn main() -> Result<(), anyhow::Error> {
         Some(auth_http.apply(public_app)),
         true,
     )?;
-    start_acme_https_listener(&base_dir, &["https"], certificates.clone(), https_app)?;
+    start_acme_https_listener(
+        &base_dir,
+        ssh_server.cfg.https_ca.as_deref(),
+        &["https"],
+        certificates.clone(),
+        https_app,
+    )?;
     start_admin_listener_if_present(auth_admin.apply(app.clone()))?;
     start_seqpacket_listener_if_present(
         ssh_server.clone(),
@@ -375,9 +392,11 @@ async fn main() -> Result<(), anyhow::Error> {
     // Check for command line arguments (excluding $0)
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 {
-        // Run the command in foreground
-        let exec_user = env::var("EXEC_USER").unwrap_or_else(|_| "1000".to_string());
-        let uid: u32 = exec_user.parse().expect("Invalid EXEC_USER");
+        // Run the command in foreground (`EXEC_USER` env > `mesh.toml` exec_user > 1000)
+        let uid: u32 = match env::var("EXEC_USER") {
+            Ok(v) if !v.trim().is_empty() => v.trim().parse().expect("Invalid EXEC_USER"),
+            _ => ssh_server.cfg.exec_user.unwrap_or(1000),
+        };
 
         ssh_mesh::run_exec_command(ExecConfig {
             args: args[1..].to_vec(),
@@ -518,12 +537,11 @@ fn start_quic_listener_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyho
         ssh_mesh::quic::spawn_quic_listener((**ssh_server).clone(), listener);
         return Ok(());
     }
-    let configured_port = ssh_server.cfg.quic_port.or_else(|| {
-        env::var("SSH_MESH_QUIC_PORT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&port| port != 0)
-    });
+    let configured_port = env::var("SSH_MESH_QUIC_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&port| port != 0)
+        .or(ssh_server.cfg.quic_port.filter(|&port| port != 0));
     if let Some(port) = configured_port {
         let node = (**ssh_server).clone();
         tokio::spawn(async move {
@@ -762,12 +780,11 @@ fn start_qmux_listeners_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyh
         );
         ssh_mesh::quic::spawn_qmux_tcp_listener((**ssh_server).clone(), listener);
     } else {
-        let configured_port = ssh_server.cfg.qmux_port.or_else(|| {
-            std::env::var("SSH_MESH_QMUX_PORT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .filter(|&port| port != 0)
-        });
+        let configured_port = std::env::var("SSH_MESH_QMUX_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&port| port != 0)
+            .or(ssh_server.cfg.qmux_port.filter(|&port| port != 0));
         if let Some(port) = configured_port {
             let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
             let std_listener = std::net::TcpListener::bind(v6).or_else(|v6_err| {
@@ -787,13 +804,12 @@ fn start_qmux_listeners_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyh
         log::info!("qmux UDS listener serving activated fd");
         ssh_mesh::quic::spawn_qmux_uds_listener((**ssh_server).clone(), listener);
     } else {
-        let configured_socket = ssh_server.cfg.qmux_socket.clone().or_else(|| {
-            std::env::var("SSH_MESH_QMUX_SOCKET")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
+        let configured_socket = std::env::var("SSH_MESH_QMUX_SOCKET")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| ssh_server.cfg.qmux_socket.clone());
         if let Some(path) = configured_socket {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -809,11 +825,21 @@ fn start_qmux_listeners_if_present(ssh_server: &Arc<ssh_mesh::MeshNode>) -> anyh
     Ok(())
 }
 
+fn resolve_https_ca(base_dir: &Path, configured: Option<&Path>) -> PathBuf {
+    std::env::var("SSH_MESH_HTTPS_CA")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| configured.map(Path::to_path_buf))
+        .unwrap_or_else(|| base_dir.join("authorized_cas"))
+}
+
 /// Serve `app` over TLS on the listener named `names`. Without client-cert
 /// authentication (no CA configured), `without_mtls` is served instead when
 /// given, so unauthenticated clients never reach the routes of `app`.
 fn start_tls_listener_if_present(
     base_dir: &std::path::Path,
+    configured_ca: Option<&Path>,
     names: &[&str],
     label: &'static str,
     app: axum::Router,
@@ -852,10 +878,7 @@ fn start_tls_listener_if_present(
         }
     }
 
-    let ca_path = std::env::var("SSH_MESH_HTTPS_CA")
-        .map(PathBuf::from)
-        .ok()
-        .unwrap_or_else(|| base_dir.join("authorized_cas"));
+    let ca_path = resolve_https_ca(base_dir, configured_ca);
     let ca_arg = if ca_path.exists() {
         log::info!(
             "{} will require mTLS client certs validated against {}",
@@ -897,6 +920,7 @@ fn start_tls_listener_if_present(
 /// Serve `app` over TLS with the ACME certificates chosen by SNI.
 fn start_acme_https_listener(
     base_dir: &Path,
+    configured_ca: Option<&Path>,
     names: &[&str],
     certificates: Arc<ssh_mesh::certs::ReloadableCertificates>,
     app: axum::Router,
@@ -911,9 +935,7 @@ fn start_acme_https_listener(
         && base_dir.join("id_ecdsa.crt").exists()
         && base_dir.join("id_ecdsa").exists()
     {
-        let ca = std::env::var("SSH_MESH_HTTPS_CA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| base_dir.join("authorized_cas"));
+        let ca = resolve_https_ca(base_dir, configured_ca);
         Some(
             ssh_mesh::auth::TlsServer::new(
                 &base_dir.join("id_ecdsa.crt"),
@@ -1387,7 +1409,6 @@ mod tests {
             .unwrap();
         let state = ssh_mesh::AppState {
             ssh_server: setup.mesh_node.clone(),
-            target_http_address: None,
             ssh_client_manager: Arc::new(ssh_mesh::sshc::SshClientManager::new(
                 setup.mesh_node.private_key().clone(),
                 vec![],
@@ -1412,7 +1433,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         let public = public_http_app(ssh_mesh::AppState {
             ssh_server: setup.mesh_node.clone(),
-            target_http_address: None,
             ssh_client_manager: Arc::new(ssh_mesh::sshc::SshClientManager::new(
                 setup.mesh_node.private_key().clone(),
                 vec![],

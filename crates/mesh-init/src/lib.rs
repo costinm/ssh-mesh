@@ -23,6 +23,7 @@ pub mod resource;
 pub mod seed;
 pub mod server;
 pub mod states;
+pub mod supervisor_config;
 pub mod uevent;
 
 #[cfg(test)]

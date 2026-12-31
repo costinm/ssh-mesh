@@ -1,4 +1,4 @@
-//! Shared, engine-agnostic hook and trigger runtime built on `frpc::hook`.
+//! Shared, engine-agnostic hook and trigger runtime built on [`crate::hook`].
 //!
 //! [`HookRegistry`] lets applications attach native Rust async functions
 //! ([`HookRegistry::attach_fn`]), custom [`HookHandler`] implementations
@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use fval::compat::{Item, Reader, Writer};
-pub use frpc::hook::{
+pub use crate::hook::{
     AsyncHook, AsyncHookFn, HookError, HookFuture, HookLimits, HookPolicy, HookPriority,
     HookResponse, HookVerdict, TriggerSpec, async_hook_fn, find_trigger,
 };

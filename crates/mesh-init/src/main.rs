@@ -97,6 +97,11 @@ fn supervisor_main(vm: bool) -> Result<()> {
             .build()?
             .block_on(pivot::run(&get_socket_path(), &target));
     }
+    // Load optional supervisor config (`mesh-init.toml`) before spawning threads so
+    // configured defaults apply only when the corresponding env var is unset.
+    // SAFETY: runtime, trace writer and capture threads have not started.
+    let _supervisor_cfg = unsafe { mesh_init::supervisor_config::load_and_install_default() };
+
     // Operator commands keep their preview/help output on the invoking terminal.
     let operator_command = args
         .command

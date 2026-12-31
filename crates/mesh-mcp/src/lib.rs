@@ -6,7 +6,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use mesh::catalog::{MAX_SCHEMA_FILE_BYTES, schema_roots, tools_from_binary_schema, validate_component, validate_version};
+use mesh::catalog::{MAX_SCHEMA_FILE_BYTES, schema_roots, validate_component, validate_version};
 use mesh::jsonl::ProtocolFormat;
 use mesh::paths::AppPaths;
 use mesh::protocol::Response;
@@ -705,10 +705,10 @@ fn load_dir_tools(dir: &Path, root_canon: &Path) -> Vec<Value> {
                 continue;
             }
         };
-        match tools_from_binary_schema(&bytes, &path) {
+        match mesh::catalog::mcp_tools_from_binary_schema(&bytes, &path) {
             Ok(parsed) => {
                 loaded_canonical = true;
-                for tool in filter_mcp_schema_tools(parsed) {
+                for tool in parsed {
                     push_unique_tool(&mut tools, &mut seen_names, tool);
                 }
                 break;
@@ -1138,7 +1138,7 @@ mod tests {
         let dir = TempDir::new();
         let comp_dir = dir.path().join("demo/1");
         fs::create_dir_all(&comp_dir).unwrap();
-        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+        let doc = mesh::api_schema::schema_from_tools_json(
             "demo",
             &[json!({
                 "name": "demo.ping",
@@ -1148,7 +1148,11 @@ mod tests {
                 "inputSchema": {"type": "object", "properties": {}}
             })],
         );
-        fs::write(comp_dir.join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+        fs::write(
+            comp_dir.join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
 
         let catalog = DynamicMcpCatalog::new("svc", vec![dir.path().to_path_buf()]);
         let names = tool_names(catalog.tools().await);
@@ -1160,7 +1164,7 @@ mod tests {
         let dir = TempDir::new();
         let comp_dir = dir.path().join("demo/1");
         fs::create_dir_all(&comp_dir).unwrap();
-        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+        let doc = mesh::api_schema::schema_from_tools_json(
             "demo",
             &[json!({
                 "name": "demo.ping",
@@ -1170,7 +1174,11 @@ mod tests {
                 "inputSchema": {"type": "object", "properties": {}}
             })],
         );
-        fs::write(comp_dir.join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+        fs::write(
+            comp_dir.join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
         fs::write(
             comp_dir.join("tools.json"),
             json!([
@@ -1208,7 +1216,7 @@ mod tests {
         let low = TempDir::new();
         let low_comp = low.path().join("demo/1");
         fs::create_dir_all(&low_comp).unwrap();
-        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+        let doc = mesh::api_schema::schema_from_tools_json(
             "demo",
             &[json!({
                 "name": "demo.ping",
@@ -1218,7 +1226,11 @@ mod tests {
                 "inputSchema": {"type": "object", "properties": {}}
             })],
         );
-        fs::write(low_comp.join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+        fs::write(
+            low_comp.join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
         fs::write(
             high.path().join("tools.json"),
             json!([{"name": "demo.ping", "description": "override"}]).to_string(),
@@ -1244,7 +1256,7 @@ mod tests {
         let low = TempDir::new();
         let comp_dir = low.path().join("demo/1");
         fs::create_dir_all(&comp_dir).unwrap();
-        let doc = mesh::api_schema::SchemaDoc::from_tools_json(
+        let doc = mesh::api_schema::schema_from_tools_json(
             "demo",
             &[
                 json!({
@@ -1272,7 +1284,11 @@ mod tests {
                 }),
             ],
         );
-        fs::write(comp_dir.join("schema.fval"), doc.encode_cbor().unwrap()).unwrap();
+        fs::write(
+            comp_dir.join("schema.fval"),
+            mesh::api_schema::encode_schema_bytes(&doc).unwrap(),
+        )
+        .unwrap();
 
         let catalog_only_schema = DynamicMcpCatalog::new("svc", vec![low.path().to_path_buf()]);
         assert_eq!(

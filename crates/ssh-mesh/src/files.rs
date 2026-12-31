@@ -273,18 +273,15 @@ impl FileStore {
         store
     }
 
-    /// Resolve effective root directory from config, `SSH_MESH_FILES_DIR`, or `<base_dir>/files`.
+    /// Resolve effective root directory from `SSH_MESH_FILES_DIR`, config, or `<base_dir>/files`
+    /// (`env > config > default`).
     pub fn new_in_base(cfg: &FilesConfig, base_dir: &Path) -> Self {
-        let root_dir = cfg
-            .root_dir
-            .clone()
-            .or_else(|| {
-                std::env::var(ENV_FILES_DIR)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            })
+        let root_dir = std::env::var(ENV_FILES_DIR)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| cfg.root_dir.clone())
             .unwrap_or_else(|| base_dir.join("files"));
         Self::new(root_dir)
     }

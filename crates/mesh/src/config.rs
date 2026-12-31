@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt;
 
-use crate::auth::{AuthConfig, ImpersonationRule, PeerConfig};
+use crate::auth::{AuthConfig, AuthPeer, ImpersonationRule};
 
 /// Default IP MTU used by mesh-tun managed TAP namespaces.
 ///
@@ -80,17 +80,11 @@ pub struct AppConfigFile {
     pub environment: HashMap<String, String>,
     #[serde(default, rename = "Network")]
     pub network: NetworkConfig,
-    #[serde(default, rename = "Schedule")]
-    pub schedule: Option<ScheduleConfig>,
-    #[serde(rename = "JobOwner")]
-    pub job_owner: Option<JobOwner>,
-    #[serde(default, rename = "Constraints")]
-    pub constraints: Option<ConstraintConfig>,
     #[serde(default, rename = "Backoff")]
     pub backoff: BackoffConfig,
     /// Authorization peer entries. Same shape as standalone `auth.toml`.
     #[serde(default, rename = "Peer")]
-    pub peers: Vec<PeerConfig>,
+    pub peers: Vec<AuthPeer>,
     /// Identity impersonation entries. Same shape as standalone auth.
     #[serde(default, rename = "MeshImpersonation")]
     pub impersonation: Vec<ImpersonationRule>,
@@ -101,26 +95,6 @@ pub struct AppConfigFile {
     /// `device.event`, `service.exit`, or custom `event` notifications).
     #[serde(default, rename = "EventHandler")]
     pub event_handlers: Vec<EventHandlerConfig>,
-
-    // Job-specific metadata
-    #[serde(default = "default_true", rename = "MeshPersisted")]
-    pub persisted: bool,
-    #[serde(default, rename = "MeshPrefetch")]
-    pub prefetch: bool,
-    #[serde(default, rename = "MeshSaveResult")]
-    pub save_result: bool,
-    #[serde(rename = "MeshTraceTag")]
-    pub trace_tag: Option<String>,
-    #[serde(default, rename = "MeshUserInitiated")]
-    pub user_initiated: bool,
-    #[serde(default, rename = "MeshExpedited")]
-    pub expedited: bool,
-    #[serde(rename = "MeshEstimatedDownloadBytes")]
-    pub estimated_download_bytes: Option<u64>,
-    #[serde(rename = "MeshEstimatedUploadBytes")]
-    pub estimated_upload_bytes: Option<u64>,
-    #[serde(rename = "MeshMinimumNetworkChunkBytes")]
-    pub minimum_network_chunk_bytes: Option<u64>,
 }
 
 /// Client-visible mesh endpoint metadata for one service.
@@ -675,23 +649,8 @@ pub struct AppConfig {
     pub triggers: Vec<crate::hooks::TriggerConfig>,
     /// Declarative event handlers parsed from `[[EventHandler]]` sections.
     pub event_handlers: Vec<EventHandlerConfig>,
-
-    // Job optional sections
-    pub job_owner: Option<JobOwner>,
-    pub schedule: Option<ScheduleConfig>,
-    pub constraints: Option<ConstraintConfig>,
+    /// Service restart backoff policy parsed from `[Backoff]`.
     pub backoff: BackoffConfig,
-
-    // Job metadata
-    pub persisted: bool,
-    pub prefetch: bool,
-    pub save_result: bool,
-    pub trace_tag: Option<String>,
-    pub user_initiated: bool,
-    pub expedited: bool,
-    pub estimated_download_bytes: Option<u64>,
-    pub estimated_upload_bytes: Option<u64>,
-    pub minimum_network_chunk_bytes: Option<u64>,
 }
 
 impl AppConfig {
@@ -705,11 +664,6 @@ impl AppConfig {
                         || (kind.trim().eq_ignore_ascii_case("exec")
                             && self.activation.iter().any(|a| a.wait)))
             })
-    }
-
-    /// True if this config has schedule or constraints, i.e. it's a job.
-    pub fn is_job(&self) -> bool {
-        self.schedule.is_some() || self.constraints.is_some()
     }
 }
 
@@ -1461,24 +1415,12 @@ pub fn parse_service(content: &str, service_name: Option<&str>) -> Result<AppCon
             Some(AuthConfig {
                 peers: file.peers,
                 impersonation: file.impersonation,
+                enforce_delegation: false,
             })
         },
         triggers: file.triggers,
         event_handlers: file.event_handlers,
-
-        schedule: file.schedule,
-        job_owner: file.job_owner,
-        constraints: file.constraints,
         backoff: file.backoff,
-        persisted: file.persisted,
-        prefetch: file.prefetch,
-        save_result: file.save_result,
-        trace_tag: file.trace_tag,
-        user_initiated: file.user_initiated,
-        expedited: file.expedited,
-        estimated_download_bytes: file.estimated_download_bytes,
-        estimated_upload_bytes: file.estimated_upload_bytes,
-        minimum_network_chunk_bytes: file.minimum_network_chunk_bytes,
     })
 }
 

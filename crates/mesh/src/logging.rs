@@ -1,5 +1,6 @@
 //! Shared operational log files, rotation and supervisor output capture.
 
+use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -10,6 +11,50 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Default maximum bytes for a single active log file before rotation (8 MiB).
+pub const DEFAULT_LOG_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Default maximum cumulative bytes across active and rotated log files (64 MiB).
+pub const DEFAULT_LOG_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Generic process logging and tracing configuration matching `proto/trace.proto::LogConfig`.
+///
+/// Regular log files are always written inside `log_dir` with bounded size rotation.
+/// Precedence: env var (`MESH_LOG_DIR`, `MESH_LOG_NAME`, `MESH_LOG_FILE_MAX_BYTES`,
+/// `MESH_LOG_MAX_TOTAL_BYTES`, `MESH_TRACE_LEVEL`) > config file > built-in default.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LogConfig {
+    /// Directory where rotated per-service log files are stored.
+    #[serde(default)]
+    pub log_dir: Option<PathBuf>,
+    /// Base filename (no path separators) inside `log_dir` for this process's rotated log.
+    #[serde(default)]
+    pub log_name: Option<String>,
+    /// Maximum size in bytes of a single active log file before rotation (0 selects default 8 MiB).
+    #[serde(default)]
+    pub log_file_max_bytes: Option<u64>,
+    /// Maximum cumulative size in bytes across active and rotated generations (0 selects default 64 MiB).
+    #[serde(default)]
+    pub log_max_total_bytes: Option<u64>,
+    /// Initial tracing `EnvFilter` directive (default `"info"`).
+    #[serde(default)]
+    pub trace_level: Option<String>,
+}
+
+/// Sanitize a base log filename so regular logs stay confined inside `log_dir`.
+pub fn sanitize_log_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Access policy for regular operational logs, applied again after rotation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LogFileAccess {
@@ -19,24 +64,55 @@ pub struct LogFileAccess {
     pub mode: Option<u32>,
 }
 
-/// Resolve the common file destination, including the supervised service name.
-pub fn log_path(app: &str) -> PathBuf {
-    if let Some(path) = std::env::var_os("MESH_LOG_FILE").filter(|s| !s.is_empty()) {
-        return PathBuf::from(path);
-    }
+/// Resolve the common bounded log file destination under `log_dir`.
+///
+/// Precedence: `MESH_LOG_DIR` / `MESH_LOG_NAME` env > optional `LogConfig` > defaults.
+pub fn log_path_with_config(app: &str, cfg: Option<&LogConfig>) -> PathBuf {
     let directory = std::env::var_os("MESH_LOG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            cfg.and_then(|c| c.log_dir.as_ref())
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned()
+        })
         .unwrap_or_else(|| crate::paths::AppPaths::for_accessible_app(app).logs);
-    let name = std::env::var("MESH_SERVICE_NAME").unwrap_or_else(|_| app.to_owned());
-    directory.join(format!("{name}.log"))
+    let name = std::env::var("MESH_LOG_NAME")
+        .ok()
+        .and_then(|v| sanitize_log_name(&v))
+        .or_else(|| {
+            cfg.and_then(|c| c.log_name.as_deref())
+                .and_then(sanitize_log_name)
+        })
+        .unwrap_or_else(|| {
+            let svc = std::env::var("MESH_SERVICE_NAME")
+                .ok()
+                .and_then(|v| sanitize_log_name(&v))
+                .unwrap_or_else(|| app.to_owned());
+            format!("{svc}.log")
+        });
+    directory.join(name)
 }
 
-/// Open an operational writer using the common file and total-size limits.
-/// Regular files rotate; device destinations remain unrotated. Explicit access
-/// is reapplied whenever rotation creates a replacement file. Symlinks are
-/// rejected for regular files. Existing directory permissions are preserved.
+/// Resolve the common file destination, including the supervised service name.
+pub fn log_path(app: &str) -> PathBuf {
+    log_path_with_config(app, None)
+}
+
+/// Open an operational writer using bounded file and total-size limits.
+/// Regular files always rotate inside their parent directory; device destinations
+/// remain unrotated. Explicit access is reapplied whenever rotation creates a
+/// replacement file. Symlinks are rejected for regular files.
 pub fn open_log_writer(path: PathBuf, access: LogFileAccess) -> io::Result<Box<dyn Write + Send>> {
+    open_log_writer_with_config(path, access, None)
+}
+
+/// Open an operational writer with optional [`LogConfig`] rotation limits (`env > config > default`).
+pub fn open_log_writer_with_config(
+    path: PathBuf,
+    access: LogFileAccess,
+    cfg: Option<&LogConfig>,
+) -> io::Result<Box<dyn Write + Send>> {
     if is_special_log_path(&path) {
         let fd = match path.to_str() {
             Some("/dev/stderr") => Some(libc::STDERR_FILENO),
@@ -57,7 +133,7 @@ pub fn open_log_writer(path: PathBuf, access: LogFileAccess) -> io::Result<Box<d
                 .open(path)?,
         ));
     }
-    let limits = LogRotationLimits::from_env();
+    let limits = LogRotationLimits::from_env_and_config(cfg);
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         prune_log_files(parent, &name.to_string_lossy(), limits.max_total_bytes);
     }
@@ -119,21 +195,36 @@ pub(crate) struct LogRotationLimits {
 }
 
 impl LogRotationLimits {
-    pub(crate) fn from_env() -> Self {
+    pub(crate) fn from_env_and_config(cfg: Option<&LogConfig>) -> Self {
+        let cfg_file = cfg
+            .and_then(|c| c.log_file_max_bytes)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_LOG_FILE_MAX_BYTES);
+        let cfg_total = cfg
+            .and_then(|c| c.log_max_total_bytes)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_LOG_MAX_TOTAL_BYTES);
+        let max_file_bytes = match parse_size_env_opt("MESH_LOG_FILE_MAX_BYTES") {
+            Some(v) if v > 0 => v,
+            _ => cfg_file,
+        };
+        let max_total_bytes = match parse_size_env_opt("MESH_LOG_MAX_TOTAL_BYTES") {
+            Some(v) if v > 0 => v,
+            _ => cfg_total,
+        };
         Self {
-            max_file_bytes: parse_size_env("MESH_LOG_FILE_MAX_BYTES", 8 * 1024 * 1024),
-            max_total_bytes: parse_size_env("MESH_LOG_MAX_TOTAL_BYTES", 64 * 1024 * 1024),
+            max_file_bytes,
+            max_total_bytes,
         }
     }
 }
 
-/// Parse a byte-count environment variable with optional k/m/g suffixes.
-/// Invalid or missing values fall back to `default`.
-pub(crate) fn parse_size_env(key: &str, default: u64) -> u64 {
-    let Ok(raw) = std::env::var(key) else {
-        return default;
-    };
+fn parse_size_env_opt(key: &str) -> Option<u64> {
+    let raw = std::env::var(key).ok()?;
     let raw = raw.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
     let (num, multiplier): (&str, u64) = if raw.ends_with("kib") {
         (raw.strip_suffix("kib").unwrap(), 1024)
     } else if raw.ends_with("mib") {
@@ -151,8 +242,15 @@ pub(crate) fn parse_size_env(key: &str, default: u64) -> u64 {
     };
     num.trim()
         .parse::<u64>()
+        .ok()
         .map(|value| value.saturating_mul(multiplier))
-        .unwrap_or(default)
+}
+
+/// Parse a byte-count environment variable with optional k/m/g suffixes.
+/// Invalid or missing values fall back to `default`.
+#[cfg(test)]
+pub(crate) fn parse_size_env(key: &str, default: u64) -> u64 {
+    parse_size_env_opt(key).unwrap_or(default)
 }
 
 /// True for paths that must be opened exactly as-is without rotation,
@@ -473,6 +571,26 @@ impl Drop for StdioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_config_uses_bounded_log_name_and_rejects_path_traversal() {
+        assert_eq!(sanitize_log_name("ssh-mesh.log"), Some("ssh-mesh.log".into()));
+        assert_eq!(sanitize_log_name("../escape.log"), None);
+        assert_eq!(sanitize_log_name("/tmp/abs.log"), None);
+        assert_eq!(sanitize_log_name(""), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_dir: Some(dir.path().to_path_buf()),
+            log_name: Some("custom.log".into()),
+            log_file_max_bytes: Some(0),
+            log_max_total_bytes: Some(0),
+            trace_level: Some("debug".into()),
+        };
+        let limits = LogRotationLimits::from_env_and_config(Some(&cfg));
+        assert_eq!(limits.max_file_bytes, DEFAULT_LOG_FILE_MAX_BYTES);
+        assert_eq!(limits.max_total_bytes, DEFAULT_LOG_MAX_TOTAL_BYTES);
+    }
 
     #[test]
     fn oversized_legacy_file_is_bounded_on_open_without_another_write() {

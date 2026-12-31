@@ -1,48 +1,13 @@
-# Canonical mesh-init TOML reference.
+# Canonical mesh-init service unit TOML reference.
 #
 # This file intentionally contains every currently supported mesh-init service,
-# socket activation, resource, environment, network, auth, and job field. Keep it
-# in sync with the config structs in crates/mesh/src/config.rs and the
-# human-readable field list in crates/mesh-init/CONFIG.md.
+# socket activation, resource, environment, network, auth, backoff, trigger, and
+# event-handler field. Keep it in sync with proto/mesh-init.proto (ServiceUnitConfig),
+# crates/mesh/src/config.rs, and crates/mesh-init/CONFIG.md.
 #
 # Service files are TOML, not systemd INI. Service names come from the filename
-# stem when mesh-init loads a config directory.
-
-# Applies to: mesh job scheduler metadata.
-# Default: true. Persist the job definition so it survives process restarts.
-MeshPersisted = true
-
-# Applies to: mesh job scheduler metadata.
-# Default: false. Hint that work can be prefetched before it is user-visible.
-MeshPrefetch = false
-
-# Applies to: mesh job scheduler metadata.
-# Default: false. Persist the job result for later inspection.
-MeshSaveResult = true
-
-# Applies to: mesh job scheduler tracing.
-# Default: unset. Tag traces/logs produced while this job is handled.
-MeshTraceTag = "example.all-fields"
-
-# Applies to: mesh job scheduler metadata.
-# Default: false. Marks work as directly requested by a user.
-MeshUserInitiated = true
-
-# Applies to: mesh job scheduler metadata.
-# Default: false. Hint that the job should be scheduled with expedited priority.
-MeshExpedited = false
-
-# Applies to: mesh job scheduler constraints/accounting.
-# Default: unset. Estimated download size in bytes.
-MeshEstimatedDownloadBytes = 1048576
-
-# Applies to: mesh job scheduler constraints/accounting.
-# Default: unset. Estimated upload size in bytes.
-MeshEstimatedUploadBytes = 65536
-
-# Applies to: mesh job scheduler constraints/accounting.
-# Default: unset. Minimum useful network chunk size in bytes.
-MeshMinimumNetworkChunkBytes = 4096
+# stem when mesh-init loads a config directory. Declarative jobs live separately
+# under <config_dir>/jobs/<name>.toml using JobSpec.
 
 [Service]
 # Optional operator-prepared root; omit to retain host execution.
@@ -187,8 +152,8 @@ IdleFreezeSec = 30
 IdleDetect = "socket"
 
 # Applies to: pressure policy (phase 3).
-# When false or omitted, the service may be evicted under memory pressure.
-# Set to true to shield the service from trimming, freezing, and eviction.
+# Default: true (evictable). Set to false to shield the service from trimming,
+# freezing, and eviction under memory pressure.
 Evictable = true
 
 # Applies to: idle freeze (phase 3).
@@ -492,75 +457,20 @@ from = "example.mesh.local"
 # Target identity pattern allowed for impersonation.
 to = "*.mesh.local"
 
-[Schedule]
-# Applies to: mesh job scheduler.
-# Periodic execution interval in seconds.
-periodic_secs = 3600
-
-# Applies to: mesh job scheduler.
-# Flexible scheduling window in seconds.
-flex_secs = 300
-
-# Applies to: mesh job scheduler.
-# Minimum latency before running in seconds.
-minimum_latency_secs = 30
-
-# Applies to: mesh job scheduler.
-# Latest override deadline in seconds.
-override_deadline_secs = 7200
-
-[Constraints]
-# Applies to: mesh job scheduler constraints.
-# Network requirement such as unmetered.
-network_type = "unmetered"
-
-# Applies to: mesh job scheduler constraints.
-# Require the device to be charging.
-requires_charging = false
-
-# Applies to: mesh job scheduler constraints.
-# Require the device to be idle.
-requires_device_idle = false
-
-# Applies to: mesh job scheduler constraints.
-# Require battery not low.
-requires_battery_not_low = true
-
-# Applies to: mesh job scheduler constraints.
-# Require storage not low.
-requires_storage_not_low = true
-
-# Applies to: mesh job scheduler constraints.
-# Event names that may trigger this job.
-triggers = ["network", "timer"]
-
-# Applies to: mesh job scheduler constraints.
-# Maximum trigger delay in seconds.
-trigger_max_delay_secs = 60
-
-[Constraints.custom]
-# Applies to: mesh job scheduler custom constraints.
-# Example boolean constraint.
-has_gpu = false
-
-# Applies to: mesh job scheduler custom constraints.
-# Example boolean constraint.
-inside_vm = true
-
 [Backoff]
-# Applies to: mesh job scheduler retry policy.
+# Applies to: service restart backoff policy.
 # Initial retry delay in seconds.
 initial_secs = 5
 
-# Applies to: mesh job scheduler retry policy.
-# Retry policy name.
+# Applies to: service restart backoff policy.
+# Retry policy name ("exponential" or "linear").
 policy = "exponential"
 
-# Applies to: mesh job scheduler retry policy.
-# Maximum retry attempts.
+# Applies to: service restart backoff policy.
+# Maximum retry attempts before entering failed/crash_limit state.
 max_retries = 10
 
-# Applies to: mesh job scheduler retry policy.
+# Applies to: service restart backoff policy.
 # Maximum retry delay in seconds.
 max_secs = 3600
 

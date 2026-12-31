@@ -1398,10 +1398,7 @@ MeshGID = 1000
         assert_eq!(config.network.backend, NetworkBackend::MeshTun);
         assert_eq!(config.network.egress_redirect_port, Some(15001));
         assert!(config.auth.is_some());
-        assert!(config.schedule.is_some());
-        assert!(config.constraints.is_some());
         assert_eq!(config.backoff.max_retries, Some(10));
-        assert_eq!(config.trace_tag.as_deref(), Some("example.all-fields"));
         assert_eq!(config.triggers.len(), 1);
         assert_eq!(config.triggers[0].name, "example-pre-start");
         assert_eq!(config.triggers[0].trigger, "service.pre_start");

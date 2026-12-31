@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{format, vec};
 
-use frpc::envelope::Name;
+use mesh::tagged::NameOrTag;
 use micro_cel::program::async_runtime::{SendAsyncHost, run_async_send};
 use micro_cel::program::{Event, Program, ProgramLimits, Rule, RuleList, Runner};
 use micro_cel::{
@@ -228,10 +228,10 @@ impl AsyncMeshCaller for ComponentDirectoryCaller {
         params_cbor: &[u8],
         timeout: Duration,
     ) -> std::result::Result<Vec<u8>, HookError> {
-        let Ok(cid) = u64::try_from(component_id) else {
+        let Ok(cid) = u32::try_from(component_id) else {
             return Err(HookError::NotFound);
         };
-        let Ok(mid) = u64::try_from(method_id) else {
+        let Ok(mid) = u32::try_from(method_id) else {
             return Err(HookError::NotFound);
         };
         let timeout_ms = u64::try_from(timeout.as_millis())
@@ -240,8 +240,8 @@ impl AsyncMeshCaller for ComponentDirectoryCaller {
         let raw = self
             .directory
             .call_cbor_with_timeout(
-                Name::Tag(cid),
-                Name::Tag(mid),
+                &NameOrTag::Tag(cid),
+                &NameOrTag::Tag(mid),
                 params_cbor,
                 Some(timeout_ms),
             )
@@ -1186,7 +1186,7 @@ mod tests {
     use super::*;
     use mesh::component::{ComponentDirectory, ComponentHandler, MethodCall};
     use mesh::hooks::{HookRegistry, TriggerListConfig, TriggerRuleConfig, json_to_cel_cbor};
-    use frpc::spec::{ComponentSpec, MethodExecution, MethodSpec};
+    use mesh::{ComponentSpec, MethodExecution, MethodSpec};
     use serde_json::Number;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1321,7 +1321,7 @@ mod tests {
 
     static TEST_DIR_METHODS: &[MethodSpec] = &[MethodSpec {
         name: "lookup",
-        id: Some(1),
+        id: 1,
         execution: MethodExecution::Unary,
     }];
 

@@ -453,23 +453,22 @@ fn resolve_local_candidates(
                 .or_else(|| {
                     resolved.schema.as_ref().and_then(|schema| {
                         schema
-                            .components
+                            .services
                             .iter()
-                            .find(|c| c.index == Some(*tag))
-                            .map(|c| c.name.clone())
+                            .find(|s| s.id == Some(*tag))
+                            .map(|s| mesh::api_schema::to_snake_case(&s.name))
                     })
                 })
                 .or_else(|| {
                     resolved.api.as_ref().and_then(|api| {
-                        api.get("components")
+                        api.get("services")
                             .and_then(Value::as_array)
-                            .and_then(|comps| {
-                                comps.iter().find_map(|c| {
-                                    (c.get("index").and_then(Value::as_u64)
-                                        == Some(u64::from(*tag)))
-                                    .then(|| c.get("name").and_then(Value::as_str))
-                                    .flatten()
-                                    .map(str::to_owned)
+                            .and_then(|svcs| {
+                                svcs.iter().find_map(|s| {
+                                    (s.get("id").and_then(Value::as_u64) == Some(u64::from(*tag)))
+                                        .then(|| s.get("name").and_then(Value::as_str))
+                                        .flatten()
+                                        .map(mesh::api_schema::to_snake_case)
                                 })
                             })
                     })
@@ -924,6 +923,12 @@ where
             };
             mesh::wire::write_cbor_record(stream, &reply).await?;
             tokio::io::AsyncWriteExt::shutdown(stream).await?;
+            let mut eof = [0u8; 1];
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::io::AsyncReadExt::read(stream, &mut eof),
+            )
+            .await;
             Ok(true)
         }
         _ => Ok(false),
@@ -1213,7 +1218,8 @@ async fn handle_peers_record(
         "resolve" => {
             let dest = record
                 .env
-                .get(&NameOrTag::Name("dest".to_owned()))
+                .get(&NameOrTag::Tag(1))
+                .or_else(|| record.env.get(&NameOrTag::Name("dest".to_owned())))
                 .or_else(|| record.env.get(&NameOrTag::Name("name".to_owned())))
                 .or_else(|| record.env.get(&NameOrTag::Name("target".to_owned())))
                 .and_then(Value::as_str)
@@ -1221,14 +1227,14 @@ async fn handle_peers_record(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("peers.resolve requires `dest` (or positional target)")?;
-            let discover = probe_bool(record, 4, "discover")?
+            let discover = probe_bool(record, 2, "discover")?
                 .unwrap_or(node.discovery.config().auto_discover_on_miss);
             let mut resolved = node
                 .peers
                 .resolve(dest)
                 .or_else(|| node.peers.resolve_by_endpoint(dest));
             if resolved.is_none() && discover {
-                let dur = probe_u64(record, 1, "duration_ms")?
+                let dur = probe_u64(record, 3, "duration_ms")?
                     .map(u32::try_from)
                     .transpose()
                     .context("invalid duration_ms")?
@@ -1907,20 +1913,10 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
 {
     let is_probe_handler = envelope.record().is_some_and(|record| {
-        let comp_ok = matches!(
-            record.component,
-            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_COMPONENT
-        ) || matches!(
-            record.component,
-            Some(frpc::envelope::Name::Text(b"probe"))
-        );
-        let method_ok = matches!(
-            record.method,
-            Some(frpc::envelope::Name::Tag(tag)) if tag == quic_tools::PROBE_HANDLER
-        ) || matches!(
-            record.method,
-            Some(frpc::envelope::Name::Text(b"handler"))
-        );
+        let comp_ok = record.cid == Some(quic_tools::PROBE_COMPONENT as u32)
+            || (record.cid.is_none()
+                && matches!(record.component, Some("probe") | Some("Probe")));
+        let method_ok = record.method == Some(quic_tools::PROBE_HANDLER as u32);
         comp_ok && method_ok && record.to.is_none()
     });
     if !is_probe_handler {
@@ -2756,11 +2752,8 @@ where
         return Ok(());
     }
     let is_numeric_discovery_nodes = envelope.record().is_some_and(|record| {
-        record.component == Some(frpc::envelope::Name::Tag(crate::discovery::DISCOVERY_COMPONENT))
-            && record.method
-                == Some(frpc::envelope::Name::Tag(
-                    crate::discovery::DISCOVERY_NODES_METHOD,
-                ))
+        record.cid == Some(crate::discovery::DISCOVERY_COMPONENT as u32)
+            && record.method == Some(crate::discovery::DISCOVERY_NODES_METHOD as u32)
             && record.to.is_none()
     });
     if is_numeric_discovery_nodes {

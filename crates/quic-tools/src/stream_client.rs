@@ -12,7 +12,7 @@ use crate::service::{
     encode_probe_handler_request, encode_probe_handler_upload_response, extract_envelope_id,
 };
 use frpc::envelope::{
-    Name, PrefixDecode, decode_envelope_prefix, encode_error_header, encode_numeric_error,
+    PrefixDecode, decode_envelope_prefix, encode_error_header, encode_numeric_error,
 };
 
 /// Completed application probe, with independent directional response/FIN timings.
@@ -274,14 +274,10 @@ where
                 body_offset,
             } => {
                 let id = record.id.unwrap_or(0);
-                let comp_ok = matches!(
-                    record.component,
-                    Some(Name::Tag(PROBE_COMPONENT)) | Some(Name::Text(b"probe"))
-                );
-                let meth_ok = matches!(
-                    record.method,
-                    Some(Name::Tag(PROBE_HANDLER)) | Some(Name::Text(b"handler"))
-                );
+                let comp_ok = record.cid == Some(PROBE_COMPONENT as u32)
+                    || (record.cid.is_none()
+                        && matches!(record.component, Some("probe") | Some("Probe") | Some("/mesh.probe.Probe")));
+                let meth_ok = record.method == Some(PROBE_HANDLER as u32);
                 let parsed = if comp_ok && meth_ok && record.params.is_none() && record.to.is_none()
                 {
                     record.fields.and_then(decode_probe_fields)
@@ -291,8 +287,6 @@ where
                 let Some(req) = parsed.filter(|r| r.is_accepted_by_handler()) else {
                     let mut err = [0u8; 96];
                     if let Some(len) = encode_numeric_error(
-                        PROBE_COMPONENT,
-                        PROBE_HANDLER,
                         id,
                         b"invalid probe request",
                         &mut err,
@@ -325,8 +319,6 @@ where
     else {
         let mut err = [0u8; 96];
         if let Some(len) = encode_numeric_error(
-            PROBE_COMPONENT,
-            PROBE_HANDLER,
             id,
             b"invalid probe request",
             &mut err,
@@ -379,8 +371,6 @@ where
         if rejected {
             let mut err = [0u8; 96];
             if let Some(len) = encode_numeric_error(
-                PROBE_COMPONENT,
-                PROBE_HANDLER,
                 id,
                 b"invalid probe upload",
                 &mut err,

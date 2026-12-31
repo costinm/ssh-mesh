@@ -1,14 +1,13 @@
 # mesh-init environment variables
 
-Runtime variables read by the `mesh-init` supervisor, foreground execution
-mode, and service activation code.
+Canonical contract: [`../../proto/mesh-init.proto`](../../proto/mesh-init.proto) (`MeshInitConfig`, `ServiceUnitConfig`, `JobSpec`) and [`../../proto/trace.proto`](../../proto/trace.proto) (`LogConfig`). Optional supervisor configuration is read from `/home/admin/etc/mesh-init.toml` (root) or `$HOME/etc/mesh-init.toml` (non-root) with precedence **env var > `mesh-init.toml` > built-in default**.
 
 Common variables inherited from the `mesh` crate are documented in
 [`../mesh/ENV.md`](../mesh/ENV.md). That includes `MESH_HOME`,
 `MESH_HOME_BASE`, `MESH_OPT_BASE`, `MESH_APP_HOME`, `MESH_APP_OPT`,
-`MESH_RES_DIR`, `MESH_SYSTEM_UID`,
-`MESH_SSH_MESH_UID`, `RUST_LOG`, `MESH_LOG_FILE`, `MESH_LOG_DIR`,
-`LISTEN_FD`, `LISTEN_FDS`, and `LISTEN_FDNAMES`.
+`MESH_RES_DIR`, `MESH_SYSTEM_UID`, `MESH_SSH_MESH_UID`, `MESH_SHELL_UID`,
+`MESH_TRACE_LEVEL`, `MESH_LOG_DIR`, `MESH_LOG_NAME`, `MESH_LOG_FILE_MAX_BYTES`,
+`MESH_LOG_MAX_TOTAL_BYTES`, `LISTEN_FD`, `LISTEN_FDS`, and `LISTEN_FDNAMES`.
 
 ## mesh-init
 
@@ -23,9 +22,7 @@ and its primary group. Existing directory ownership/permissions are preserved;
 an operator-selected directory must already allow admin to traverse it.
 This works with mesh-init as PID 1 and without systemd.
 Explicit service `StandardOutput`/`StandardError` settings still take precedence.
-`MESH_LOG_FILE` overrides the structured log only; the console log remains in
-`MESH_LOG_DIR`. Both files use the common `mesh::logging` writer and rotate with
-`MESH_LOG_FILE_MAX_BYTES` and `MESH_LOG_MAX_TOTAL_BYTES` (per log). Ownership and
+`MESH_LOG_NAME` overrides the structured log filename inside `MESH_LOG_DIR`; the console log remains `mesh-init-console.log` in `MESH_LOG_DIR`. Both files use the common `mesh::logging` writer and rotate with `MESH_LOG_FILE_MAX_BYTES` and `MESH_LOG_MAX_TOTAL_BYTES` (per log). Ownership and
 mode are retained on replacement files. A bounded pipe collects inherited
 output, so long-running children do not keep writing to a renamed old file.
 `MESH_SERVICE_NAME` also controls the structured filename through the common
@@ -39,10 +36,13 @@ stderr and does not prevent the supervisor from starting.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MESH_INIT_PRIVILEGED_UIDS` | `0,150` | Comma-separated UIDs allowed to operate on services for other UIDs/GIDs. If set to a non-empty parsed list, it fully replaces the default (root, ssh-mesh). |
-| `MESH_INIT_MAX_ACTIVATION_CHILDREN` | `64` | Maximum concurrent inetd-style activation children. Invalid, zero, or unset values use `64`. |
-| `MESH_INIT_REAP_ALL` | `false` unless running as PID 1 | When `1` or `true`, the child reaper uses `waitpid(-1)` even when not PID 1. |
-| `MESH_INIT_MAX_CONTROL_CONNECTIONS` | `32` | Maximum concurrent control-socket connections. Excess connections wait for a slot to free up. Invalid, zero, or unset values use `32`. |
+| `MESH_INIT_PRIVILEGED_UIDS` | `0,2900,150` | Comma-separated UIDs allowed to operate on services for other UIDs/GIDs (overrides `[identities].privileged_uids`). |
+| `MESH_INIT_MAX_ACTIVATION_CHILDREN` | `64` | Maximum concurrent `Accept=true` or template children (overrides `[limits].max_activation_children`). |
+| `MESH_INIT_REAP_ALL` | `false` unless PID 1 | When `1` or `true`, reap orphan descendants via `waitpid(-1)` when not PID 1 (overrides `[runtime].reap_all`). |
+| `MESH_INIT_MAX_CONTROL_CONNECTIONS` | `64` | Maximum concurrent control-socket connections (overrides `[limits].max_control_connections`). |
+| `MESH_INIT_RTNETLINK` | `true` | Set `0`/`off`/`false` to disable the built-in `NETLINK_ROUTE` (`net.event`) listener (overrides `[runtime].rtnetlink`). |
+| `MESH_INIT_UEVENT_GROUP` | `1` | Linux `NETLINK_KOBJECT_UEVENT` multicast group bitmask (`0` disables; overrides `[runtime].uevent_group`). |
+| `MESH_INIT_SEED` | `true` | Set `0`/`off` to disable first-boot default seeding when live fallback is unused (overrides `[runtime].seed`). |
 
 ## Direct VM boot (Linux prototype)
 

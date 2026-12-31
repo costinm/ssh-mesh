@@ -2,7 +2,7 @@ pub mod activity;
 /// Generated API data types from the normative mesh API.md catalog.
 #[doc(hidden)]
 pub mod api;
-pub use fval_schema::api_schema;
+pub mod api_schema;
 pub mod auth;
 pub mod catalog;
 pub mod cbor;
@@ -17,6 +17,7 @@ pub mod framed_stream;
 pub mod generated_api_ids;
 /// Well-known numeric IDs for `mesh-init` IPC components and methods.
 pub mod mesh_init_ids;
+pub mod hook;
 pub mod hooks;
 pub mod jobs;
 #[cfg(feature = "jsonl")]
@@ -37,6 +38,7 @@ pub mod route;
 pub mod rpc;
 pub mod seqpacket;
 pub mod server;
+pub mod spec;
 pub mod tagged;
 pub mod tun;
 pub mod wire;
@@ -50,7 +52,7 @@ pub use framed_stream::{
     FramedStream, OwnedEnvelope, read_envelope_prefix, rewind_envelope, write_envelope,
 };
 pub use frpc;
-pub use frpc::{ComponentSpec, MethodExecution, MethodSpec};
+pub use spec::{ComponentSpec, MethodExecution, MethodSpec};
 pub use quic_mux;
 
 #[cfg(feature = "jsonl")]

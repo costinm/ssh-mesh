@@ -1,0 +1,28 @@
+// Canonical contract for standalone ACME HTTP-01 certificate client configuration.
+syntax = "proto3";
+
+package mesh.acme;
+
+import "mesh/api/annotations.proto";
+
+// Standalone ACME HTTP-01 certificate client configuration (`<acme_home>/etc/mesh-acme.toml`).
+message MeshAcmeConfig {
+  // Optional ACME account contact email address.
+  // Default: "" (register account without contact email).
+  // Example: "ops@example.com".
+  string email = 1;
+
+  // ACME directory URL used for account registration and certificate orders.
+  // Default: "https://acme-v02.api.letsencrypt.org/directory".
+  // Example: "https://acme-staging-v02.api.letsencrypt.org/directory".
+  string directory = 2;
+
+  // DNS domain names to issue and renew via HTTP-01 challenges.
+  // Default: empty list (no certificates managed).
+  // Example: ["gw.example.com", "mesh.example.com"].
+  repeated string domains = 3;
+
+  // Renewal lead time in days before certificate expiration.
+  // Default: 30 (0 uses default).
+  uint32 renew_days = 4 [(mesh.api.unit) = "d"];
+}

@@ -97,8 +97,8 @@ impl Action {
     }
 }
 
-/// Configurable thresholds and pacing; sourced from `[Pressure]` in
-/// default.toml with the `MESH_INIT_PSI_*` environment variables as overrides.
+/// Configurable thresholds and pacing; sourced from `[pressure]` in
+/// `mesh-init.toml` with the `MESH_INIT_PSI_*` environment variables as overrides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PressurePolicy {
     /// Enter Low when memory some avg10 crosses this.
@@ -142,6 +142,41 @@ impl Default for PressurePolicy {
 }
 
 impl PressurePolicy {
+    /// Apply optional fields from `mesh-init.toml` `[pressure]` over built-in defaults.
+    pub fn with_config(mut self, cfg: &crate::supervisor_config::PressurePolicyConfig) -> Self {
+        if let Some(v) = cfg.entry_low {
+            self.entry_low = v;
+        }
+        if let Some(v) = cfg.entry_medium {
+            self.entry_medium = v;
+        }
+        if let Some(v) = cfg.entry_high {
+            self.entry_high = v;
+        }
+        if let Some(v) = cfg.entry_critical {
+            self.entry_critical = v;
+        }
+        if let Some(v) = cfg.exit_avg60 {
+            self.exit_avg60 = v;
+        }
+        if let Some(v) = cfg.hold_secs {
+            self.hold_secs = v;
+        }
+        if let Some(v) = cfg.cooldown_secs {
+            self.cooldown_secs = v;
+        }
+        if let Some(v) = cfg.reserve_ratio {
+            self.reserve_ratio = v;
+        }
+        if let Some(v) = cfg.busy_stop_priority {
+            self.busy_stop_priority = v;
+        }
+        if let Some(v) = cfg.cpu_freeze_avg10 {
+            self.cpu_freeze_avg10 = v;
+        }
+        self
+    }
+
     /// Apply the MESH_INIT_PSI_* environment overrides.
     pub fn from_env(mut self) -> Self {
         for (var, slot) in [

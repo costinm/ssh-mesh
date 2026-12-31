@@ -15,7 +15,7 @@ use mesh::{
     ComponentDirectory, FramedStream, MeshStream, OwnedEnvelope, StaticComponent,
     read_envelope_prefix,
 };
-use frpc::envelope::{Name, PrefixDecode, decode_envelope_prefix};
+use frpc::envelope::{PrefixDecode, decode_envelope_prefix};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -63,11 +63,9 @@ impl DemoComponent for DemoService {
             out_body.push(byte.to_ascii_uppercase());
         }
 
-        // Write correlated response envelope `{1: 15, 2: 2, 3: id, 6: {}}` followed by raw body.
+        // Write correlated response envelope `{3: id, 6: {}}` followed by raw body.
         let mut resp_hdr = [0u8; 64];
         let hdr_len = frpc::envelope::encode_numeric_response(
-            15,
-            2,
             envelope.id.unwrap_or(0),
             &[fval::wire::op::TAGGED, fval::wire::op::BREAK],
             &mut resp_hdr,
@@ -149,8 +147,8 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
     };
     let resp_cbor = dir
         .call_cbor(
-            Name::Text(b"demo"),
-            Name::Text(b"greet"),
+            &NameOrTag::Name("demo".to_owned()),
+            &NameOrTag::Name("greet".to_owned()),
             &string_key_cbor[..sk_len],
         )
         .await
@@ -165,7 +163,7 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
     })
     .encode_cbor();
     let resp_cbor_2 = dir
-        .call_cbor(Name::Tag(15), Name::Tag(1), &tag_key_cbor)
+        .call_cbor(&NameOrTag::Tag(15), &NameOrTag::Tag(1), &tag_key_cbor)
         .await
         .unwrap();
     let decoded_2 = DemoGreetResponse::decode_cbor(&resp_cbor_2).unwrap();
@@ -231,7 +229,7 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
         }
     });
 
-    // Stream A: `demo.upper_stream` (component 15, method 2) with prefix `">> "` + body `"quic-mux!"`
+    // Stream A: `demo.upper_stream` (cid 15, method 2) with prefix `">> "` + body `"quic-mux!"`
     let mut stream_a = client_mux.open_bidi().await.unwrap();
     let stream_req_fields = (DemoUpperStreamRequest {
         prefix: Some(">> ".to_owned()),
@@ -241,14 +239,14 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
     let sh_len = {
         let mut e = Encoder::from_slice(&mut stream_hdr);
         e.begin_tagged().unwrap();
-        e.u64(1).unwrap();
-        e.u64(15).unwrap();
         e.u64(2).unwrap();
         e.u64(2).unwrap();
         e.u64(3).unwrap();
         e.u64(101).unwrap();
         e.u64(5).unwrap();
         e.encoded_value(&stream_req_fields).unwrap();
+        e.u64(13).unwrap();
+        e.u64(15).unwrap();
         e.end().unwrap();
         e.len()
     };
@@ -262,7 +260,7 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
     framed_a.read_to_end(&mut out_body).await.unwrap();
     assert_eq!(out_body, b">> QUIC-MUX!");
 
-    // Stream B: unary `demo.greet` over a `TokioMux` stream using string identifiers!
+    // Stream B: unary `demo.greet` over a `TokioMux` stream using string component + numeric method ID!
     let mut stream_b = client_mux.open_bidi().await.unwrap();
     let unary_fields = (DemoGreetRequest {
         name: "Mux".to_owned(),
@@ -276,7 +274,7 @@ async fn generated_components_activate_on_demand_and_support_json_dual_cbor_and_
         e.u64(1).unwrap();
         e.bytes(b"demo").unwrap();
         e.u64(2).unwrap();
-        e.bytes(b"greet").unwrap();
+        e.u64(1).unwrap();
         e.u64(3).unwrap();
         e.u64(102).unwrap();
         e.u64(5).unwrap();

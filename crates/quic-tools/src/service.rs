@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 use fval::wire::{Decoder, Encoder, Token};
-use frpc::envelope::{Name, PrefixDecode, Record, decode_envelope_prefix};
+use frpc::envelope::{PrefixDecode, Record, decode_envelope_prefix};
 
 use crate::probe::{
     MAX_BYTES as PROBE_MAX_BYTES, ProbePayload, ProbeRequest as ProbeWorkloadRequest,
@@ -333,8 +333,6 @@ fn encode_probe_request(
 ) -> Option<usize> {
     let mut e = Encoder::from_slice(output);
     e.begin_tagged().ok()?;
-    e.u64(1).ok()?;
-    e.u64(PROBE_COMPONENT).ok()?;
     e.u64(2).ok()?;
     e.u64(method).ok()?;
     e.u64(3).ok()?;
@@ -395,6 +393,8 @@ fn encode_probe_request(
         e.bytes(via.as_str().as_bytes()).ok()?;
     }
     e.end().ok()?;
+    e.u64(13).ok()?;
+    e.u64(PROBE_COMPONENT).ok()?;
     e.end().ok()?;
     Some(e.len())
 }
@@ -410,17 +410,14 @@ pub fn decode_probe_handler_record(record: Record<'_>) -> Option<(u64, ProbeServ
 }
 
 fn decode_probe_record(record: Record<'_>, method: u64) -> Option<(u64, ProbeServiceRequest)> {
-    if record.component != Some(Name::Tag(PROBE_COMPONENT))
-        || record.method != Some(Name::Tag(method))
-        || record.params.is_some()
-    {
+    let comp_ok = record.cid == Some(PROBE_COMPONENT as u32)
+        || (record.cid.is_none()
+            && matches!(record.component, Some("probe") | Some("Probe") | Some("/mesh.probe.Probe")));
+    if !comp_ok || record.method != Some(method as u32) || record.params.is_some() {
         return None;
     }
     if let Some(destination) = record.to {
-        match destination {
-            Name::Text(value) => ProbeDestination::parse(core::str::from_utf8(value).ok()?)?,
-            Name::Tag(_) | Name::Bytes(_) => return None,
-        };
+        ProbeDestination::parse(destination)?;
     }
     let request = decode_probe_fields(record.fields?)?;
     Some((record.id?, request))
@@ -523,25 +520,8 @@ pub fn extract_envelope_id(packet: &[u8]) -> Option<u64> {
     }
 }
 
-fn encode_numeric_response(
-    component: u64,
-    method: u64,
-    id: u64,
-    result: &[u8],
-    out: &mut [u8],
-) -> Option<usize> {
-    let mut encoder = Encoder::from_slice(out);
-    encoder.begin_tagged().ok()?;
-    encoder.u64(1).ok()?;
-    encoder.u64(component).ok()?;
-    encoder.u64(2).ok()?;
-    encoder.u64(method).ok()?;
-    encoder.u64(3).ok()?;
-    encoder.u64(id).ok()?;
-    encoder.u64(6).ok()?;
-    encoder.encoded_value(result).ok()?;
-    encoder.end().ok()?;
-    Some(encoder.len())
+fn encode_numeric_response(id: u64, result: &[u8], out: &mut [u8]) -> Option<usize> {
+    frpc::envelope::encode_numeric_response(id, result, out)
 }
 
 /// Encode only the inner `result` CBOR map (`{1: status, 2: peer, 3: requested_bytes,
@@ -597,13 +577,7 @@ pub fn encode_probe_result_response(
     let mut value = [0u8; 384];
     let value_len =
         encode_probe_result_value(request, success, received_bytes, elapsed_us, &mut value)?;
-    encode_numeric_response(
-        PROBE_COMPONENT,
-        PROBE_START,
-        id,
-        &value[..value_len],
-        output,
-    )
+    encode_numeric_response(id, &value[..value_len], output)
 }
 
 /// Encode the response header of `probe.handler`: the length of the payload that
@@ -623,13 +597,7 @@ pub fn encode_probe_handler_response(
     e.u64(packet_size as u64).ok()?;
     e.end().ok()?;
     let value_len = e.len();
-    encode_numeric_response(
-        PROBE_COMPONENT,
-        PROBE_HANDLER,
-        id,
-        &value[..value_len],
-        output,
-    )
+    encode_numeric_response(id, &value[..value_len], output)
 }
 
 /// Encode the response header of `probe.handler` when an upload was also verified.
@@ -654,13 +622,7 @@ pub fn encode_probe_handler_upload_response(
     e.u64(upload_bytes).ok()?;
     e.end().ok()?;
     let value_len = e.len();
-    encode_numeric_response(
-        PROBE_COMPONENT,
-        PROBE_HANDLER,
-        id,
-        &value[..value_len],
-        output,
-    )
+    encode_numeric_response(id, &value[..value_len], output)
 }
 
 /// Why a probe response was not a valid probe.
@@ -728,15 +690,7 @@ impl ProbeResponseReader {
                     if record.error.is_some() {
                         return Err(ProbeClientError::Rejected);
                     }
-                    let comp_ok = matches!(
-                        record.component,
-                        Some(Name::Tag(PROBE_COMPONENT)) | Some(Name::Text(b"probe"))
-                    );
-                    let meth_ok = matches!(
-                        record.method,
-                        Some(Name::Tag(PROBE_HANDLER)) | Some(Name::Text(b"handler"))
-                    );
-                    if !comp_ok || !meth_ok {
+                    if record.method.is_some() || record.event.is_some() {
                         return Err(ProbeClientError::Header);
                     }
                     let mut d = Decoder::new(record.result.ok_or(ProbeClientError::Header)?);

@@ -114,10 +114,14 @@ pub fn is_admin_or_root(uid: u32) -> bool {
 pub struct AuthConfig {
     /// Authorized peer entries.
     #[serde(default, rename = "peer")]
-    pub peers: Vec<PeerConfig>,
+    pub peers: Vec<AuthPeer>,
     /// Explicit identity impersonation rules.
     #[serde(default, rename = "impersonation")]
     pub impersonation: Vec<ImpersonationRule>,
+    /// Require trusted delegate UIDs to send a delegation identity envelope
+    /// before RPCs (`MESH_ENFORCE_DELEGATION` env overrides this setting).
+    #[serde(default)]
+    pub enforce_delegation: bool,
 }
 
 /// A single `[[peer]]` entry in the auth config.
@@ -126,17 +130,21 @@ pub struct AuthConfig {
 /// If `delegate` is set, this peer is trusted to assert identities
 /// on behalf of others, constrained by the delegate pattern.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct PeerConfig {
+pub struct AuthPeer {
     /// Local Unix UID. Verified via `SO_PEERCRED` on UDS connections.
     pub uid: Option<u32>,
     /// Workload identity as a FQDN (e.g., `worker-1.mesh.local`).
     pub id: Option<String>,
-    /// Email identity, typically from JWT/OAuth.
+    /// Email identity, typically from JWT/OAuth (experimental).
     pub email: Option<String>,
     /// Delegation pattern. If set, this peer can assert identities
     /// matching the pattern. Examples: `*`, `*.mesh.local`.
     pub delegate: Option<String>,
 }
+
+/// Compatibility alias for [`AuthPeer`].
+#[deprecated(note = "renamed to AuthPeer to avoid colliding with ssh_mesh::peers::PeerConfig")]
+pub type PeerConfig = AuthPeer;
 
 /// A single identity impersonation rule.
 ///
@@ -522,27 +530,27 @@ mod tests {
     fn sample_config() -> AuthConfig {
         AuthConfig {
             peers: vec![
-                PeerConfig {
+                AuthPeer {
                     uid: Some(1000),
                     ..Default::default()
                 },
-                PeerConfig {
+                AuthPeer {
                     uid: Some(1001),
                     id: Some("sshd.mesh.local".to_string()),
                     delegate: Some("*.mesh.local".to_string()),
                     ..Default::default()
                 },
-                PeerConfig {
+                AuthPeer {
                     uid: Some(1002),
                     id: Some("gateway.mesh.local".to_string()),
                     delegate: Some("*".to_string()),
                     ..Default::default()
                 },
-                PeerConfig {
+                AuthPeer {
                     id: Some("worker-1.mesh.local".to_string()),
                     ..Default::default()
                 },
-                PeerConfig {
+                AuthPeer {
                     email: Some("bob@example.com".to_string()),
                     ..Default::default()
                 },
@@ -557,6 +565,7 @@ mod tests {
                     to: "*.mesh.local".to_string(),
                 },
             ],
+            enforce_delegation: false,
         }
     }
 
@@ -668,7 +677,7 @@ mod tests {
     fn test_auth_peer_no_identity_rules_accepts_all() {
         // Config with only UID entries — no id/email rules
         let config = AuthConfig {
-            peers: vec![PeerConfig {
+            peers: vec![AuthPeer {
                 uid: Some(1000),
                 ..Default::default()
             }],
@@ -987,11 +996,11 @@ to = "*"
         let mesh_uid = ssh_mesh_uid().unwrap_or(DEFAULT_SSH_MESH_UID);
         let config = AuthConfig {
             peers: vec![
-                PeerConfig {
+                AuthPeer {
                     uid: Some(1000),
                     ..Default::default()
                 },
-                PeerConfig {
+                AuthPeer {
                     uid: Some(3001),
                     delegate: Some("*.example.com".to_string()),
                     ..Default::default()
@@ -1079,7 +1088,7 @@ to = "*"
 
         // Built-in ssh-mesh respects identity allowlist when id/email rules are present
         let restricted = AuthConfig {
-            peers: vec![PeerConfig {
+            peers: vec![AuthPeer {
                 email: Some("alice@example.com".to_string()),
                 ..Default::default()
             }],

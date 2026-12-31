@@ -224,8 +224,8 @@ impl DecodedFrame {
         let result_range = record.result.map(|b| sub_range(slice, b)).unwrap_or((0, 0));
         let error_range = record.error.map(|b| sub_range(slice, b));
         Ok(Self {
-            component: record.component.and_then(|n| n.as_tag()),
-            method: record.method.and_then(|n| n.as_tag()),
+            component: record.cid.map(u64::from),
+            method: record.method.map(u64::from),
             id: record.id.unwrap_or(0),
             fields_range,
             result_range,
@@ -252,7 +252,7 @@ impl DecodedFrame {
         Ok(self.raw)
     }
 
-    pub fn ensure_ok(&self, expected_method: u64) -> Result<&[u8]> {
+    pub fn ensure_ok(&self, _expected_method: u64) -> Result<&[u8]> {
         if let Some((s, e)) = self.error_range {
             let err = &self.raw.as_slice()[s..e];
             let mut dec = Decoder::new(err);
@@ -263,8 +263,8 @@ impl DecodedFrame {
             bail!("remote fval error: {msg}");
         }
         ensure!(
-            self.component == Some(CFS_COMPONENT) && self.method == Some(expected_method),
-            "unexpected response ({:?}/{:?})",
+            self.result_range.0 < self.result_range.1,
+            "missing result in response envelope ({:?}/{:?})",
             self.component,
             self.method
         );
@@ -299,14 +299,14 @@ pub fn encode_request_pooled(
             if let Ok(sink) = PacketSink::new(&mut pkt) {
                 let mut enc = Encoder::new(sink);
                 let ok = enc.begin_tagged().is_ok()
-                    && enc.u64(1).is_ok()
-                    && enc.u64(CFS_COMPONENT).is_ok()
                     && enc.u64(2).is_ok()
                     && enc.u64(method).is_ok()
                     && enc.u64(3).is_ok()
                     && enc.u64(id).is_ok()
                     && enc.u64(5).is_ok()
                     && enc.encoded_value(fields).is_ok()
+                    && enc.u64(13).is_ok()
+                    && enc.u64(CFS_COMPONENT).is_ok()
                     && enc.end().is_ok();
                 if ok {
                     if let Ok(env_len) = enc.into_inner().finish() {
@@ -324,14 +324,14 @@ pub fn encode_request_pooled(
     let mut env_buf = Vec::with_capacity(64 + fields.len());
     let mut enc = Encoder::new(&mut env_buf);
     enc.begin_tagged()?;
-    enc.u64(1)?;
-    enc.u64(CFS_COMPONENT)?;
     enc.u64(2)?;
     enc.u64(method)?;
     enc.u64(3)?;
     enc.u64(id)?;
     enc.u64(5)?;
     enc.encoded_value(fields)?;
+    enc.u64(13)?;
+    enc.u64(CFS_COMPONENT)?;
     enc.end()?;
     ensure!(env_buf.len() <= MAX_ENVELOPE_BYTES, "request envelope exceeds limit");
     wrap_owned_frame(&env_buf, &[])
@@ -340,16 +340,14 @@ pub fn encode_request_pooled(
 /// Encode a response frame with an optional body directly into a `LazyPool` slot.
 pub fn encode_response_pooled(
     pool: &MeshPool,
-    method: u64,
+    _method: u64,
     id: u64,
     result: &[u8],
     body: &[u8],
 ) -> Result<FrameBuf> {
     if body.is_empty() && result.len() + 48 <= CTRL_MAX_PAYLOAD {
         if let Some(mut pkt) = pool.alloc_ctrl() {
-            if let Ok(env_len) =
-                encode_numeric_response_into(&mut pkt, CFS_COMPONENT, method, id, result)
-            {
+            if let Ok(env_len) = encode_numeric_response_into(&mut pkt, id, result) {
                 let len_le = (env_len as u32).to_le_bytes();
                 if pkt.prepend(&len_le).is_ok() {
                     return Ok(FrameBuf::Pooled(pkt));
@@ -359,11 +357,11 @@ pub fn encode_response_pooled(
     }
     let mut env_buf = [0u8; 256];
     let env_len = if result.len() < 180 {
-        encode_numeric_response(CFS_COMPONENT, method, id, result, &mut env_buf)
+        encode_numeric_response(id, result, &mut env_buf)
             .context("encoding fval response envelope")?
     } else {
         let mut heap_env = vec![0u8; MAX_ENVELOPE_BYTES];
-        let n = encode_numeric_response(CFS_COMPONENT, method, id, result, &mut heap_env)
+        let n = encode_numeric_response(id, result, &mut heap_env)
             .context("encoding fval response envelope")?;
         return wrap_owned_frame(&heap_env[..n], body);
     };
@@ -386,7 +384,7 @@ pub fn encode_response_pooled(
 /// `frpc` envelope and 4-byte LE frame length in-place (zero heap allocation, zero copies).
 pub fn encode_response_with_body_pooled<F>(
     pool: &MeshPool,
-    method: u64,
+    _method: u64,
     id: u64,
     result: &[u8],
     max_body: usize,
@@ -396,7 +394,7 @@ where
     F: FnOnce(&mut [u8]) -> Result<usize>,
 {
     let mut env_buf = [0u8; 128];
-    let env_len = encode_numeric_response(CFS_COMPONENT, method, id, result, &mut env_buf)
+    let env_len = encode_numeric_response(id, result, &mut env_buf)
         .context("encoding fval response envelope")?;
     ensure!(
         env_len + max_body <= MAX_FRAME,
@@ -432,7 +430,7 @@ where
 
 pub fn encode_error_pooled(
     pool: &MeshPool,
-    method: u64,
+    _method: u64,
     id: u64,
     msg: &str,
 ) -> Result<FrameBuf> {
@@ -447,7 +445,7 @@ pub fn encode_error_pooled(
         msg
     };
     let mut env_buf = [0u8; 1280];
-    let n = encode_numeric_error(CFS_COMPONENT, method, id, truncated.as_bytes(), &mut env_buf)
+    let n = encode_numeric_error(id, truncated.as_bytes(), &mut env_buf)
         .context("encoding fval error envelope")?;
     if n <= CTRL_MAX_PAYLOAD {
         if let Some(mut pkt) = pool.alloc_ctrl() {

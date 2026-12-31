@@ -1,0 +1,84 @@
+// Canonical contract for local IPC peer authorization, identity delegation,
+// impersonation rules, and well-known host role UIDs.
+syntax = "proto3";
+
+package mesh.auth;
+
+// Authorized peer rule used to allow direct local UDS callers or delegated remote identities.
+// At least one of `uid`, `id`, or `email` must be set.
+// TOML: `[[peer]]` in `auth.toml`, or `[[Peer]]` inside a service unit file.
+message AuthPeer {
+  // Local Unix user ID verified from kernel socket credentials (`SO_PEERCRED`).
+  // Default: unset (does not match by Unix UID).
+  // Example: 2900.
+  optional uint32 uid = 1;
+
+  // Workload or principal identity, typically a host or service FQDN.
+  // Default: unset (does not match by workload ID).
+  // Example: "worker-1.mesh.local".
+  optional string id = 2;
+
+  // Email principal identity, typically asserted from JWT or OAuth authentication.
+  // Default: unset (does not match by email).
+  // Example: "owner@example.org".
+  // Stability: experimental.
+  optional string email = 3;
+
+  // Delegation pattern permitting this peer to assert identities on behalf of other callers.
+  // Supports "*" (any identity) or suffix patterns such as "*.example.com".
+  // Default: unset (peer cannot delegate or assert other identities).
+  // Example: "*.mesh.local".
+  optional string delegate = 4;
+}
+
+// Identity impersonation rule allowing one authenticated principal to act as another.
+// TOML: `[[impersonation]]` in `auth.toml`, or `[[MeshImpersonation]]` in a service unit file.
+message ImpersonationRule {
+  // Authenticated source principal (exact value or wildcard pattern).
+  // Default: "" (invalid; must be non-empty).
+  // Example: "root@example.m".
+  string from = 1;
+
+  // Target login or service identity that `from` is permitted to assume.
+  // Default: "" (invalid; must be non-empty).
+  // Example: "root@*.example.m".
+  string to = 2;
+}
+
+// Local IPC and broker authorization policy (standalone `auth.toml` or embedded).
+message AuthConfig {
+  // Authorized peer entries evaluated on incoming connections.
+  // Default: empty list (only built-in root, admin, self, and broker UIDs are allowed).
+  // TOML: `[[peer]]` (standalone) or `[[Peer]]` (service unit).
+  repeated AuthPeer peer = 1;
+
+  // Explicit identity impersonation rules.
+  // Default: empty list (no impersonation permitted).
+  // TOML: `[[impersonation]]` (standalone) or `[[MeshImpersonation]]` (service unit).
+  repeated ImpersonationRule impersonation = 2;
+
+  // Require trusted delegate UIDs to send a delegation identity envelope before RPCs.
+  // Default: false.
+  // Env: MESH_ENFORCE_DELEGATION.
+  bool enforce_delegation = 3;
+}
+
+// Well-known local Unix role UIDs recognized by host authorization policy.
+// Omitting a field uses the built-in default UID; setting env to "none"/"off" disables that role.
+// Stability: internal.
+message PrivilegedUids {
+  // Desktop and application launcher (`system`) account UID.
+  // Default: 1000.
+  // Env: MESH_SYSTEM_UID.
+  optional uint32 system_uid = 1;
+
+  // Authenticated session broker (`ssh-mesh`) account UID.
+  // Default: 150.
+  // Env: MESH_SSH_MESH_UID.
+  optional uint32 ssh_mesh_uid = 2;
+
+  // Application compartment launcher (`shell`) account UID.
+  // Default: 2000.
+  // Env: MESH_SHELL_UID.
+  optional uint32 shell_uid = 3;
+}

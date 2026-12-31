@@ -32,9 +32,10 @@ pub fn acme_paths(
     acme_home: Option<&Path>,
     cert_dir: Option<&Path>,
 ) -> (PathBuf, PathBuf, PathBuf) {
-    let home = acme_home
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("MESH_ACME_HOME").map(PathBuf::from))
+    let home = std::env::var_os("MESH_ACME_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| acme_home.map(Path::to_path_buf))
         .unwrap_or_else(|| {
             if std::fs::read_dir(DEFAULT_ACME_HOME).is_ok() {
                 PathBuf::from(DEFAULT_ACME_HOME)

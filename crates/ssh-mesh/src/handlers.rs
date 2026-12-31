@@ -906,10 +906,7 @@ fn proxy_client() -> &'static ProxyClient {
     })
 }
 
-// Deprecated: replaced by router::Router / http_ingress; kept until the new path is validated.
-/// Fallback reverse proxy handler.
-///
-/// Forwards unmatched requests to `target_http_address` if configured.
+/// Fallback admin asset / redirect handler for unmatched HTTP requests.
 pub async fn handle_proxy_request(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -920,17 +917,10 @@ pub async fn handle_proxy_request(
         return response;
     }
 
-    let target_addr = match &state.target_http_address {
-        Some(addr) => addr,
-        None => {
-            if let Some(location) = prefixed_admin_location(req.uri().path()) {
-                return Redirect::temporary(&location).into_response();
-            }
-            return (StatusCode::NOT_FOUND, "Not Found").into_response();
-        }
-    };
-
-    reverse_proxy_request(target_addr, req, ProxyOptions::default()).await
+    if let Some(location) = prefixed_admin_location(req.uri().path()) {
+        return Redirect::temporary(&location).into_response();
+    }
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
 #[derive(Default)]

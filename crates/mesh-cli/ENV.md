@@ -1,12 +1,15 @@
 # mesh CLI environment
 
+Canonical contract: [`../../proto/mesh.proto`](../../proto/mesh.proto) (`MeshRuntimeConfig`, `SchemaCacheConfig`).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MESH_DEST_FORMAT` | `auto` | Encoding override. `auto` uses FVal4 for a `.fval` seqpacket endpoint and JSON-RPC for other current RPC endpoints. Catalog presence does not select the transport or encoding. `fval`/`cbor` requires numeric tags; `mux` is a transport selector and is rejected here. |
-| `MESH_SCHEMA_DIR` | `$HOME/var/schemas:/var/schemas` | Colon-separated schema cache root override. For logical service `S`, `mesh` resolves `<root>/S/<highest_version>/` (`api.cbor` preferred over `api.json`/`tools.json`). |
-| `MESH_SERVICE_DIR` | unset | Common mesh service TOML file, or directory containing `<service>.toml`. A bare service name resolves its `[Mesh].Address` or standard mesh socket from this definition. |
-| `MESH_SSH_COMMAND` | `/usr/bin/ssh` | Real OpenSSH binary used for an unresolved bare host. This avoids recursion when `mesh` is symlinked as `ssh`. |
+| `MESH_DEST_FORMAT` | `auto` | Encoding override (`auto`, `fval`/`cbor`, `json-rpc`, `text`). |
+| `MESH_SCHEMA_DIR` | `$HOME/opt/*/share/mesh/schemas`, `/opt/*/share/mesh/schemas`, `$HOME/var/schemas`, `/var/schemas` | Colon-separated schema cache root override. |
+| `MESH_SERVICE_DIR` | unset | Common mesh service TOML file, or directory containing `<service>.toml`. |
+| `MESH_SSH_COMMAND` | `/usr/bin/ssh` | Real OpenSSH binary used for an unresolved bare host. |
+| `MESH_GATEWAY_SOCKET` | resolved `ssh-mesh` socket | Local `ssh-mesh` gateway Unix socket for egress forwarding (legacy alias: `SSH_MESH_SOCKET`). |
+| `MESH_API_KEY` | unset | HTTP `x-api-key` credential (`ID:SECRET`; legacy alias: `DMESH_HTTP_API_KEY`). |
 
 `--rpc-format auto|fval|cbor|json-rpc|jsonl|text` overrides `MESH_DEST_FORMAT` for one call.
 

@@ -10,14 +10,12 @@ use russh::{ChannelId, MethodKind, server};
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::io::AsRawFd;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use hyper::body::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{ConnectedClientInfo, MeshNode, SshRouteConfig};
@@ -3662,7 +3660,7 @@ impl server::Handler for SshHandler {
 
             if subsystem_name == "sftp" {
                 #[cfg(feature = "sftp")]
-                if self.server.cfg.sftp_server_path.is_none() {
+                {
                     info!("Starting built-in SFTP server for channel");
                     // Create input channel (SSH -> SFTP)
                     let (tx_in, rx_in) = mpsc::unbounded_channel::<Bytes>();
@@ -3700,114 +3698,12 @@ impl server::Handler for SshHandler {
                         russh_sftp::server::run(stream, handler).await;
                     });
                     let _ = session_handle.channel_success(channel_id).await;
-                    return Ok(());
+                    Ok(())
                 }
-
+                #[cfg(not(feature = "sftp"))]
                 {
-                    let default_path = "/usr/lib/openssh/sftp-server";
-                    let sftp_server_path = self
-                        .server
-                        .cfg
-                        .sftp_server_path
-                        .as_deref()
-                        .unwrap_or(default_path);
-
-                    if !std::path::Path::new(sftp_server_path).exists() {
-                        error!("SFTP server binary not found at {}", sftp_server_path);
-                        let _ = session_handle.channel_failure(channel_id).await;
-                        return Ok(());
-                    }
-
-                    info!(
-                        "Spawning SFTP server: {} in {:?}",
-                        sftp_server_path,
-                        self.server.base_dir()
-                    );
-                    let mut cmd = Command::new(sftp_server_path);
-                    cmd.current_dir(self.server.base_dir())
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-
-                    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!(e))?;
-                    let stdin = child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| anyhow::anyhow!("SFTP child stdin was not piped"))?;
-                    let stdout = child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| anyhow::anyhow!("SFTP child stdout was not piped"))?;
-                    let stderr = child
-                        .stderr
-                        .take()
-                        .ok_or_else(|| anyhow::anyhow!("SFTP child stderr was not piped"))?;
-
-                    // Forward SFTP stdout -> SSH data
-                    let session_handle_clone = session_handle.clone();
-                    tokio::spawn(async move {
-                        crate::utils::pipe_read_to_ssh(
-                            stdout,
-                            session_handle_clone,
-                            channel_id,
-                            "SFTP stdout to SSH",
-                        )
-                        .await;
-                    });
-
-                    // Forward SFTP stderr -> SSH extended data
-                    let session_handle_clone2 = session_handle.clone();
-                    tokio::spawn(async move {
-                        crate::utils::pipe_read_to_ssh_extended(
-                            stderr,
-                            session_handle_clone2,
-                            channel_id,
-                            1,
-                            "SFTP stderr to SSH",
-                        )
-                        .await;
-                    });
-
-                    // Forward SSH data -> SFTP stdin
-                    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-                    {
-                        let mut writers = tcp_writers.lock().await;
-                        writers.insert(channel_id, tx);
-                    }
-
-                    let tcp_writers_clone = tcp_writers.clone();
-                    tokio::spawn(async move {
-                        crate::utils::pipe_rx_to_write(rx, stdin, "SSH to SFTP stdin").await;
-                        let mut writers = tcp_writers_clone.lock().await;
-                        writers.remove(&channel_id);
-                    });
-
-                    // Monitor child process exit
-                    let session_handle_clone3 = session_handle.clone();
-                    let tcp_writers_clone2 = tcp_writers.clone();
-                    tokio::spawn(async move {
-                        debug!("SFTP process monitor task started");
-                        match child.wait().await {
-                            Ok(status) => {
-                                debug!("SFTP server exited with status: {}", status);
-                                let exit_code = status.code().unwrap_or(0) as u32;
-                                let _ = session_handle_clone3
-                                    .exit_status_request(channel_id, exit_code)
-                                    .await;
-                            }
-                            Err(e) => {
-                                error!("Error waiting for SFTP server: {}", e);
-                            }
-                        }
-                        let _ = session_handle_clone3.close(channel_id).await;
-
-                        // Ensure cleanup
-                        let mut writers = tcp_writers_clone2.lock().await;
-                        writers.remove(&channel_id);
-                        debug!("SFTP process monitor task ended");
-                    });
-                    info!("SFTP subsystem request accepted and handlers spawned");
-                    let _ = session_handle.channel_success(channel_id).await;
+                    error!("SFTP subsystem unavailable: built without `sftp` feature");
+                    let _ = session_handle.channel_failure(channel_id).await;
                     Ok(())
                 }
             } else {

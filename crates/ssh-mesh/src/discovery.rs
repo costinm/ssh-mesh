@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fval::wire::{Decoder as WireDecoder, Encoder as WireEncoder, op as wire_op};
-use frpc::envelope::{self as api_envelope, Name as ApiName};
+use frpc::envelope as api_envelope;
 use mesh::tagged::{NameOrTag, TaggedRecord};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -84,7 +84,7 @@ pub struct DiscoveryConfig {
     pub auto_discover_on_miss: bool,
 }
 
-/// Decoded bearer-neutral DMesh presence announce (`{1:6, 2:2, 5:{...}}`).
+/// Decoded bearer-neutral DMesh presence announce (`{2:2, 5:{...}, 13:6}`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnnounceRecord {
     pub kind: u64,
@@ -154,8 +154,6 @@ impl AnnounceRecord {
         let mut e = WireEncoder::from_slice(&mut buf);
         let id = if include_signature { self.id } else { None };
         e.begin_tagged().ok()?;
-        e.u64(1).ok()?;
-        e.u64(DISCOVERY_COMPONENT).ok()?;
         e.u64(2).ok()?;
         e.u64(self.kind).ok()?;
         if let Some(id) = id {
@@ -215,6 +213,8 @@ impl AnnounceRecord {
             e.bool(true).ok()?;
         }
         e.end().ok()?;
+        e.u64(13).ok()?;
+        e.u64(DISCOVERY_COMPONENT).ok()?;
         e.end().ok()?;
         let len = e.len();
         Some(buf[..len].to_vec())
@@ -224,16 +224,15 @@ impl AnnounceRecord {
     pub fn decode(packet: &[u8]) -> Option<Self> {
         let rec = api_envelope::decode(packet)?;
         if rec.to.is_some()
-            || rec.component != Some(ApiName::Tag(DISCOVERY_COMPONENT))
+            || rec.component.is_some()
+            || rec.cid != Some(DISCOVERY_COMPONENT as u32)
+            || rec.event.is_some()
             || rec.error.is_some()
             || rec.result.is_some()
         {
             return None;
         }
-        let kind = match rec.method {
-            Some(ApiName::Tag(k)) => k,
-            _ => return None,
-        };
+        let kind = u64::from(rec.method?);
         let fields = rec.fields?;
         let mut d = WireDecoder::new(fields);
         d.begin_tagged_or_map().ok()?;
@@ -305,8 +304,10 @@ impl AnnounceRecord {
             return false;
         };
         if rec.to.is_some()
-            || rec.component != Some(ApiName::Tag(DISCOVERY_COMPONENT))
-            || rec.method != Some(ApiName::Tag(self.kind))
+            || rec.component.is_some()
+            || rec.cid != Some(DISCOVERY_COMPONENT as u32)
+            || rec.method.map(u64::from) != Some(self.kind)
+            || rec.event.is_some()
             || rec.error.is_some()
             || rec.result.is_some()
         {
@@ -336,7 +337,7 @@ impl AnnounceRecord {
     }
 }
 
-/// Construct announce signing bytes `{1: 6, 2: kind, 5: <fields without tag 6>}`
+/// Construct announce signing bytes `{2: kind, 5: <fields without tag 6>, 13: 6}`
 /// directly from received field bytes, requiring `TAGGED` (`0xF4`) and strictly
 /// ascending unique tags (`> 0`).
 pub fn signing_bytes_from_fields(kind: u64, fields: &[u8]) -> Option<Vec<u8>> {
@@ -363,13 +364,13 @@ pub fn signing_bytes_from_fields(kind: u64, fields: &[u8]) -> Option<Vec<u8>> {
     let (sig_start, sig_end) = sig_span?;
     let mut e = WireEncoder::to_vec();
     e.begin_tagged().ok()?;
-    e.u64(1).ok()?;
-    e.u64(DISCOVERY_COMPONENT).ok()?;
     e.u64(2).ok()?;
     e.u64(kind).ok()?;
     e.u64(5).ok()?;
     e.raw(&fields[..sig_start]).ok()?;
     e.raw(&fields[sig_end..]).ok()?;
+    e.u64(13).ok()?;
+    e.u64(DISCOVERY_COMPONENT).ok()?;
     e.end().ok()?;
     Some(e.finish_vec())
 }
@@ -543,8 +544,6 @@ pub fn encode_discovery_nodes_request(
     let mut buf = [0u8; 64];
     let mut e = WireEncoder::from_slice(&mut buf);
     e.begin_tagged().context("encode map")?;
-    e.u64(1).context("k1")?;
-    e.u64(DISCOVERY_COMPONENT).context("v1")?;
     e.u64(2).context("k2")?;
     e.u64(DISCOVERY_NODES_METHOD).context("v2")?;
     e.u64(3).context("k3")?;
@@ -559,17 +558,17 @@ pub fn encode_discovery_nodes_request(
     e.u64(3).context("f3")?;
     e.bool(active).context("v_act")?;
     e.end().context("fields end")?;
+    e.u64(13).context("k13")?;
+    e.u64(DISCOVERY_COMPONENT).context("v13")?;
     e.end().context("map end")?;
     let len = e.len();
     Ok(buf[..len].to_vec())
 }
 
-/// Encode the `discovery.nodes` stream header (`{1:6, 2:9, 3:id, 6:{1:1}}`).
+/// Encode the `discovery.nodes` stream header (`{3:id, 6:{1:1}}`).
 pub fn encode_discovery_nodes_header(id: u64) -> Option<Vec<u8>> {
     let mut buf = [0u8; 64];
     let n = api_envelope::encode_numeric_response(
-        DISCOVERY_COMPONENT,
-        DISCOVERY_NODES_METHOD,
         id,
         &[wire_op::TAGGED, 1, 1, wire_op::BREAK],
         &mut buf,
@@ -581,11 +580,8 @@ pub fn encode_discovery_nodes_header(id: u64) -> Option<Vec<u8>> {
 pub fn decode_discovery_nodes_stream(data: &[u8]) -> Result<Vec<DiscoveryObservation>> {
     let mut pos = 0usize;
     let header_slice = next_cbor_item(data, &mut pos).context("missing discovery.nodes header")?;
-    let header = api_envelope::decode(header_slice).context("invalid discovery.nodes header")?;
-    if header.component != Some(ApiName::Tag(DISCOVERY_COMPONENT))
-        || header.method != Some(ApiName::Tag(DISCOVERY_NODES_METHOD))
-        || header.error.is_some()
-    {
+    let header = api_envelope::decode_any(header_slice).context("invalid discovery.nodes header")?;
+    if header.error.is_some() || header.result.is_none() {
         bail!("unexpected discovery.nodes response header");
     }
     let mut rows = Vec::new();
@@ -1540,9 +1536,6 @@ impl DiscoveryInventory {
 }
 
 fn resolve_state_dir(config: &DiscoveryConfig, default_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = &config.state_dir {
-        return Some(dir.clone());
-    }
     for key in [ENV_DISCOVERY_DIR, ENV_DMESH_DISCOVERY_DIR] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -1550,6 +1543,9 @@ fn resolve_state_dir(config: &DiscoveryConfig, default_dir: Option<&Path>) -> Op
                 return Some(PathBuf::from(trimmed));
             }
         }
+    }
+    if let Some(dir) = &config.state_dir {
+        return Some(dir.clone());
     }
     default_dir.map(Path::to_path_buf)
 }
@@ -2089,8 +2085,6 @@ mod tests {
         // Build an unsigned announce containing an unknown future field 99.
         let mut unsigned = WireEncoder::to_vec();
         unsigned.begin_tagged().unwrap();
-        unsigned.u64(1).unwrap();
-        unsigned.u64(DISCOVERY_COMPONENT).unwrap();
         unsigned.u64(2).unwrap();
         unsigned.u64(ANNOUNCE_METHOD).unwrap();
         unsigned.u64(5).unwrap();
@@ -2104,6 +2098,8 @@ mod tests {
         unsigned.u64(99).unwrap();
         unsigned.bytes(b"future").unwrap();
         unsigned.end().unwrap();
+        unsigned.u64(13).unwrap();
+        unsigned.u64(DISCOVERY_COMPONENT).unwrap();
         unsigned.end().unwrap();
         let unsigned_wire = unsigned.finish_vec();
         let sig: Signature = SigningKey::from(&secret).sign(&unsigned_wire);
@@ -2111,8 +2107,6 @@ mod tests {
         // Insert field 6 (signature) in ascending tag order before tag 99.
         let mut signed = WireEncoder::to_vec();
         signed.begin_tagged().unwrap();
-        signed.u64(1).unwrap();
-        signed.u64(DISCOVERY_COMPONENT).unwrap();
         signed.u64(2).unwrap();
         signed.u64(ANNOUNCE_METHOD).unwrap();
         signed.u64(5).unwrap();
@@ -2128,6 +2122,8 @@ mod tests {
         signed.u64(99).unwrap();
         signed.bytes(b"future").unwrap();
         signed.end().unwrap();
+        signed.u64(13).unwrap();
+        signed.u64(DISCOVERY_COMPONENT).unwrap();
         signed.end().unwrap();
         let signed_wire = signed.finish_vec();
         let dec = AnnounceRecord::decode(&signed_wire).unwrap();
@@ -2139,8 +2135,6 @@ mod tests {
         let bf = base_rec.fields.unwrap();
         let mut injected = WireEncoder::to_vec();
         injected.begin_tagged().unwrap();
-        injected.u64(1).unwrap();
-        injected.u64(DISCOVERY_COMPONENT).unwrap();
         injected.u64(2).unwrap();
         injected.u64(ANNOUNCE_METHOD).unwrap();
         injected.u64(5).unwrap();
@@ -2148,6 +2142,8 @@ mod tests {
         injected.u64(99).unwrap();
         injected.bytes(b"tamper").unwrap();
         injected.end().unwrap();
+        injected.u64(13).unwrap();
+        injected.u64(DISCOVERY_COMPONENT).unwrap();
         injected.end().unwrap();
         let injected_wire = injected.finish_vec();
         let injected_dec = AnnounceRecord::decode(&injected_wire).unwrap();
@@ -2156,8 +2152,6 @@ mod tests {
         // Out-of-order tags (2 before 1) and duplicate tags (1, 1) fail decode & verify.
         let mut ooo = WireEncoder::to_vec();
         ooo.begin_tagged().unwrap();
-        ooo.u64(1).unwrap();
-        ooo.u64(DISCOVERY_COMPONENT).unwrap();
         ooo.u64(2).unwrap();
         ooo.u64(ANNOUNCE_METHOD).unwrap();
         ooo.u64(5).unwrap();
@@ -2167,13 +2161,13 @@ mod tests {
         ooo.u64(FIELD_DEVICE_ID).unwrap();
         ooo.bytes(&dev_id).unwrap();
         ooo.end().unwrap();
+        ooo.u64(13).unwrap();
+        ooo.u64(DISCOVERY_COMPONENT).unwrap();
         ooo.end().unwrap();
         assert!(AnnounceRecord::decode(&ooo.finish_vec()).is_none());
 
         let mut dup = WireEncoder::to_vec();
         dup.begin_tagged().unwrap();
-        dup.u64(1).unwrap();
-        dup.u64(DISCOVERY_COMPONENT).unwrap();
         dup.u64(2).unwrap();
         dup.u64(ANNOUNCE_METHOD).unwrap();
         dup.u64(5).unwrap();
@@ -2183,6 +2177,8 @@ mod tests {
         dup.u64(FIELD_DEVICE_ID).unwrap();
         dup.bytes(&dev_id).unwrap();
         dup.end().unwrap();
+        dup.u64(13).unwrap();
+        dup.u64(DISCOVERY_COMPONENT).unwrap();
         dup.end().unwrap();
         assert!(AnnounceRecord::decode(&dup.finish_vec()).is_none());
     }

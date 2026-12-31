@@ -69,16 +69,26 @@ fn map_wire_err(e: fval::Error) -> anyhow::Error {
 }
 
 /// Encode the format-neutral gateway record as a Part 1 `TAGGED` (`0xF4`) container.
-/// Root keys are strictly ascending (`1..=12`, with key 11 reserved for `frpc` extensions)
+/// Root keys are strictly ascending (`1..=14`, with key 11 reserved for `frpc` extensions)
 /// so the same schema IDs are valid protobuf field numbers.
 pub fn encode_record(record: &TaggedRecord) -> Result<Vec<u8>> {
-    record.kind()?;
+    let kind = record.kind()?;
+    let is_reply = matches!(
+        kind,
+        crate::tagged::RecordKind::Response | crate::tagged::RecordKind::Error
+    );
     let mut encoder = Encoder::to_vec();
     encoder.begin_tagged().map_err(map_wire_err)?;
-    encoder.u64(1).map_err(map_wire_err)?;
-    encode_name_or_tag(&mut encoder, &record.component)?;
-    encoder.u64(2).map_err(map_wire_err)?;
-    encode_name_or_tag(&mut encoder, &record.method)?;
+    if !is_reply {
+        if let NameOrTag::Name(name) = &record.component
+            && !name.is_empty()
+        {
+            encoder.u64(1).map_err(map_wire_err)?;
+            encoder.bytes(name.as_bytes()).map_err(map_wire_err)?;
+        }
+        encoder.u64(2).map_err(map_wire_err)?;
+        encode_name_or_tag(&mut encoder, &record.method)?;
+    }
     if let Some(id) = &record.id {
         encoder.u64(3).map_err(map_wire_err)?;
         encode_value(&mut encoder, id)?;
@@ -117,7 +127,14 @@ pub fn encode_record(record: &TaggedRecord) -> Result<Vec<u8>> {
     }
     if let Some(from) = &record.from {
         encoder.u64(12).map_err(map_wire_err)?;
-        encode_value(&mut encoder, &serde_json::to_value(from)?)?;
+        encode_peer_identity_wire(&mut encoder, from)?;
+    }
+    if !is_reply
+        && let NameOrTag::Tag(cid) = record.component
+        && cid != 0
+    {
+        encoder.u64(13).map_err(map_wire_err)?;
+        encoder.u64(u64::from(cid)).map_err(map_wire_err)?;
     }
     encoder.end().map_err(map_wire_err)?;
     Ok(encoder.finish_vec())
@@ -271,6 +288,20 @@ pub fn decode_record(bytes: &[u8]) -> Result<TaggedRecord> {
             9 => to = Some(decode_value(&mut decoder)?),
             10 => data = Some(decoder.bytes().map_err(map_wire_err)?.to_vec()),
             12 => from = Some(decode_peer_identity(decode_value(&mut decoder)?)?),
+            13 => {
+                let cid = u32::try_from(decoder.u64().map_err(map_wire_err)?)
+                    .context("envelope cid exceeds u32")?;
+                if cid != 0 {
+                    component = Some(NameOrTag::Tag(cid));
+                }
+            }
+            14 => {
+                let event = u32::try_from(decoder.u64().map_err(map_wire_err)?)
+                    .context("envelope event exceeds u32")?;
+                if event != 0 && method.is_none() {
+                    method = Some(NameOrTag::Tag(event));
+                }
+            }
             _ => decoder.skip().map_err(map_wire_err)?,
         }
     }
@@ -769,13 +800,23 @@ pub(crate) fn decode_value(decoder: &mut Decoder<'_>) -> Result<Value> {
 /// Encode the format-neutral gateway record as an FVal4 (`fval::flat`, 4-byte aligned)
 /// `TAGGED` buffer for local IPC (`SOCK_SEQPACKET`).
 pub fn encode_flat_record(record: &TaggedRecord) -> Result<Vec<u8>> {
-    record.kind()?;
+    let kind = record.kind()?;
+    let is_reply = matches!(
+        kind,
+        crate::tagged::RecordKind::Response | crate::tagged::RecordKind::Error
+    );
     let mut b = FlatBuilder::new_vec();
     b.begin_tagged().map_err(map_wire_err)?;
-    b.u64(1).map_err(map_wire_err)?;
-    encode_flat_name_or_tag(&mut b, &record.component)?;
-    b.u64(2).map_err(map_wire_err)?;
-    encode_flat_name_or_tag(&mut b, &record.method)?;
+    if !is_reply {
+        if let NameOrTag::Name(name) = &record.component
+            && !name.is_empty()
+        {
+            b.u64(1).map_err(map_wire_err)?;
+            b.bytes(name.as_bytes()).map_err(map_wire_err)?;
+        }
+        b.u64(2).map_err(map_wire_err)?;
+        encode_flat_name_or_tag(&mut b, &record.method)?;
+    }
     if let Some(id) = &record.id {
         b.u64(3).map_err(map_wire_err)?;
         encode_flat_value(&mut b, id)?;
@@ -814,7 +855,14 @@ pub fn encode_flat_record(record: &TaggedRecord) -> Result<Vec<u8>> {
     }
     if let Some(from) = &record.from {
         b.u64(12).map_err(map_wire_err)?;
-        encode_flat_value(&mut b, &serde_json::to_value(from)?)?;
+        encode_peer_identity_flat(&mut b, from)?;
+    }
+    if !is_reply
+        && let NameOrTag::Tag(cid) = record.component
+        && cid != 0
+    {
+        b.u64(13).map_err(map_wire_err)?;
+        b.u64(u64::from(cid)).map_err(map_wire_err)?;
     }
     b.end().map_err(map_wire_err)?;
     b.finish_vec().map_err(map_wire_err)
@@ -875,6 +923,20 @@ pub fn decode_flat_record(bytes: &[u8]) -> Result<TaggedRecord> {
             9 => to = Some(decode_flat_val(v)?),
             10 => data = Some(v.as_bytes().map_err(map_wire_err)?.to_vec()),
             12 => from = Some(decode_peer_identity(decode_flat_val(v)?)?),
+            13 => {
+                let cid = u32::try_from(v.as_u64().map_err(map_wire_err)?)
+                    .context("envelope cid exceeds u32")?;
+                if cid != 0 {
+                    component = Some(NameOrTag::Tag(cid));
+                }
+            }
+            14 => {
+                let event = u32::try_from(v.as_u64().map_err(map_wire_err)?)
+                    .context("envelope event exceeds u32")?;
+                if event != 0 && method.is_none() {
+                    method = Some(NameOrTag::Tag(event));
+                }
+            }
             _ => {}
         }
     }
@@ -931,9 +993,95 @@ pub fn decode_flat_value_bytes(bytes: &[u8]) -> Result<Value> {
     decode_flat_val(flat.root())
 }
 
+fn encode_peer_identity_wire(
+    encoder: &mut Encoder<Vec<u8>>,
+    from: &crate::auth::PeerIdentity,
+) -> Result<()> {
+    encoder.begin_tagged().map_err(map_wire_err)?;
+    if let Some(id) = &from.id {
+        encoder.u64(1).map_err(map_wire_err)?;
+        encoder.bytes(id.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(email) = &from.email {
+        encoder.u64(2).map_err(map_wire_err)?;
+        encoder.bytes(email.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(ip) = &from.ip {
+        encoder.u64(3).map_err(map_wire_err)?;
+        encoder.bytes(ip.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(uid) = from.uid {
+        encoder.u64(4).map_err(map_wire_err)?;
+        encoder.u64(u64::from(uid)).map_err(map_wire_err)?;
+    }
+    encoder.end().map_err(map_wire_err)?;
+    Ok(())
+}
+
+fn encode_peer_identity_flat(
+    b: &mut FlatBuilder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    from: &crate::auth::PeerIdentity,
+) -> Result<()> {
+    b.begin_tagged().map_err(map_wire_err)?;
+    if let Some(id) = &from.id {
+        b.u64(1).map_err(map_wire_err)?;
+        b.bytes(id.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(email) = &from.email {
+        b.u64(2).map_err(map_wire_err)?;
+        b.bytes(email.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(ip) = &from.ip {
+        b.u64(3).map_err(map_wire_err)?;
+        b.bytes(ip.as_bytes()).map_err(map_wire_err)?;
+    }
+    if let Some(uid) = from.uid {
+        b.u64(4).map_err(map_wire_err)?;
+        b.u64(u64::from(uid)).map_err(map_wire_err)?;
+    }
+    b.end().map_err(map_wire_err)?;
+    Ok(())
+}
+
 fn decode_peer_identity(value: Value) -> Result<crate::auth::PeerIdentity> {
     match value {
         Value::String(name) => Ok(crate::auth::PeerIdentity::from_name(name)),
+        Value::Object(ref map)
+            if map
+                .keys()
+                .all(|k| matches!(k.as_str(), "1" | "2" | "3" | "4")) =>
+        {
+            let mut peer = crate::auth::PeerIdentity::default();
+            if let Some(v) = map.get("1") {
+                peer.id = Some(
+                    v.as_str()
+                        .ok_or_else(|| anyhow!("invalid `from.id` (tag 1)"))?
+                        .to_owned(),
+                );
+            }
+            if let Some(v) = map.get("2") {
+                peer.email = Some(
+                    v.as_str()
+                        .ok_or_else(|| anyhow!("invalid `from.email` (tag 2)"))?
+                        .to_owned(),
+                );
+            }
+            if let Some(v) = map.get("3") {
+                peer.ip = Some(
+                    v.as_str()
+                        .ok_or_else(|| anyhow!("invalid `from.ip` (tag 3)"))?
+                        .to_owned(),
+                );
+            }
+            if let Some(v) = map.get("4") {
+                let uid = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| anyhow!("invalid `from.uid` (tag 4)"))?;
+                peer.uid = Some(uid);
+            }
+            Ok(peer)
+        }
         other => serde_json::from_value(other)
             .map_err(|e| anyhow!("invalid tagged record `from` identity: {e}")),
     }
@@ -1153,7 +1301,6 @@ pub(crate) fn decode_flat_val(val: FlatVal<'_>) -> Result<Value> {
             }
             Value::Array(arr)
         }
-        other => bail!("unsupported flat value kind {other:?}"),
     })
 }
 
@@ -1182,8 +1329,6 @@ mod tests {
             encode_record(&record).unwrap(),
             vec![
                 op::TAGGED,
-                0x01,
-                0x03,
                 0x02,
                 0x02,
                 0x03,
@@ -1195,6 +1340,8 @@ mod tests {
                 b'h',
                 b'i',
                 op::BREAK,
+                0x0d,
+                0x03,
                 op::BREAK
             ]
         );

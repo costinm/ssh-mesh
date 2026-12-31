@@ -11,7 +11,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use frpc::envelope::{MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record, decode_envelope_prefix};
+use frpc::envelope::{MAX_ENVELOPE_BYTES, PrefixDecode, Record, decode_envelope_prefix};
+
+use crate::tagged::NameOrTag;
 
 /// Owned copy of a decoded opening [`Record`] envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,14 +35,22 @@ impl OwnedEnvelope {
         }
     }
 
-    /// Borrow the component identifier.
-    pub fn component(&self) -> Option<Name<'_>> {
-        self.record()?.component
+    /// Return the component identifier (`cid` tag `13` preferred over string `component` tag `1`).
+    pub fn component(&self) -> Option<NameOrTag> {
+        let rec = self.record()?;
+        if let Some(cid) = rec.cid.filter(|&c| c != 0) {
+            return Some(NameOrTag::Tag(cid));
+        }
+        rec.component.map(|s| NameOrTag::Name(s.to_owned()))
     }
 
-    /// Borrow the method identifier.
-    pub fn method(&self) -> Option<Name<'_>> {
-        self.record()?.method
+    /// Return the method (tag `2`) or event (tag `14`) identifier.
+    pub fn method(&self) -> Option<NameOrTag> {
+        let rec = self.record()?;
+        if let Some(m) = rec.method.filter(|&m| m != 0) {
+            return Some(NameOrTag::Tag(m));
+        }
+        rec.event.filter(|&e| e != 0).map(NameOrTag::Tag)
     }
 }
 
@@ -151,6 +161,39 @@ where
                 return Ok((env, FramedStream::new(stream, prefetched)));
             }
             PrefixDecode::Invalid => {
+                // Host-side gateway streams may carry a valid Part 1 wire container whose
+                // `method` (tag 2) is a string name intended for `serve_cbor_session` fallback.
+                let is_container = matches!(
+                    buffer.first().copied(),
+                    Some(fval::wire::op::TAGGED | fval::wire::op::MAP)
+                );
+                if is_container {
+                    let mut dec = fval::wire::Decoder::new(&buffer);
+                    match dec.skip() {
+                        Ok(()) if dec.position() <= MAX_ENVELOPE_BYTES => {
+                            let body_offset = dec.position();
+                            let prefetched = buffer.split_off(body_offset);
+                            let env = OwnedEnvelope {
+                                raw_header: buffer,
+                                id: None,
+                                timeout: None,
+                            };
+                            return Ok((env, FramedStream::new(stream, prefetched)));
+                        }
+                        Err(fval::Error::NeedMore) if buffer.len() < MAX_ENVELOPE_BYTES => {
+                            let n = stream.read(&mut chunk).await?;
+                            if n == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "stream ended inside its envelope header",
+                                ));
+                            }
+                            buffer.extend_from_slice(&chunk[..n]);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid stream envelope header",
@@ -204,12 +247,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(128);
         let mut hdr = [0u8; 64];
         let mut e = Encoder::from_slice(&mut hdr);
-        e.begin_map().unwrap();
-        e.bytes(b"component").unwrap();
+        e.begin_tagged().unwrap();
+        e.u64(1).unwrap();
         e.bytes(b"probe").unwrap();
-        e.bytes(b"method").unwrap();
-        e.bytes(b"handler").unwrap();
-        e.bytes(b"id").unwrap();
+        e.u64(2).unwrap();
+        e.u64(2).unwrap();
+        e.u64(3).unwrap();
         e.u64(77).unwrap();
         e.end().unwrap();
         let hdr_len = e.len();
@@ -226,8 +269,8 @@ mod tests {
         let recv = async move {
             let (env, mut framed) = read_envelope_prefix(server).await.unwrap();
             assert_eq!(env.id, Some(77));
-            assert_eq!(env.component().unwrap().as_str(), Some("probe"));
-            assert_eq!(env.method().unwrap().as_str(), Some("handler"));
+            assert_eq!(env.component(), Some(NameOrTag::Name("probe".to_owned())));
+            assert_eq!(env.method(), Some(NameOrTag::Tag(2)));
             let mut body = Vec::new();
             framed.read_to_end(&mut body).await.unwrap();
             assert_eq!(body, b"hello world\xff\xff");

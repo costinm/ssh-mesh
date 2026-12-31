@@ -3,9 +3,13 @@ syntax = "proto3";
 
 package mesh.ssh_mesh;
 
+import "auth.proto";
 import "c.proto";
 import "google/api/field_behavior.proto";
 import "mesh/api/annotations.proto";
+import "peers.proto";
+import "trace.proto";
+import "triggers.proto";
 
 // Parameters for reloading HTTPS TLS server certificates without restarting ssh-mesh.
 // Persistent certificate paths are configured in the ssh-mesh node config
@@ -139,6 +143,391 @@ message SshMeshSshcForwardResponse {
   uint32 actual_port = 1 [(c.type) = "u16"];
   // SSH client connection ID carrying the forward.
   uint64 id = 2;
+}
+
+// Authentication mode applied to an HTTP(S) gateway listener or virtual host.
+enum AuthMode {
+  // No HTTP authentication required.
+  // TOML: "none".
+  AUTH_MODE_NONE = 0;
+
+  // Require a valid API key (`ID:SECRET`) or session JWT; return HTTP 401 otherwise.
+  // TOML: "apikey".
+  AUTH_MODE_APIKEY = 1;
+
+  // Like AUTH_MODE_APIKEY, redirecting browser navigations to `/_m/login` to mint a session cookie.
+  // TOML: "login".
+  AUTH_MODE_LOGIN = 2;
+}
+
+// HTTP(S) gateway authentication settings (`[http_auth]` in `mesh.toml`).
+message HttpAuthConfig {
+  // Fallback authentication mode for listeners not explicitly listed in `listeners`.
+  // Default: AUTH_MODE_NONE.
+  AuthMode default = 1;
+
+  // Per-listener authentication mode keyed by listener name ("http", "mesh", "admin", "https").
+  // Default: empty map (all listeners inherit `default`; port 80 ACME challenges are always exempt).
+  // Example: { https = "login", admin = "apikey" }.
+  map<string, AuthMode> listeners = 2;
+
+  // Per-virtual-host authentication overrides on the HTTPS listener (exact hostname without port).
+  // Default: empty map (inherits the "https" listener mode).
+  // Example: { "public.example.com" = "none" }.
+  map<string, AuthMode> hosts = 3;
+
+  // Additional URL paths exempt from authentication (exact path, or prefix ending in `/`).
+  // Default: empty list (built-in exemptions `/.well-known/`, `/_m/login`, `/_m/logout`, `/_m/_ssh` always apply).
+  // Example: ["/healthz", "/public/"].
+  repeated string exempt = 4;
+
+  // Session cookie inactivity lifetime in seconds, renewed on authenticated requests.
+  // Default: 0 (no expiry).
+  // Example: 86400.
+  uint64 session_ttl_secs = 5 [(mesh.api.unit) = "s"];
+}
+
+// One-line stream prelude exchanged after transport connect and before starting SSH.
+message LineHandshakeConfig {
+  // Prelude line sent to the peer (a trailing newline is appended if absent).
+  // Supports placeholders `{user}`, `{port}`, `{vsock_port}`, `{vsock_cid}`, `{uds_path}`.
+  // Default: "".
+  // Example: "CONNECT {port}".
+  string send = 1;
+
+  // Exact trimmed response line required to succeed.
+  // Default: "" (no exact-line check).
+  // Example: "OK".
+  string expect = 2;
+
+  // Required prefix of the trimmed response line.
+  // Default: "" (no prefix check).
+  // Example: "OK ".
+  string expect_prefix = 3;
+
+  // Maximum response line length in bytes accepted from the peer.
+  // Default: 4096 (0 uses default).
+  uint32 max_response_bytes = 4 [(mesh.api.unit) = "B"];
+}
+
+// Persistent outbound SSH client connection (`[clients.<name>]` in `mesh.toml`).
+message SshClientConfig {
+  // Outgoing transport: "tcp", "vsock", or "uds".
+  // Default: "tcp".
+  string transport = 1;
+
+  // Remote hostname or IP address (for transport="tcp").
+  // Default: "".
+  // Example: "bastion.example.com".
+  string hostname = 2;
+
+  // Remote SSH TCP port (for transport="tcp").
+  // Default: 22 (0 uses default).
+  uint32 port = 3 [(c.type) = "u16"];
+
+  // Username for SSH authentication.
+  // Default: "" (falls back to SSH config or current user).
+  // Example: "mesh".
+  string user = 4;
+
+  // Virtio-vsock context ID (for transport="vsock").
+  // Default: unset.
+  optional uint32 vsock_cid = 5;
+
+  // Virtio-vsock port (for transport="vsock").
+  // Default: unset.
+  optional uint32 vsock_port = 6;
+
+  // Unix domain socket path (for transport="uds").
+  // Default: "".
+  // Example: "/run/mesh/vm1/ssh.sock".
+  string uds_path = 7;
+
+  // Optional one-line handshake run before SSH negotiation on the underlying stream.
+  // Default: unset (raw SSH immediately).
+  LineHandshakeConfig line_handshake = 8;
+
+  // Expected server OpenSSH host public keys; when empty, Trust-On-First-Use (TOFU) applies.
+  // Default: empty list.
+  repeated string keys = 9;
+
+  // Maintain the connection continuously and reconnect automatically after failure.
+  // Default: false.
+  bool keep_alive = 10;
+
+  // Delay in seconds between reconnect attempts when `keep_alive` is true.
+  // Default: 5 (0 uses default).
+  uint64 reconnect_interval_secs = 11 [(mesh.api.unit) = "s"];
+
+  // Persistent local port forwards (equivalent to `ssh -L`).
+  // Default: empty list.
+  repeated SshForwardSpec local_forward = 12;
+
+  // Persistent remote port forwards (equivalent to `ssh -R`).
+  // Default: empty list.
+  repeated SshForwardSpec remote_forward = 13;
+}
+
+// Incoming SSH session or direct-tcpip routing rule (`[[ssh_routes]]` in `mesh.toml`).
+message SshRouteConfig {
+  // Unique logical route name, also used as the cached outbound connection key.
+  // Default: "" (invalid; must be non-empty).
+  // Example: "vm1-route".
+  string name = 1;
+
+  // Exact incoming SSH username to match.
+  // Default: "" (wildcard).
+  string user = 2;
+
+  // Prefix match against incoming SSH username.
+  // Default: "" (wildcard).
+  string user_prefix = 3;
+
+  // Exact incoming exec command to match.
+  // Default: "" (wildcard).
+  string command = 4;
+
+  // Prefix match against incoming exec command.
+  // Default: "" (wildcard).
+  string command_prefix = 5;
+
+  // Substring match against incoming exec command.
+  // Default: "" (wildcard).
+  string command_contains = 6;
+
+  // Exact incoming `direct-tcpip` host to match for jump-host routing.
+  // Default: "" (wildcard).
+  string jump_host = 7;
+
+  // Exact incoming `direct-tcpip` port to match for jump-host routing.
+  // Default: 0 (wildcard).
+  uint32 jump_port = 8 [(c.type) = "u16"];
+
+  // Destination host dialed inside the routed target.
+  // Default: "" (uses the incoming requested host).
+  string target_host = 9;
+
+  // Destination port dialed inside the routed target.
+  // Default: 0 (uses the incoming requested port).
+  uint32 target_port = 10 [(c.type) = "u16"];
+
+  // Optional `mesh-init` service name to activate before dialing `client`.
+  // Default: "" (no activation).
+  string activation_service = 11;
+
+  // Optional activation Unix socket dialed after preparing `activation_service`.
+  // Default: "" (uses `client` transport directly).
+  string activation_uds_path = 12;
+
+  // Outbound SSH client configuration used to reach the routed target.
+  // Default: default SshClientConfig.
+  SshClientConfig client = 13;
+}
+
+// Control-plane discovery client and verified observation store settings (`[discovery]` in `mesh.toml`).
+message DiscoveryConfig {
+  // Discovery server endpoints speaking `discovery.nodes` (for example `qmux:///run/mesh/lmesh/mesh.mux.sock`).
+  // Default: empty list (probes the local `lmesh` socket unless `disable_default_servers` is true).
+  // Env: SSH_MESH_DISCOVERY_SERVERS (comma-separated).
+  repeated string servers = 1;
+
+  // Skip probing the default local `lmesh` socket when `servers` is empty.
+  // Default: false.
+  bool disable_default_servers = 2;
+
+  // Directory where verified discovery observations are persisted as `<device_id>.json`.
+  // Default: `<files.root_dir>/discovery`.
+  // Env: SSH_MESH_DISCOVERY_DIR (fallback: DMESH_DISCOVERY_DIR).
+  string state_dir = 3;
+
+  // Automatically trigger an on-demand discovery scan when `peers.resolve` or egress lookup misses locally.
+  // Default: false.
+  bool auto_discover_on_miss = 4;
+}
+
+// Generic versioned file store settings (`[files]` in `mesh.toml`).
+message FilesConfig {
+  // Root directory for namespace-0 persistent disk files.
+  // Default: `<base_dir>/files`.
+  // Env: SSH_MESH_FILES_DIR.
+  string root_dir = 1;
+}
+
+// Top-level `ssh-mesh` node configuration (`<config_dir>/mesh.toml`).
+// Precedence: activated FD > env var > `mesh.toml` > built-in default.
+message MeshNodeConfig {
+  // Base directory holding host keys (`id_ecdsa`, `mesh_secret`), `authorized_keys`, and default state.
+  // Default: app `etc` directory (for example `/home/ssh-mesh/etc` or `$HOME/etc`).
+  // Env: SSH_BASEDIR.
+  // Stability: internal.
+  string base_dir = 1;
+
+  // Configuration directory containing `mesh.toml` and `users/<USER>/authorized_keys`.
+  // Default: app `etc` directory.
+  // Env: SSH_MESH_CONFIG.
+  // Stability: internal.
+  string config_dir = 2;
+
+  // Listening TCP port for the SSH server when not socket-activated.
+  // Default: 15022 (0 disables unbound listener).
+  uint32 ssh_port = 3 [(c.type) = "u16"];
+
+  // Listening TCP port for the plain HTTP server when not socket-activated.
+  // Default: 15080 (0 disables unbound listener).
+  uint32 http_port = 4 [(c.type) = "u16"];
+
+  // Listening virtio-vsock port for trusted unencrypted SSH mux transport.
+  // Default: unset (disabled).
+  optional uint32 trusted_vsock_port = 5;
+
+  // Virtio-vsock CID bound for the trusted listener.
+  // Default: unset (`VMADDR_CID_ANY`).
+  optional uint32 trusted_vsock_cid = 6;
+
+  // Listening Unix domain socket path for trusted unencrypted SSH mux transport.
+  // Default: "" (disabled).
+  string trusted_uds_path = 7;
+
+  // Root directory exposed by the built-in SFTP server.
+  // Default: `base_dir`.
+  // Env: SFTP_ROOT.
+  string sftp_root = 8;
+
+  // Additional authorized OpenSSH public key lines (additive with `<base_dir>/authorized_keys`).
+  // Default: empty list.
+  // Env: SSH_AUTHORIZED_KEYS (newline-separated, additive).
+  repeated string authorized_keys = 9;
+
+  // Additional SSH CA public key lines (additive with `<base_dir>/authorized_cas`).
+  // Default: empty list.
+  // Env: SSH_AUTHORIZED_CAS (newline-separated, additive).
+  repeated string ca_keys = 10;
+
+  // Shared identity authorization and impersonation policy (`[auth]`).
+  // Default: default AuthConfig.
+  mesh.auth.AuthConfig auth = 11;
+
+  // Named persistent outbound SSH client connections (`[clients.<name>]`).
+  // Default: empty map.
+  map<string, SshClientConfig> clients = 12;
+
+  // Incoming SSH exec, shell, and jump-host routing rules (`[[ssh_routes]]`).
+  // Default: empty list.
+  repeated SshRouteConfig ssh_routes = 13;
+
+  // Permit `direct-tcpip` channels to arbitrary destinations not matching `ssh_routes`.
+  // Default: false (only `local` and configured routes are permitted).
+  bool allow_direct_tcpip = 14;
+
+  // Read-only ACME home directory containing `www/.well-known/acme-challenge/` and certificates.
+  // Default: `/home/acme` if readable, else `<app_home>/acme`.
+  // Env: MESH_ACME_HOME.
+  string acme_home = 15;
+
+  // Directory of TLS certificates terminated by the HTTPS listener (SNI names read from cert SANs).
+  // Default: `<acme_home>/.local/share/caddy/certificates`.
+  string cert_dir = 16;
+
+  // PEM CA bundle file used to verify mTLS client certificates on HTTPS listeners.
+  // Default: `<base_dir>/authorized_cas`.
+  // Env: SSH_MESH_HTTPS_CA.
+  string https_ca = 17;
+
+  // HTTP(S) listener and virtual-host authentication policy (`[http_auth]`).
+  // Default: default HttpAuthConfig (no auth).
+  HttpAuthConfig http_auth = 18;
+
+  // Exact HTTPS virtual hostnames mapped to HTTP upstream authorities (`host:port`).
+  // Default: empty map (port 80 never proxies).
+  // Example: { "app.example.com" = "127.0.0.1:8080" }.
+  map<string, string> http_proxies = 19;
+
+  // Listening UDP port for inbound QUIC (`quic-mux`/`quic-link`) when not socket-activated.
+  // Default: 0 (disabled unless socket-activated).
+  // Env: SSH_MESH_QUIC_PORT.
+  uint32 quic_port = 20 [(c.type) = "u16"];
+
+  // Listening TCP port for inbound `quic-mux` over TCP (`qmux://`) when not socket-activated.
+  // Default: 0 (disabled unless socket-activated).
+  // Env: SSH_MESH_QMUX_PORT.
+  uint32 qmux_port = 21 [(c.type) = "u16"];
+
+  // Listening Unix domain socket path for inbound `quic-mux` over UDS when not socket-activated.
+  // Default: "" (disabled unless socket-activated).
+  // Env: SSH_MESH_QMUX_SOCKET.
+  string qmux_socket = 22;
+
+  // Reject unauthenticated plaintext `ShortHeader` QUIC packets on the UDP listener.
+  // Default: false.
+  // Env: SSH_MESH_QUIC_REQUIRE_AUTH.
+  bool quic_require_auth = 23;
+
+  // Explicit 32-byte hex QUIC control root secret overriding derivation from `mesh_secret`.
+  // Default: "" (derived via PRF from `mesh_secret`).
+  string quic_control_secret = 24 [(mesh.api.format) = "secret"];
+
+  // Explicit 32-byte hex QUIC node secret overriding derivation from the control root.
+  // Default: "" (derived from control root and local public key).
+  string quic_node_secret = 25 [(mesh.api.format) = "secret"];
+
+  // Static peer definitions merged with `peer_dirs` and discovery records (`[[peers]]`).
+  // Default: empty list.
+  repeated mesh.peers.PeerConfig peers = 26;
+
+  // Directories scanned for peer definition files (`<id>/device.toml`, `*.toml`, `*.json`).
+  // Default: `<base_dir>/peers`, `<config_dir>/peers`, `$HOME/.config/dmesh/{devices,nodes}`, `$XDG_RUNTIME_DIR/dmesh/discovery`.
+  // Env: SSH_MESH_PEERS_DIR (colon-separated).
+  repeated string peer_dirs = 27;
+
+  // Control-plane discovery client and observation DB settings (`[discovery]`).
+  // Default: default DiscoveryConfig.
+  DiscoveryConfig discovery = 28;
+
+  // Generic versioned file store settings (`[files]`).
+  // Default: default FilesConfig.
+  FilesConfig files = 29;
+
+  // CEL policy trigger chains attached to SSH, HTTP, and router hooks (`[[triggers]]`).
+  // Default: empty list.
+  repeated mesh.triggers.TriggerConfig triggers = 30;
+
+  // OpenSSH client config file path loaded by `sshc` for host alias resolution.
+  // Default: `<base_dir>/config`.
+  // Env: SSH_CONFIG.
+  string ssh_config = 31;
+
+  // Directory holding OpenSSH ControlMaster mux sockets managed by `sshc`.
+  // Default: "" (disabled).
+  // Env: SSH_MUX.
+  string ssh_mux = 32;
+
+  // External mesh services exposed over the HTTP gateway (`catalog_name -> target_endpoint`).
+  // Default: empty map.
+  // Example: { lmesh = "unix:///run/mesh/lmesh/mesh.sock.fval" }.
+  // Env: SSH_MESH_MESH_SERVICES (comma-separated `catalog=target` pairs).
+  map<string, string> mesh_services = 33;
+
+  // Development directory overriding embedded web-admin static assets.
+  // Default: "" (serves embedded assets).
+  // Env: MESH_HTTP_WEB_DIR.
+  // Stability: internal.
+  string web_dir = 34;
+
+  // Run trusted unencrypted SSH directly over stdin/stdout for a single invocation instead of listening on sockets.
+  // Default: false.
+  // Env: SSH_MESH_TRUSTED_STDIO.
+  // Stability: internal.
+  bool trusted_stdio = 35;
+
+  // Target Unix UID used when `ssh-mesh <cmd>` runs a foreground command wrapper.
+  // Default: 1000.
+  // Env: EXEC_USER.
+  // Stability: internal.
+  optional uint32 exec_user = 36;
+
+  // Generic process logging and tracing settings (`[logging]`).
+  // Default: default LogConfig.
+  mesh.trace.LogConfig logging = 37;
 }
 
 // Local administrative control surface for the `ssh-mesh` daemon (component 4).
