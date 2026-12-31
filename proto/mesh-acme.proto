@@ -1,4 +1,4 @@
-// Canonical contract for standalone ACME HTTP-01 certificate client configuration.
+// Standalone ACME HTTP-01 certificate client configuration.
 syntax = "proto3";
 
 package mesh.acme;

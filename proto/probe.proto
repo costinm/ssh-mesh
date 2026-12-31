@@ -1,4 +1,4 @@
-// Canonical wire contract for transport-neutral throughput, ordering, and flow-control probes (component 8).
+// Transport-neutral throughput, ordering, and flow-control probes.
 syntax = "proto3";
 
 package mesh.probe;
@@ -9,7 +9,7 @@ import "google/api/visibility.proto";
 import "mesh/api/annotations.proto";
 
 // Parameters for initiating a throughput, ordering, and flow-control probe against a target peer.
-message ProbeStartRequest {
+message ProbeSpec {
   reserved 3, 4, 5;
   // Total payload bytes per active direction (must be >= 1; up to 64 MiB on host drivers, subject to stricter peer limits on constrained devices).
   uint64 bytes = 1 [(google.api.field_behavior) = REQUIRED];
@@ -44,7 +44,7 @@ message ProbeStartRequest {
 }
 
 // Measured transfer summary returned by probe.start.
-message ProbeStartResponse {
+message ProbeReport {
   // Probe outcome: "ok" or "error".
   string status = 1;
   // Normalized effective destination URI that was probed.
@@ -76,7 +76,7 @@ message ProbeStartResponse {
 }
 
 // Workload parameters received by probe.handler on the target node (client routing tags omitted).
-message ProbeHandlerRequest {
+message ProbeStreamSpec {
   reserved 3, 4, 5;
   // Total payload bytes for this single-direction stream (up to 64 MiB on host drivers, subject to stricter peer limits on constrained devices).
   uint64 bytes = 1 [(google.api.field_behavior) = REQUIRED];
@@ -103,7 +103,7 @@ message ProbeHandlerRequest {
 }
 
 // Response header returned by probe.handler prior to any download payload bytes.
-message ProbeHandlerResponse {
+message ProbeStreamReport {
   // Number of download payload bytes immediately following this header before stream FIN (0 for upload-only).
   uint64 bytes = 1;
   // Chunk size in bytes (>= 4) used to generate the deterministic payload byte pattern.
@@ -112,7 +112,7 @@ message ProbeHandlerResponse {
   uint64 uploaded_bytes = 3;
 }
 
-// Transport-neutral throughput, ordering, and flow-control probe component (8)
+// Transport-neutral throughput, ordering, and flow-control probe service
 // registered across Android, Linux, and ESP32 peers so any node can probe any
 // other over multiplexed or single-stream byte transports. Two cooperating RPCs
 // execute each test:
@@ -145,7 +145,7 @@ service Probe {
   // returns an error if the requested `link` is unsupported or unavailable for
   // the target. Fails with an error on invalid arguments, missing `peer`/`via`,
   // unsupported `link`, unreachable peer, payload mismatch, or timeout.
-  rpc Start(ProbeStartRequest) returns (ProbeStartResponse) {
+  rpc Start(ProbeSpec) returns (ProbeReport) {
     option (mesh.api.id) = 1;
     option (google.api.method_visibility).restriction = "DEBUG,ADVANCED";
     option (mesh.api.tag) = "dmesh-device";
@@ -155,14 +155,14 @@ service Probe {
   //
   // Stream handler invoked on the probed node. For `upload`, the caller sends
   // `bytes` of deterministic payload followed by `FIN`; the responder validates
-  // the upload through `FIN` and replies with `ProbeHandlerResponse`
+  // the upload through `FIN` and replies with `ProbeStreamReport`
   // (`bytes = 0`, `uploaded_bytes = bytes`). For `download`, the responder
-  // replies with `ProbeHandlerResponse` followed directly by `bytes` of
+  // replies with `ProbeStreamReport` followed directly by `bytes` of
   // deterministic payload and `FIN`. Unsupported parameters (such as `peer`,
   // `direction="both"`, multi-stream, priority, ACK tuning on single-stream
   // handlers, or bytes above the peer limit) are rejected with an error header
   // and no body.
-  rpc Handler(stream ProbeHandlerRequest) returns (stream ProbeHandlerResponse) {
+  rpc Handler(stream ProbeStreamSpec) returns (stream ProbeStreamReport) {
     option (mesh.api.id) = 2;
     option (google.api.method_visibility).restriction = "DEBUG,ADVANCED";
     option (mesh.api.tag) = "dmesh-device";

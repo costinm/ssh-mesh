@@ -1,4 +1,4 @@
-// Canonical wire contract for process-level dynamic tracing control (component 2001).
+// Process-level dynamic tracing control and bounded log configuration.
 syntax = "proto3";
 
 package mesh.trace;
@@ -7,21 +7,21 @@ import "google/api/visibility.proto";
 import "mesh/api/annotations.proto";
 
 // Capability acknowledgement returned by trace.subscribe.
-message TraceSubscribeResponse {
+message TraceSubscription {
   // Always true on success, confirming trace capability on this endpoint.
   bool subscribed = 1;
-  // Canonical logical name of the responding service.
+  // Logical name of the responding service.
   string service = 2;
 }
 
 // Request to update the process-wide dynamic tracing filter.
-message TraceSetLevelRequest {
+message TraceLevel {
   // Tracing filter directive string (for example "debug" or "ssh_mesh=debug,warn"). Empty string restores the startup default; omitting the field sets "info".
   string level = 1;
 }
 
 // Effective tracing filter installed after a successful trace.set_level call.
-message TraceSetLevelResponse {
+message TraceLevelState {
   // Active filter string now applied to the process (non-empty custom filters may include an appended ",info" floor for structured event counters).
   string level = 1;
   // Optional human-readable status message.
@@ -29,7 +29,7 @@ message TraceSetLevelResponse {
 }
 
 // Current configured tracing filter returned by trace.get_level.
-message TraceGetLevelResponse {
+message TraceLevelInfo {
   // Last successfully configured filter string, or the startup default if unchanged.
   string level = 1;
   // Optional human-readable status note.
@@ -74,7 +74,7 @@ message LogConfig {
 // Empty payload for RPCs that take no request parameters.
 message Empty {}
 
-// Common diagnostic and dynamic log-level control component (2001) exposed on
+// Common dynamic log-level and trace subscription controls exposed on
 // mesh service control endpoints. Read-only calls (`subscribe`, `get_level`)
 // are safe for monitoring; mutating calls (`set_level`) require administrative
 // or owner authorization on privileged daemons.
@@ -86,7 +86,7 @@ service Trace {
   // Read-only capability check. Returns `{subscribed: true, service}` without
   // streaming log records on this connection; live trace delivery uses the
   // separate local-trace pub/sub socket protocol.
-  rpc Subscribe(Empty) returns (TraceSubscribeResponse) {
+  rpc Subscribe(Empty) returns (TraceSubscription) {
     option (mesh.api.id) = 1;
     option (google.api.method_visibility).restriction = "DEBUG";
   }
@@ -99,7 +99,7 @@ service Trace {
   // continue to record `INFO`-level events. Returns an error without changing
   // the active filter if the directive is invalid or dynamic filter reload is
   // unavailable. Requires root or admin authorization on privileged daemons.
-  rpc SetLevel(TraceSetLevelRequest) returns (TraceSetLevelResponse) {
+  rpc SetLevel(TraceLevel) returns (TraceLevelState) {
     option (mesh.api.id) = 2;
     option (google.api.method_visibility).restriction = "DEBUG";
     option (mesh.api.access) = ACCESS_ADMIN;
@@ -109,7 +109,7 @@ service Trace {
   //
   // Read-only query returning the last successfully configured filter string
   // (or the startup default).
-  rpc GetLevel(Empty) returns (TraceGetLevelResponse) {
+  rpc GetLevel(Empty) returns (TraceLevelInfo) {
     option (mesh.api.id) = 3;
     option (google.api.method_visibility).restriction = "DEBUG";
   }

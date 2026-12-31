@@ -1,4 +1,4 @@
-// Canonical contract for declarative CEL policy trigger chains and resource limits.
+// Declarative CEL policy trigger chains and resource limits.
 syntax = "proto3";
 
 package mesh.triggers;

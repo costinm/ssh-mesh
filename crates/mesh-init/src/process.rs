@@ -1894,6 +1894,8 @@ mod tests {
         AppConfig {
             name: name.to_string(),
             command: "/bin/true".to_string(),
+            // Other tests temporarily redirect MESH_HOME_BASE to a disposable directory.
+            working_directory: Some("/".into()),
             args: vec![],
             uid: None,
             gid: None,

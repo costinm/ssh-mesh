@@ -64,7 +64,7 @@ dist() {
         if [[ -n $fval_gen && -f "proto/$name.proto" ]]; then
             tmp_dir="$(mktemp -d)"
             if [[ $name == mesh && -f "proto/trace.proto" ]]; then
-                "$fval_gen" --proto "proto/mesh.proto" --proto "proto/trace.proto" \
+                "$fval_gen" --proto "proto/mesh.proto" --proto "proto/trace.proto" --proto "proto/telemetry.proto" \
                     --out-schema-dir "$tmp_dir" --out-schema-stem "$name" \
                     || { rm -rf "$tmp_dir"; return 1; }
             elif [[ $name == mesh-init ]]; then
@@ -96,7 +96,7 @@ dist() {
         fi
     done
     if [[ -n $fval_gen ]]; then
-        for name in peers auth triggers mesh-acme; do
+        for name in peers auth triggers mesh-acme telemetry; do
             if [[ -f "proto/$name.proto" ]]; then
                 tmp_dir="$(mktemp -d)"
                 "$fval_gen" --proto "proto/$name.proto" \

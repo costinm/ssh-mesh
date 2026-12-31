@@ -1,4 +1,4 @@
-// Canonical wire contract for ssh-mesh local administrative control RPCs (component 4).
+// Local administrative control and configuration for `ssh-mesh`.
 syntax = "proto3";
 
 package mesh.ssh_mesh;
@@ -15,14 +15,14 @@ import "triggers.proto";
 // Persistent certificate paths are configured in the ssh-mesh node config
 // (/home/ssh-mesh/etc, $HOME/etc, or SSH_MESH_CONFIG); RPC-supplied replacements
 // are transient for the running process lifetime unless written to config.
-message SshMeshCertsReloadRequest {
+message CertReload {
   // Optional non-empty list of PEM certificate file paths replacing the active set; omit to reread the startup or previously installed paths.
   // @mcp: Optional list of PEM certificate file paths to load instead of rereading existing paths.
   repeated string certificates = 1;
 }
 
 // Result of a successful TLS certificate reload.
-message SshMeshCertsReloadResponse {
+message CertReloadResult {
   // Number of certificate files validated and installed into the active SNI resolver.
   uint32 loaded = 1;
 }
@@ -31,7 +31,7 @@ message SshMeshCertsReloadResponse {
 // Persistent client definitions live under `clients.<name>` in the ssh-mesh
 // node config (/home/ssh-mesh/etc, $HOME/etc, or SSH_MESH_CONFIG). Connections
 // created via this RPC are transient and do not modify config files.
-message SshMeshSshcConnectRequest {
+message SshConnect {
   // Remote SSH hostname, SSH config alias, or IP address.
   // @mcp: Remote SSH hostname, SSH config alias, or IP address to connect to.
   string host = 1 [(google.api.field_behavior) = REQUIRED];
@@ -47,7 +47,7 @@ message SshMeshSshcConnectRequest {
 }
 
 // Result of opening an outbound SSH client connection.
-message SshMeshSshcConnectResponse {
+message SshConnection {
   // Unique connection identifier assigned to the new SSH client session.
   uint64 id = 1;
 }
@@ -72,7 +72,7 @@ message SshForwardSpec {
 // Parameters for executing a command, subsystem, or shell over an outbound SSH
 // client connection without unbounded stdout/stderr buffering. Mirrors the
 // ControlMaster mux session model across 3-FD, 1-FD, and FVal stream modes.
-message SshMeshSshcExecRequest {
+message SshExec {
   // Optional existing connection ID from sshc_connect (0 or omitted to reuse or auto-connect via target_host).
   uint64 cid = 1;
   // Optional remote SSH hostname or SSH config alias when cid is omitted or 0.
@@ -100,7 +100,7 @@ message SshMeshSshcExecRequest {
 }
 
 // Completion summary (1-FD / 3-FD modes) or pre-body header (stream mode) for sshc_exec.
-message SshMeshSshcExecResponse {
+message SshExecResult {
   // Remote exit status in 1-FD/3-FD modes (0 if omitted by peer); always 0 in the pre-body header of stream mode.
   uint32 exit_code = 1;
   // SSH client connection ID used for this session.
@@ -113,7 +113,7 @@ message SshMeshSshcExecResponse {
 // ssh-mesh node config (/home/ssh-mesh/etc, $HOME/etc, or SSH_MESH_CONFIG);
 // forwards created by this RPC are transient and do not persist across reconnects
 // or restarts.
-message SshMeshSshcForwardRequest {
+message SshForward {
   // Optional existing connection ID from sshc_connect (0 or omitted to reuse or auto-connect via target_host).
   // @mcp: Existing SSH connection ID from sshc_connect (omit or 0 to connect via target_host).
   uint64 cid = 1;
@@ -138,7 +138,7 @@ message SshMeshSshcForwardRequest {
 }
 
 // Result of establishing a transient local or remote TCP port forward.
-message SshMeshSshcForwardResponse {
+message SshForwardResult {
   // Actual bound listening port (local port for "local"; server-assigned remote port for "remote").
   uint32 actual_port = 1 [(c.type) = "u16"];
   // SSH client connection ID carrying the forward.
@@ -530,14 +530,14 @@ message MeshNodeConfig {
   mesh.trace.LogConfig logging = 37;
 }
 
-// Local administrative control surface for the `ssh-mesh` daemon (component 4).
+// Local administrative control surface for the `ssh-mesh` daemon.
 // Administrative RPCs (`certs_reload`, `sshc_connect`, `sshc_exec`,
 // `sshc_forward`) are accepted only over local peer-UID-authorized IPC control
 // sockets and are not exposed to untrusted remote callers. Legacy
 // slash-separated aliases (`certs/reload`, `sshc/connect`) remain accepted by
 // the gateway for backward compatibility. Method ID 1 ("jsonl_call") is retired
 // and must not be reused. Manual `sshc` REST endpoints are deprecated in favor
-// of auto-translated JSON-to-FVal calls against this contract.
+// of auto-translated JSON-to-FVal calls against these definitions.
 service SshMesh {
   option (mesh.api.component_id) = 4;
 
@@ -554,7 +554,7 @@ service SshMesh {
   // error. Existing TLS connections remain open; new TLS handshakes use the
   // replacement set. Legacy alias `certs/reload` is also accepted.
   // @mcp: Reload HTTPS TLS server certificates on ssh-mesh without restarting.
-  rpc CertsReload(SshMeshCertsReloadRequest) returns (SshMeshCertsReloadResponse) {
+  rpc CertsReload(CertReload) returns (CertReloadResult) {
     option (mesh.api.id) = 2;
     option (mesh.api.access) = ACCESS_ADMIN;
   }
@@ -570,7 +570,7 @@ service SshMesh {
   // connection/handshake fails, host key verification fails, or authentication
   // is rejected. Legacy alias `sshc/connect` is also accepted.
   // @mcp: Open a transient outbound SSH client connection and return its connection ID.
-  rpc SshcConnect(SshMeshSshcConnectRequest) returns (SshMeshSshcConnectResponse) {
+  rpc SshcConnect(SshConnect) returns (SshConnection) {
     option (mesh.api.id) = 3;
     option (mesh.api.access) = ACCESS_ADMIN;
   }
@@ -583,7 +583,7 @@ service SshMesh {
   // (stdin, stdout, stderr) for `fd_count=3`, 1 shared stdio/PTY FD for
   // `fd_count=1`, or omit FDs (`fd_count=0`) to stream packets bidirectionally
   // after the pre-body response header.
-  rpc SshcExec(stream SshMeshSshcExecRequest) returns (stream SshMeshSshcExecResponse) {
+  rpc SshcExec(stream SshExec) returns (stream SshExecResult) {
     option (mesh.api.id) = 4;
     option (mesh.api.access) = ACCESS_ADMIN;
   }
@@ -596,7 +596,7 @@ service SshMesh {
   // persistent forwards belong under `clients.<name>.local_forward` or
   // `clients.<name>.remote_forward`.
   // @mcp: Establish a transient local or remote TCP port forward over an SSH session.
-  rpc SshcForward(SshMeshSshcForwardRequest) returns (SshMeshSshcForwardResponse) {
+  rpc SshcForward(SshForward) returns (SshForwardResult) {
     option (mesh.api.id) = 5;
     option (mesh.api.access) = ACCESS_ADMIN;
   }

@@ -1,4 +1,4 @@
-// Canonical contract for transport-neutral mesh peer definitions and resolution RPCs.
+// Transport-neutral mesh peer definitions and resolution.
 syntax = "proto3";
 
 package mesh.peers;
@@ -20,7 +20,7 @@ message PeerConfig {
   // Example: "mesh".
   string domain = 2;
 
-  // 16-hex-character canonical device identifier (lower 64 bits of VIP6).
+  // 16-hex-character device identifier (lower 64 bits of VIP6).
   // Default: "" (derived from `public_key` or `vip6` when present).
   // Example: "a1b2c3d4e5f60708".
   string device_id = 3 [(mesh.api.format) = "hex"];
@@ -81,7 +81,7 @@ message ResolvedPeer {
   // Default: "".
   string fqdn = 2;
 
-  // 16-hex canonical device identifier.
+  // 16-hex device identifier.
   // Default: "".
   string device_id = 3 [(mesh.api.format) = "hex"];
 
@@ -120,7 +120,7 @@ message ResolvedPeer {
 
 // Public identity of the local node returned by `peers.identity`.
 message NodeIdentity {
-  // Local 16-hex canonical device identifier.
+  // Local 16-hex device identifier.
   // Default: "".
   string device_id = 1 [(mesh.api.format) = "hex"];
 
@@ -138,14 +138,14 @@ message NodeIdentity {
 }
 
 // Response containing all known peers.
-message PeersListResponse {
+message PeerList {
   // Resolved peers merged from static config, peer directories, and verified discovery records.
   // Default: empty list.
   repeated ResolvedPeer peers = 1;
 }
 
 // Request to resolve one peer destination to its identity and transport endpoints.
-message PeersResolveRequest {
+message PeerQuery {
   // Peer short name, FQDN, 16-hex device_id, VIP6 address, or endpoint URI.
   // Default: "" (required).
   // Example: "lora1.mesh".
@@ -177,14 +177,14 @@ service Peers {
 
   // List all configured and discovered peers without exposing secrets.
   // @mcp: List known mesh peers and their resolved transport endpoints.
-  rpc List(Empty) returns (PeersListResponse) {
+  rpc List(Empty) returns (PeerList) {
     option (mesh.api.id) = 2;
     option (mesh.api.access) = ACCESS_USER;
   }
 
   // Resolve a peer name, FQDN, device ID, VIP6, or endpoint URI.
   // @mcp: Resolve a peer name, FQDN, or device ID to its transport endpoint.
-  rpc Resolve(PeersResolveRequest) returns (ResolvedPeer) {
+  rpc Resolve(PeerQuery) returns (ResolvedPeer) {
     option (mesh.api.id) = 3;
     option (mesh.api.access) = ACCESS_USER;
   }

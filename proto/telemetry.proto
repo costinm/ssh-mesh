@@ -1,0 +1,321 @@
+// Process, device, memory, battery, power, and transport telemetry data.
+// Shared across mesh daemons and devices; may be queried directly or emitted as telemetry events.
+syntax = "proto3";
+
+package mesh.telemetry;
+
+import "c.proto";
+import "google/api/field_behavior.proto";
+import "google/api/visibility.proto";
+import "mesh/api/annotations.proto";
+
+// Per-association QUIC transport counters and send-credit state.
+message QuicAssociation {
+  // Association identifier local to this node.
+  // Default: 0.
+  uint64 association = 1;
+  // Bearer name carrying this association (`udp`, `now`, `nan`, `uart`, `ble`, `usb`).
+  // Default: empty.
+  string bearer = 2;
+  // Bearer-local peer address matching `discovery.nodes`.
+  // Default: empty.
+  string peer = 3;
+  // Valid packets received on this association.
+  // Default: 0.
+  uint64 received_packets = 4;
+  // Packets emitted on this association.
+  // Default: 0.
+  uint64 sent_packets = 5;
+  // Packets retransmitted on this association.
+  // Default: 0.
+  uint64 retransmitted_packets = 6;
+  // Loss-detection events recorded on this association.
+  // Default: 0.
+  uint64 loss_events = 7;
+  // Bearer submission failures on this association.
+  // Default: 0.
+  uint64 submission_failures = 8;
+  // Stream bytes currently awaiting peer acknowledgement.
+  // Default: 0.
+  uint64 bytes_in_flight = 9 [(mesh.api.unit) = "B"];
+  // Peer-advertised connection send credit.
+  // Default: 0.
+  uint64 peer_max_data = 10 [(mesh.api.unit) = "B"];
+  // New stream bytes charged against `peer_max_data`.
+  // Default: 0.
+  uint64 peer_sent_data = 11 [(mesh.api.unit) = "B"];
+  // Largest packet number acknowledged by the peer.
+  // Default: 0.
+  uint32 largest_acked_by_peer = 12;
+  // Locally opened streams without a FIN.
+  // Default: 0.
+  uint64 streams_local_active = 13;
+  // Peer-opened streams without a FIN.
+  // Default: 0.
+  uint64 streams_peer_active = 14;
+}
+
+// Common link-layer submission and receive counters for one bearer.
+message BearerCounters {
+  // Bearer name (`udp`, `now`, `nan`, `uart`, `ble`, `usb`).
+  // Default: empty.
+  string name = 1;
+  // Bearer operational state: 0 down, 1 up.
+  // Default: 0.
+  uint32 state = 2 [(c.type) = "u8"];
+  // Packets handed to the bearer for transmission.
+  // Default: 0.
+  uint64 tx_submitted = 3;
+  // Packets accepted by the radio or driver queue.
+  // Default: 0.
+  uint64 tx_accepted = 4;
+  // Transmit submissions that failed.
+  // Default: 0.
+  uint64 tx_failed = 5;
+  // Transmit submissions refused as temporarily busy.
+  // Default: 0.
+  uint64 tx_busy = 6;
+  // Valid packets accepted from the bearer.
+  // Default: 0.
+  uint64 rx_packets = 7;
+  // Received packets that failed validation.
+  // Default: 0.
+  uint64 rx_rejected = 8;
+  // Received packets dropped for lack of a slot or queue capacity.
+  // Default: 0.
+  uint64 rx_dropped = 9;
+  // Packets currently queued on the bearer.
+  // Default: 0.
+  uint32 queue_depth = 10;
+}
+
+// Static platform identity, hardware capacity, and process uptime snapshot.
+message DeviceInfo {
+  // Running application or firmware version string.
+  // Default: empty.
+  string version = 1 [(google.api.field_behavior) = REQUIRED];
+  // CPU family or host architecture (for example `x86_64`, `aarch64`, `esp32c6`).
+  // Default: empty.
+  string cpu_type = 2 [(google.api.field_behavior) = REQUIRED];
+  // Physical RAM capacity in bytes, omitted when unknown.
+  // Default: 0.
+  uint64 total_ram_bytes = 3 [(mesh.api.unit) = "B"];
+  // Physical flash capacity in bytes on embedded targets, omitted on hosts.
+  // Default: 0.
+  uint64 flash_bytes = 4 [(mesh.api.unit) = "B"];
+  // Node role (`linux`, `android`, `main`, `recovery`).
+  // Default: empty.
+  string role = 5 [(google.api.field_behavior) = REQUIRED];
+  // Process or device uptime in seconds.
+  // Default: 0.
+  uint64 uptime_secs = 6 [(mesh.api.unit) = "s"];
+}
+
+// Process memory, heap, and packet-pool utilization snapshot.
+// Platforms omit fields they do not observe.
+message MemoryStats {
+  // Packet pool capacity in slots (embedded/pool-backed runtimes).
+  // Default: 0.
+  uint32 packet_slots = 1;
+  // Packet slots currently free.
+  // Default: 0.
+  uint32 packet_slots_available = 2;
+  // Packets dropped for lack of a free slot.
+  // Default: 0.
+  uint32 packet_drops = 3;
+  // Worker stack size in bytes (embedded).
+  // Default: 0.
+  uint32 worker_stack_bytes = 4 [(mesh.api.unit) = "B"];
+  // Whether the background worker is running (embedded).
+  // Default: false.
+  bool worker_running = 5;
+  // Worker start count (embedded).
+  // Default: 0.
+  uint32 worker_starts = 6;
+  // Worker creation failure count (embedded).
+  // Default: 0.
+  uint32 worker_create_failures = 7;
+  // Smallest free worker stack observed since boot, in words (embedded).
+  // Default: 0.
+  uint32 worker_stack_min_free_words = 8;
+  // Current free internal heap bytes (embedded).
+  // Default: 0.
+  uint32 free_internal_bytes = 9 [(mesh.api.unit) = "B"];
+  // Minimum free internal heap bytes since boot (embedded).
+  // Default: 0.
+  uint32 min_free_internal_bytes = 10 [(mesh.api.unit) = "B"];
+  // Largest contiguous free internal heap block in bytes (embedded).
+  // Default: 0.
+  uint32 largest_internal_block_bytes = 11 [(mesh.api.unit) = "B"];
+  // Process resident set size in bytes (Linux, Android).
+  // Default: 0.
+  uint64 process_rss_bytes = 12 [(mesh.api.unit) = "B"];
+}
+
+// Portable battery charge, power-save, and idle snapshot.
+// Unknown values are omitted rather than reported as zero or false.
+message BatteryState {
+  // Battery charge level from 0 to 100 percent.
+  // Default: 0.
+  uint32 battery_percent = 1 [(c.type) = "u8", (mesh.api.unit) = "%"];
+  // True when an external power source is charging the battery.
+  // Default: false.
+  bool charging = 2;
+  // True when platform power-saving mode is active.
+  // Default: false.
+  bool power_save = 3;
+  // True when platform idle or sleep mode is active.
+  // Default: false.
+  bool idle = 4;
+  // Elapsed milliseconds in the current idle interval.
+  // Default: 0.
+  uint64 idle_ms = 5 [(mesh.api.unit) = "ms"];
+  // Cumulative idle milliseconds since observer start.
+  // Default: 0.
+  uint64 total_idle_ms = 6 [(mesh.api.unit) = "ms"];
+  // Elapsed milliseconds in the current charging interval.
+  // Default: 0.
+  uint64 charging_ms = 7 [(mesh.api.unit) = "ms"];
+}
+
+// CPU frequency scaling and light-sleep telemetry snapshot.
+message PowerStats {
+  // Current CPU frequency in MHz.
+  // Default: 0.
+  uint32 cpu_mhz = 1 [(mesh.api.unit) = "MHz"];
+  // Configured minimum CPU frequency in MHz.
+  // Default: 0.
+  uint32 min_mhz = 2 [(mesh.api.unit) = "MHz"];
+  // Configured maximum CPU frequency in MHz.
+  // Default: 0.
+  uint32 max_mhz = 3 [(mesh.api.unit) = "MHz"];
+  // Whether automatic light sleep is enabled.
+  // Default: false.
+  bool automatic_light_sleep = 4;
+  // Whether dynamic power management is configured.
+  // Default: false.
+  bool configured = 5;
+  // Total light-sleep attempts since boot.
+  // Default: 0.
+  uint32 light_sleep_attempts = 6;
+  // Successful light-sleep entries since boot.
+  // Default: 0.
+  uint32 light_sleep_entries = 7;
+  // Light-sleep attempts skipped due to locks or vetoes.
+  // Default: 0.
+  uint32 light_sleep_skipped = 8;
+  // Most recent requested sleep duration in microseconds.
+  // Default: 0.
+  uint32 last_sleep_requested_us = 9 [(mesh.api.unit) = "us"];
+  // Most recent measured sleep duration in microseconds.
+  // Default: 0.
+  uint32 last_sleep_duration_us = 10 [(mesh.api.unit) = "us"];
+}
+
+// Aggregate QUIC counters summed across live associations on this node.
+message QuicStats {
+  // Live QUIC associations included in this snapshot.
+  // Default: 0.
+  uint64 live_associations = 1;
+  // Valid QUIC packets received.
+  // Default: 0.
+  uint64 received_packets = 2;
+  // QUIC packets emitted.
+  // Default: 0.
+  uint64 sent_packets = 3;
+  // Received packets containing stream data.
+  // Default: 0.
+  uint64 received_stream_packets = 4;
+  // Received packets containing only control frames.
+  // Default: 0.
+  uint64 received_control_packets = 5;
+  // Emitted stream packets, including retransmissions.
+  // Default: 0.
+  uint64 sent_stream_packets = 6;
+  // Emitted ACK and control packets.
+  // Default: 0.
+  uint64 sent_control_packets = 7;
+  // Duplicate received packets.
+  // Default: 0.
+  uint64 duplicate_packets = 8;
+  // Out-of-order received packets.
+  // Default: 0.
+  uint64 out_of_order_packets = 9;
+  // Missing packet numbers inferred from receive progress.
+  // Default: 0.
+  uint64 inferred_missing_packets = 10;
+  // Packets retransmitted after initial send.
+  // Default: 0.
+  uint64 retransmitted_packets = 11;
+  // Loss-detection events.
+  // Default: 0.
+  uint64 loss_events = 12;
+  // Bearer submission failures reported to QUIC.
+  // Default: 0.
+  uint64 submission_failures = 13;
+}
+
+// Per-association QUIC counters snapshot.
+message QuicAssociations {
+  // One row per live association.
+  // Default: empty.
+  repeated QuicAssociation associations = 1;
+}
+
+// Per-bearer link counters snapshot.
+message Bearers {
+  // One row per active bearer on this node.
+  // Default: empty.
+  repeated BearerCounters bearers = 1;
+}
+
+// Empty payload for read-only telemetry queries.
+message Empty {}
+
+// Generic node, memory, battery, power, and transport telemetry.
+// Radio-link-specific counters (`nan`, `now`, `udp6`, `wifi_link`) live in `dmesh` (`mesh.radio_telemetry`).
+service Telemetry {
+  option (mesh.api.component_id) = 2002;
+
+  // Return static platform identity, hardware capacity, and uptime.
+  rpc Device(Empty) returns (DeviceInfo) {
+    option (mesh.api.id) = 1;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return process memory, heap, and packet-pool utilization.
+  rpc Memory(Empty) returns (MemoryStats) {
+    option (mesh.api.id) = 2;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return the latest portable battery and idle snapshot.
+  rpc Battery(Empty) returns (BatteryState) {
+    option (mesh.api.id) = 3;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return CPU frequency scaling and light-sleep counters.
+  rpc Power(Empty) returns (PowerStats) {
+    option (mesh.api.id) = 4;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return aggregate QUIC counters across live associations.
+  rpc Quic(Empty) returns (QuicStats) {
+    option (mesh.api.id) = 5;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return per-association QUIC counters and send-credit state.
+  rpc QuicAssociations(Empty) returns (QuicAssociations) {
+    option (mesh.api.id) = 6;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+
+  // Return common link-layer counters for each active bearer.
+  rpc Bearers(Empty) returns (Bearers) {
+    option (mesh.api.id) = 7;
+    option (google.api.method_visibility).restriction = "INTERNAL,ADVANCED";
+  }
+}

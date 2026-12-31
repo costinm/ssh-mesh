@@ -1,8 +1,12 @@
-// Canonical contract for local IPC peer authorization, identity delegation,
+// Local IPC peer authorization, identity delegation,
 // impersonation rules, and well-known host role UIDs.
 syntax = "proto3";
 
 package mesh.auth;
+
+import "google/api/field_behavior.proto";
+import "google/api/visibility.proto";
+import "mesh/api/annotations.proto";
 
 // Authorized peer rule used to allow direct local UDS callers or delegated remote identities.
 // At least one of `uid`, `id`, or `email` must be set.
@@ -81,4 +85,50 @@ message PrivilegedUids {
   // Default: 2000.
   // Env: MESH_SHELL_UID.
   optional uint32 shell_uid = 3;
+}
+
+// Request to ensure a hardware-backed attestation key exists (Android Keystore, TPM, or Secure Element).
+message AttestationChallenge {
+  // Attestation challenge bytes (1..128 bytes).
+  // Default: empty (required).
+  bytes challenge = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Attestation certificate chain returned by the hardware-backed signer.
+message CertificateChain {
+  // DER-encoded X.509 certificate chain starting with the leaf certificate.
+  // Default: empty.
+  repeated bytes certificates = 1;
+}
+
+// Request to sign a bounded payload using the hardware-backed identity key.
+message SignPayload {
+  // Raw message bytes to sign (for example SHA256withECDSA).
+  // Default: empty (required).
+  bytes message = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Signature returned by the hardware-backed signer.
+message Signature {
+  // DER-encoded signature bytes.
+  // Default: empty.
+  bytes signature = 1;
+}
+
+// Internal hardware-backed identity key and attestation signer.
+// Implemented by platform adapters such as Android Keystore, TPM, or embedded Secure Elements.
+service Signer {
+  option (mesh.api.component_id) = 2003;
+
+  // Ensure the hardware-backed identity key exists and return its attestation certificate chain.
+  rpc Ensure(AttestationChallenge) returns (CertificateChain) {
+    option (mesh.api.id) = 1;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
+  }
+
+  // Sign a bounded message using the hardware-backed identity key.
+  rpc Sign(SignPayload) returns (Signature) {
+    option (mesh.api.id) = 2;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
+  }
 }

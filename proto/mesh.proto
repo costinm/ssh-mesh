@@ -1,4 +1,4 @@
-// Canonical wire contract for common mesh service discovery and supervisor lifecycle RPCs (component 2000).
+// Common mesh service identity, discovery, and supervisor lifecycle data and RPCs.
 syntax = "proto3";
 
 package mesh.mesh;
@@ -7,7 +7,7 @@ import "google/api/visibility.proto";
 import "mesh/api/annotations.proto";
 
 // Notification payload sent by a supervisor to report or coordinate a service lifecycle transition.
-message MeshLifecycleRequest {
+message LifecycleEvent {
   // Transition kind: "freeze", "unfreeze", "stop", "prepare_freeze", or "trim".
   string action = 1;
   // Reason for the transition: "requested", "external", "idle", "pressure", or "activity".
@@ -21,7 +21,7 @@ message MeshLifecycleRequest {
 }
 
 // Acknowledgement or freeze-preparation handshake verdict returned by mesh.lifecycle.
-message MeshLifecycleResponse {
+message LifecycleResult {
   // Number of local in-process listeners that received the broadcast notification.
   uint64 subscribers = 1;
   // Freeze-preparation verdict returned in reply to "prepare_freeze": "ready" or "busy".
@@ -33,8 +33,8 @@ message MeshLifecycleResponse {
 }
 
 // Common identity and descriptive metadata reported by a mesh service.
-message MeshInitializeResponse {
-  // Canonical logical service name (for example "mesh-init" or "ssh-mesh").
+message ServiceInfo {
+  // Logical service name (for example "mesh-init" or "ssh-mesh").
   string name = 1;
   // Service implementation version string.
   string version = 2;
@@ -63,7 +63,7 @@ message ActivationContext {
 }
 
 // Supervisor handoff for one accepted client socket file descriptor attached via SCM_RIGHTS.
-message MeshAcceptedFdRequest {
+message AcceptedFd {
   // Managed service name that owns the activation listener.
   string service = 1;
   // Activation control socket path used to deliver the descriptor.
@@ -183,9 +183,8 @@ message MeshRuntimeConfig {
 // Empty payload for RPCs taking no request parameters or returning an empty acknowledgement.
 message Empty {}
 
-// Common service discovery and supervisor-to-service lifecycle component (2000),
-// reserved alongside `trace` (2001) so every service can expose them beside its
-// own numbered component. `initialize` is the public read-only discovery
+// Common service identity and supervisor lifecycle operations exposed by every
+// mesh service alongside `trace` and `telemetry`. `initialize` is the public read-only discovery
 // endpoint. Method ID 2 ("tools") is retired; callers discover tools from
 // schema.fval or optional local tools.json files. Private methods (`lifecycle`,
 // `accepted_fd`) carry supervisor-to-service control traffic and must reject
@@ -195,10 +194,10 @@ service Mesh {
 
   // Return common service identity and descriptive metadata.
   //
-  // Read-only discovery method returning the service's canonical name, version,
+  // Read-only discovery method returning the service's name, version,
   // and optional title and usage instructions. Safe to call repeatedly with no
   // side effects.
-  rpc Initialize(Empty) returns (MeshInitializeResponse) {
+  rpc Initialize(Empty) returns (ServiceInfo) {
     option (mesh.api.id) = 1;
     option (mesh.api.access) = ACCESS_ANON;
   }
@@ -208,12 +207,12 @@ service Mesh {
   // Private supervisor-to-service RPC delivering `freeze`, `unfreeze`, `stop`,
   // `trim` (with `trim_level`), or `prepare_freeze` (with `epoch`) events over
   // the service control socket. Broadcast notifications return
-  // `MeshLifecycleResponse` with `subscribers`. For `prepare_freeze`, the
+  // `LifecycleResult` with `subscribers`. For `prepare_freeze`, the
   // service pauses accepting new work, checks whether any request is in flight,
   // and replies with `freeze` (`"ready"` or `"busy"`), the echoed `epoch`, and
   // an optional `error` string. Unauthorized peers are rejected with permission
   // denied.
-  rpc Lifecycle(MeshLifecycleRequest) returns (MeshLifecycleResponse) {
+  rpc Lifecycle(LifecycleEvent) returns (LifecycleResult) {
     option (mesh.api.id) = 3;
     option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
     option (mesh.api.access) = ACCESS_SYSTEM;
@@ -226,7 +225,7 @@ service Mesh {
   // exactly one accepted client socket file descriptor attached via
   // `SCM_RIGHTS`. Returns an empty success acknowledgement when the service
   // takes ownership of the descriptor, or an RPC error if rejected.
-  rpc AcceptedFd(MeshAcceptedFdRequest) returns (Empty) {
+  rpc AcceptedFd(AcceptedFd) returns (Empty) {
     option (mesh.api.id) = 4;
     option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
     option (mesh.api.access) = ACCESS_SYSTEM;

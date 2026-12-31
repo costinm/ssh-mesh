@@ -1023,6 +1023,28 @@ mod tests {
     use crate::process::{ActivationFd, spawn_process};
     use crate::protocol::Request;
 
+    // Concurrent forks can keep a PTY master or a flock alive past close(), even
+    // with CLOEXEC. Run each PTY test in a process with no other tests forking.
+    fn ran_in_subprocess() -> bool {
+        const CHILD: &str = "MESH_INIT_PTY_TEST";
+        let thread = std::thread::current();
+        let name = thread.name().expect("libtest test name");
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, name)
+            .env_remove("MESH_HOME_BASE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(name),
+            "{output:?}"
+        );
+        true
+    }
+
     fn open_test_pty() -> (File, OwnedFd, String) {
         let mut master = -1;
         let mut slave = -1;
@@ -1267,6 +1289,9 @@ mod tests {
 
     #[test]
     fn tty_path_opens_symlink_to_non_vt() {
+        if ran_in_subprocess() {
+            return;
+        }
         let (mut master, _slave, name) = open_test_pty();
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("by-id");
@@ -1313,6 +1338,9 @@ mod tests {
 
     #[test]
     fn direct_tty_spawn_acquires_advisory_flock() {
+        if ran_in_subprocess() {
+            return;
+        }
         let (_master, _slave, path) = open_test_pty();
         let cfg = AppConfig {
             name: "direct-lock".into(),
@@ -1372,6 +1400,9 @@ mod tests {
 
     #[tokio::test]
     async fn tty_activation_waits_for_input_and_restores_on_stop() {
+        if ran_in_subprocess() {
+            return;
+        }
         let (mut master, slave, path) = open_test_pty();
         let original = slave_lflag(&slave);
         let name = "tty-input-test";
@@ -1488,6 +1519,9 @@ mod tests {
 
     #[tokio::test]
     async fn tty_autostart_respects_type_and_supports_on_demand_start() {
+        if ran_in_subprocess() {
+            return;
+        }
         let (mut master, slave, tty_path) = open_test_pty();
         let original = slave_lflag(&slave);
 
@@ -1661,6 +1695,9 @@ mod tests {
 
     #[tokio::test]
     async fn missing_tty_rearms_via_explicit_start_without_polling() {
+        if ran_in_subprocess() {
+            return;
+        }
         let (_master, slave, tty_path) = open_test_pty();
         let original = slave_lflag(&slave);
 
